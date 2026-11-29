@@ -1,0 +1,27 @@
+rules_version = '2';
+
+// MyNote Firebase Cloud Storage 보안 규칙
+// - 인증된 사용자 본인 폴더(notes/{userId}/**)에만 이미지 업로드·조회·메타데이터 수정·삭제 허용
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isValidImageUpload() {
+      return request.resource != null
+        && request.resource.size <= 15 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    match /notes/{userId}/{allPaths=**} {
+      allow read, delete: if isOwner(userId);
+      allow create, update: if isOwner(userId) && isValidImageUpload();
+    }
+
+    // 그 외 모든 경로 기본 차단
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

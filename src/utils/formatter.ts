@@ -143,7 +143,7 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
     console.error('Markdown modules load error', e);
   }
 
-  if (!markedModule || !purifyModule) {
+  if (!markedModule || typeof purifyModule?.sanitize !== 'function') {
     return linkify(rawBody);
   }
 
@@ -165,10 +165,10 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
     return `MYNOTEPHLINK${idx}END`;
   });
 
-  // ② 동영상 URL 임시 플레이스홀더 치환
+  // ② 동영상 URL 임시 플레이스홀더 치환 (카카오TV embed/channel 두 형식 및 Dailymotion www 유무 모두 호환)
   const videoEmbeds: string[] = [];
   processed = processed.replace(
-    /(^|\s)(https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?(?:[^\s<>"&]*&)*v=[A-Za-z0-9_-]{11}|youtu\.be\/[A-Za-z0-9_-]{11}|youtube\.com\/shorts\/[A-Za-z0-9_-]{11}|vimeo\.com\/\d+|tv\.naver\.com\/v\/\d+|tv\.kakao\.com\/channel\/\d+\/cliplink\/\d+|www\.dailymotion\.com\/video\/[a-zA-Z0-9]+|drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/(?:view|preview))[^\s<>"]*)/g,
+    /(^|\s)(https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?(?:[^\s<>"&]*&)*v=[A-Za-z0-9_-]{11}|youtu\.be\/[A-Za-z0-9_-]{11}|youtube\.com\/shorts\/[A-Za-z0-9_-]{11}|vimeo\.com\/\d+|tv\.naver\.com\/v\/\d+|tv\.kakao\.com\/(?:embed\/player\/cliplink\/\d+|channel\/\d+\/cliplink\/\d+)|dailymotion\.com\/video\/[a-zA-Z0-9]+|drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/(?:view|preview))[^\s<>"]*)/g,
     (_, prefix, url) => {
       const idx = videoEmbeds.length;
       videoEmbeds.push(url.trim());
@@ -235,26 +235,34 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
     return buildVideoEmbed(videoEmbeds[idx], idx);
   });
 
-  // ⑧ [[메모 제목]] 복원 (제목→메모 Map으로 O(1) 조회, 실제로 메모 링크가 있을 때만 지연 생성)
+  // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (ID 및 제목→메모 Map으로 O(1) 조회)
   if (noteLinkRefs.length > 0) {
     const titleMap: Map<string, any> | undefined =
       typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
+    const allCached = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
     parsedBody = parsedBody.replace(/MYNOTEPHLINK(\d+)END/g, (_: string, i: string) => {
-      const title = (noteLinkRefs[parseInt(i, 10)] || '').trim();
-      const safeTitle = escHtml(title);
-      const normTitle = title.replace(/\s+/g, ' ').toLowerCase();
-      let found = titleMap
-        ? (titleMap.get(title) || titleMap.get(normTitle))
-        : undefined;
-      if (!found && Array.isArray(appState.allNotesCache)) {
-        found = appState.allNotesCache.find(
-          (n: any) => (n.title || '').trim().replace(/\s+/g, ' ').toLowerCase() === normTitle
+      const parsedRef = parseWikiLinkInner(noteLinkRefs[parseInt(i, 10)] || '');
+      const displayTitle = parsedRef.label;
+      const safeTitle = escHtml(displayTitle);
+      const normTitle = normalizeWikiLinkKey(displayTitle);
+      let found: any = undefined;
+
+      if (parsedRef.targetId) {
+        found = allCached.find((n: any) => n?.id === parsedRef.targetId);
+      }
+      if (!found && titleMap) {
+        found = titleMap.get(displayTitle) || titleMap.get(normTitle);
+      }
+      if (!found && allCached.length > 0) {
+        found = allCached.find(
+          (n: any) => normalizeWikiLinkKey(n.title || '') === normTitle
         );
       }
       if (found) {
         const cat = CATEGORIES[found.category];
         const icon = cat ? cat.icon : '📝';
-        return `<button type="button" class="note-link" data-note-id="${escHtml(found.id)}" data-note-title="${safeTitle}" title="메모로 이동: ${safeTitle}">`
+        const resolvedLabel = escHtml(found.title || displayTitle);
+        return `<button type="button" class="note-link" data-note-id="${escHtml(found.id)}" data-note-title="${resolvedLabel}" title="메모로 이동: ${resolvedLabel}">`
           + `<span class="note-link-icon" aria-hidden="true">${icon}</span>${safeTitle}</button>`;
       } else {
         return `<span class="note-link broken" title="연결된 메모 없음: ${safeTitle}">`
@@ -264,6 +272,90 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
   }
 
   return parsedBody;
+}
+
+// ─────────────────────────────────────────────
+// 위키 링크([[메모 제목]] / [[메모ID|표시 제목]]) 추출 및 제목 변경 치환 유틸리티
+// ─────────────────────────────────────────────
+
+export function normalizeWikiLinkKey(title: string): string {
+  return String(title || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export function parseWikiLinkInner(rawInner: string): { targetId?: string; label: string } {
+  const trimmed = String(rawInner || '').trim();
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx > 0) {
+    const left = trimmed.slice(0, pipeIdx).trim();
+    const right = trimmed.slice(pipeIdx + 1).trim();
+    if (right && /^[A-Za-z0-9_-]{8,64}$/.test(left)) {
+      return { targetId: left, label: right };
+    }
+  }
+  return { label: trimmed };
+}
+
+/**
+ * 마크다운 본문 전체(200자 이후 포함, 코드 블록 제외)에서 참조 중인 위키 링크 키 목록을 추출합니다.
+ * - 제목 참조는 정규화 소문자 문자열로, ID 지정 참조([[id|제목]])는 `id:${targetId}`와 제목 모두 보관합니다.
+ */
+export function extractWikiLinks(rawBody: string): string[] {
+  if (!rawBody) return [];
+  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ');
+  const out = new Set<string>();
+  const re = /\[\[([^\n]+?)\]\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(withoutCode)) !== null) {
+    const { targetId, label } = parseWikiLinkInner(m[1]);
+    if (targetId) out.add(`id:${targetId}`);
+    const norm = normalizeWikiLinkKey(label);
+    if (norm) out.add(norm);
+  }
+  return Array.from(out);
+}
+
+/**
+ * 메모 제목이 변경되었을 때 다른 메모 본문(코드 블록 제외) 내 [[이전 제목]] 링크를 [[새 제목]]으로 안전하게 갱신합니다.
+ */
+export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTitle: string, targetNoteId?: string): { body: string; changed: boolean } {
+  const normOld = normalizeWikiLinkKey(oldTitle);
+  const cleanNew = String(newTitle || '').trim();
+  if (!rawBody || !normOld || !cleanNew || normOld === normalizeWikiLinkKey(cleanNew)) {
+    return { body: rawBody, changed: false };
+  }
+
+  const codeBlocks: string[] = [];
+  let masked = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(match);
+    return `MYNOTEPHRNCODE${idx}END`;
+  });
+
+  let changed = false;
+  masked = masked.replace(/\[\[([^\n]+?)\]\]/g, (full, inner) => {
+    const parsed = parseWikiLinkInner(inner);
+    if (parsed.targetId) {
+      if ((targetNoteId && parsed.targetId === targetNoteId) || normalizeWikiLinkKey(parsed.label) === normOld) {
+        const updated = `[[${parsed.targetId}|${cleanNew}]]`;
+        if (updated !== full) changed = true;
+        return updated;
+      }
+      return full;
+    }
+    if (normalizeWikiLinkKey(parsed.label) === normOld) {
+      const updated = `[[${cleanNew}]]`;
+      if (updated !== full) changed = true;
+      return updated;
+    }
+    return full;
+  });
+
+  if (!changed) return { body: rawBody, changed: false };
+
+  if (codeBlocks.length > 0) {
+    masked = masked.replace(/MYNOTEPHRNCODE(\d+)END/g, (_, i) => codeBlocks[parseInt(i, 10)]);
+  }
+  return { body: masked, changed: true };
 }
 
 // ─────────────────────────────────────────────

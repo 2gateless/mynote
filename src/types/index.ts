@@ -35,6 +35,8 @@ export interface NoteIndexItem {
   tags?: string[];
   snippet: string;
   keywords?: string;
+  // 본문 200자 이후의 [[위키 링크]]까지 역방향 링크(Backlinks)로 100% 집계하기 위한 정규화 링크 목록
+  links?: string[];
   // 목록 화면을 notes 컬렉션 조회 없이 인덱스만으로 그리기 위한 필드
   // (구버전 인덱스에는 없을 수 있으며, 목록 최초 진입 시 자동 보정됨)
   createdAt?: Timestamp | null;
@@ -46,7 +48,15 @@ export interface NoteIndexItem {
   embeddingModel?: string | null;
 }
 
+export interface EncryptedAiConfigPayload {
+  ver: number;
+  salt: string;
+  iv: string;
+  cipherText: string;
+}
+
 export interface UserMeta {
   categoryCount: Record<string, number>;
   totalNotesCount?: number;
+  encryptedAiConfig?: EncryptedAiConfigPayload | null;
 }

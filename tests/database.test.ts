@@ -6,7 +6,7 @@ vi.mock('../src/services/firebase', () => ({
   app: {},
 }));
 
-import { getNoteCategories, getNoteTags } from '../src/services/database';
+import { getNoteCategories, getNoteTags, toIndexItem, splitNotesIntoIndexShards } from '../src/services/database';
 import { collectImagePaths } from '../src/utils/imagePaths';
 
 describe('database 및 imagePaths 헬퍼', () => {
@@ -34,5 +34,28 @@ describe('database 및 imagePaths 헬퍼', () => {
       'notes/u1/a.jpg',
       'https://firebasestorage.googleapis.com/v0/b/mynote/o/notes%2F1.jpg?alt=media',
     ]);
+  });
+
+  it('toIndexItem은 본문 200자 이후의 위키 링크까지 links에 포함하고 잠금 메모는 비워야 한다', () => {
+    const longBody = `${'내용 '.repeat(120)} 끝부분 참조 [[깊은 메모]]`;
+    const normalIdx = toIndexItem('n1', { title: '일반', category: 'memory', body: longBody, locked: false });
+    expect(normalIdx.snippet.length).toBe(200);
+    expect(normalIdx.links).toContain('깊은 메모');
+
+    const lockedIdx = toIndexItem('n2', { title: '잠금', category: 'memory', body: longBody, locked: true });
+    expect(lockedIdx.snippet).toBe('');
+    expect(lockedIdx.links).toEqual([]);
+  });
+
+  it('splitNotesIntoIndexShards는 지정된 최대 개수 초과 시 오버플로우 샤드로 안전하게 분할해야 한다', () => {
+    const sampleItems = Array.from({ length: 5 }, (_, i) =>
+      toIndexItem(`id_${i}`, { title: `메모 ${i}`, category: 'memory', body: '본문' })
+    );
+    const shards = splitNotesIntoIndexShards(sampleItems, 2);
+    expect(shards.length).toBe(3);
+    expect(shards[0].length).toBe(2);
+    expect(shards[1].length).toBe(2);
+    expect(shards[2].length).toBe(1);
+    expect(splitNotesIntoIndexShards([])).toEqual([[]]);
   });
 });

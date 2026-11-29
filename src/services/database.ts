@@ -1,19 +1,31 @@
-import { 
-  collection, 
-  doc, 
-  query, 
-  where, 
-  onSnapshot, 
-  getDocs, 
-  getDoc, 
+import {
+  collection,
+  doc,
+  documentId,
+  query,
+  where,
+  onSnapshot,
+  getDocs,
+  getDoc,
   setDoc,
   runTransaction,
   increment,
-  Timestamp 
+  Timestamp,
+  Transaction
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { appState } from '../state';
 import { Note, NoteIndexItem } from '../types';
+import {
+  extractWikiLinks,
+  normalizeWikiLinkKey,
+  replaceRenamedWikiLinks,
+  toMillis
+} from '../utils/formatter';
+import {
+  getCachedBodyRecord,
+  upsertNoteBodiesToLocalDb
+} from './notesCache';
 
 export const CATEGORIES: Record<string, { name: string; icon: string }> = {
   memory:         { name: '기억',       icon: '💭' },
@@ -63,31 +75,162 @@ export function getNoteTags(data: any): string[] {
   return [];
 }
 
-const INDEX_DOC_WARN_BYTES = 800 * 1024; // Firestore 단일 문서 1MiB 제한 사전 경고 임계값
+// Firestore 단일 문서 1MiB 제한을 안전하게 회피하기 위한 오버플로우 샤드 임계값
+export const MAX_NOTES_PER_INDEX_SHARD = 550;
+export const MAX_INDEX_SHARD_BYTES = 700 * 1024; // 약 700KB 단위로 자동 분할
 
-function warnIfIndexTooLarge(catId: string, notesIndex: NoteIndexItem[]) {
-  try {
-    const approxBytes = JSON.stringify(notesIndex).length * 2;
-    if (approxBytes >= INDEX_DOC_WARN_BYTES) {
-      console.warn(
-        `[database] 카테고리(${catId}) 인덱스 크기가 약 ${Math.round(approxBytes / 1024)}KB에 도달했습니다. Firestore 1MiB 제한에 근접하므로 샤딩을 고려하세요.`
-      );
+/**
+ * 대량 메모 누적 시 Firestore 단일 문서 1MiB 한계를 넘지 않도록 인덱스 배열을 샤드 단위로 분할합니다.
+ * - 일반적인 규모에서는 단일 샤드([notes])를 반환하므로 기존 문서 구조와 100% 호환되며 추가 읽기 비용이 없습니다.
+ */
+export function splitNotesIntoIndexShards(
+  notes: NoteIndexItem[],
+  maxItemsPerShard = MAX_NOTES_PER_INDEX_SHARD,
+  maxBytesPerShard = MAX_INDEX_SHARD_BYTES
+): NoteIndexItem[][] {
+  if (!Array.isArray(notes) || notes.length === 0) return [[]];
+
+  const shards: NoteIndexItem[][] = [];
+  let currentShard: NoteIndexItem[] = [];
+  let currentBytes = 0;
+
+  for (const item of notes) {
+    let approxBytes = 256;
+    try {
+      approxBytes = JSON.stringify(item).length * 2;
+    } catch {}
+
+    const exceedsCount = currentShard.length >= maxItemsPerShard;
+    const exceedsBytes = currentShard.length > 0 && currentBytes + approxBytes > maxBytesPerShard;
+
+    if (exceedsCount || exceedsBytes) {
+      shards.push(currentShard);
+      currentShard = [];
+      currentBytes = 0;
     }
-  } catch {
-    // 무시
+    currentShard.push(item);
+    currentBytes += approxBytes;
+  }
+
+  if (currentShard.length > 0 || shards.length === 0) {
+    shards.push(currentShard);
+  }
+  return shards;
+}
+
+// 카테고리별 note_index 샤드 문서 참조 헬퍼
+// - shardIdx === 0: note_index/{uid}_{category} (기본 샤드, 기존과 동일)
+// - shardIdx >= 1: note_index/{uid}_{category}__s{shardIdx} (오버플로우 샤드)
+function catIndexRef(uid: string, category: string, shardIdx = 0) {
+  const docId = shardIdx === 0 ? `${uid}_${category}` : `${uid}_${category}__s${shardIdx}`;
+  return doc(db, 'note_index', docId);
+}
+
+interface CategoryShardState {
+  notes: NoteIndexItem[];
+  prevShardCount: number;
+  exists: boolean;
+}
+
+function dedupeIndexItems(items: NoteIndexItem[]): NoteIndexItem[] {
+  const map = new Map<string, NoteIndexItem>();
+  for (const item of items) {
+    if (item && item.id) {
+      map.set(item.id, item);
+    }
+  }
+  return Array.from(map.values());
+}
+
+/**
+ * 트랜잭션 내에서 여러 카테고리의 모든 샤드(기본 + 오버플로우)를 모든 쓰기 작업 이전에 일괄 조회합니다.
+ */
+async function readCategoryShardsInTx(
+  t: Transaction,
+  uid: string,
+  categories: string[]
+): Promise<Map<string, CategoryShardState>> {
+  const uniqueCats = Array.from(new Set(categories.filter(Boolean)));
+  const primarySnaps = await Promise.all(uniqueCats.map(c => t.get(catIndexRef(uid, c, 0))));
+
+  const overflowTasks: Array<{ cat: string; shardIdx: number; promise: Promise<any> }> = [];
+  uniqueCats.forEach((c, idx) => {
+    const snap = primarySnaps[idx];
+    if (!snap.exists()) return;
+    const shardCount = Math.max(1, Number(snap.data()?.shardCount) || 1);
+    for (let s = 1; s < shardCount; s++) {
+      overflowTasks.push({
+        cat: c,
+        shardIdx: s,
+        promise: t.get(catIndexRef(uid, c, s)),
+      });
+    }
+  });
+
+  const overflowSnaps = overflowTasks.length > 0
+    ? await Promise.all(overflowTasks.map(task => task.promise))
+    : [];
+
+  const overflowByCat = new Map<string, NoteIndexItem[][]>();
+  overflowTasks.forEach((task, idx) => {
+    const snap = overflowSnaps[idx];
+    const list: NoteIndexItem[] = snap.exists() ? (snap.data()?.notes || []) : [];
+    if (!overflowByCat.has(task.cat)) overflowByCat.set(task.cat, []);
+    overflowByCat.get(task.cat)!.push(list);
+  });
+
+  const result = new Map<string, CategoryShardState>();
+  uniqueCats.forEach((c, idx) => {
+    const snap = primarySnaps[idx];
+    if (!snap.exists()) {
+      result.set(c, { notes: [], prevShardCount: 1, exists: false });
+      return;
+    }
+    const data = snap.data() || {};
+    const prevShardCount = Math.max(1, Number(data.shardCount) || 1);
+    const primaryList: NoteIndexItem[] = data.notes || [];
+    const extraLists = overflowByCat.get(c) || [];
+    const merged = dedupeIndexItems([primaryList, ...extraLists].flat());
+    result.set(c, { notes: merged, prevShardCount, exists: true });
+  });
+
+  return result;
+}
+
+/**
+ * 트랜잭션 내에서 카테고리 인덱스 항목들을 샤드 분할하여 저장하고, 줄어든 잉여 오버플로우 샤드는 정리합니다.
+ */
+function writeCategoryShardsInTx(
+  t: Transaction,
+  uid: string,
+  category: string,
+  notes: NoteIndexItem[],
+  prevShardCount: number
+) {
+  const deduped = dedupeIndexItems(notes);
+  const shards = splitNotesIntoIndexShards(deduped);
+  const nextShardCount = shards.length;
+
+  t.set(
+    catIndexRef(uid, category, 0),
+    { notes: shards[0], shardCount: nextShardCount },
+    { merge: true }
+  );
+
+  for (let s = 1; s < nextShardCount; s++) {
+    t.set(catIndexRef(uid, category, s), { notes: shards[s], shardIndex: s });
+  }
+
+  for (let s = nextShardCount; s < prevShardCount; s++) {
+    t.delete(catIndexRef(uid, category, s));
   }
 }
 
-// 카테고리별 note_index 문서 참조 헬퍼 (note_index/{uid}_{category})
-function catIndexRef(uid: string, category: string) {
-  return doc(db, 'note_index', `${uid}_${category}`);
-}
-
 // ─────────────────────────────────────────────
-// 인덱스 / 메모 CRUD (복수 카테고리 지원)
+// 인덱스 / 메모 CRUD (복수 카테고리 + 오버플로우 샤딩 + 전체 백링크 추출 지원)
 // ─────────────────────────────────────────────
 
-const SNIPPET_LEN = 200;
+export const SNIPPET_LEN = 200;
 
 function requireUid(): string {
   if (!appState.currentUser) throw new Error('인증 정보가 없습니다.');
@@ -98,11 +241,20 @@ function metaRefOf(uid: string) {
   return doc(db, 'user_meta', uid);
 }
 
-// 메모 데이터 → 인덱스 항목 변환 (목록 표시에 필요한 필드 포함)
-function toIndexItem(id: string, data: any, shardCategory?: string): NoteIndexItem {
+// 메모 데이터 → 인덱스 항목 변환 (목록 표시 및 전체 백링크 추적에 필요한 필드 포함)
+export function toIndexItem(id: string, data: any, shardCategory?: string): NoteIndexItem {
   const cats = getNoteCategories(data);
   const primaryCat = shardCategory || data.category || cats[0] || '';
   const tags = getNoteTags(data);
+  const isLocked = !!data.locked;
+  const links = isLocked
+    ? []
+    : typeof data.body === 'string'
+      ? extractWikiLinks(data.body)
+      : Array.isArray(data.links)
+        ? data.links
+        : [];
+
   return {
     id,
     title: data.title || '',
@@ -110,30 +262,31 @@ function toIndexItem(id: string, data: any, shardCategory?: string): NoteIndexIt
     categories: cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []),
     tag: tags[0] || '',
     tags,
-    // 잠금 메모는 본문 미리보기를 인덱스(및 이를 캐싱하는 로컬 DB/검색 텍스트)에 남기지 않음
-    // Firestore 단일 문서 1MiB 제한을 지키기 위해 전체 본문(body)은 인덱스에 저장하지 않음
-    snippet: data.locked ? '' : (data.body || '').substring(0, SNIPPET_LEN),
+    // 잠금 메모는 본문 미리보기와 링크 목록을 인덱스에 남기지 않음
+    snippet: isLocked ? '' : (typeof data.body === 'string' ? data.body.substring(0, SNIPPET_LEN) : (data.snippet || '')),
     keywords: data.keywords || '',
+    links,
     createdAt: data.createdAt || null,
     updatedAt: data.updatedAt || null,
     pinned: !!data.pinned,
     pinnedAt: data.pinnedAt || null,
-    locked: !!data.locked,
+    locked: isLocked,
     embeddingUpdatedAt: data.embeddingUpdatedAt || null,
     embeddingModel: data.embeddingModel || null,
   };
 }
 
-// 새 메모 생성: 메모 문서 + 선택된 모든 카테고리 인덱스 + 카운트를 하나의 트랜잭션으로 처리
+// 새 메모 생성: 메모 문서 + 선택된 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리
 export async function createNoteWithIndex(noteData: Partial<Note>): Promise<string> {
   const uid = requireUid();
   const cats = getNoteCategories(noteData);
   const primaryCat = cats[0] || noteData.category || '';
   const targetCats = cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []);
   const noteRef = doc(collection(db, 'notes'));
+  const nowTs = Timestamp.now();
   const fullData = {
     uid,
-    createdAt: Timestamp.now(),
+    createdAt: nowTs,
     ...noteData,
     category: primaryCat,
     categories: targetCats,
@@ -142,28 +295,38 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
   };
 
   await runTransaction(db, async (t) => {
-    const snaps = await Promise.all(targetCats.map(c => t.get(catIndexRef(uid, c))));
+    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
     t.set(noteRef, fullData);
     const countUpdates: Record<string, any> = {};
-    targetCats.forEach((c, idx) => {
-      const snap = snaps[idx];
-      const rawList: NoteIndexItem[] = snap.exists() ? (snap.data().notes || []) : [];
-      const notesIndex = rawList.filter(n => n.id !== noteRef.id);
+
+    targetCats.forEach((c) => {
+      const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
+      const notesIndex = state.notes.filter(n => n.id !== noteRef.id);
       notesIndex.push(toIndexItem(noteRef.id, fullData, c));
-      warnIfIndexTooLarge(c, notesIndex);
-      t.set(catIndexRef(uid, c), { notes: notesIndex }, { merge: true });
+      writeCategoryShardsInTx(t, uid, c, notesIndex, state.prevShardCount);
       countUpdates[c] = notesIndex.length;
     });
+
     const metaPayload: Record<string, any> = { totalNotesCount: increment(1) };
     if (Object.keys(countUpdates).length > 0) {
       metaPayload.categoryCount = countUpdates;
     }
     t.set(metaRefOf(uid), metaPayload, { merge: true });
   });
+
+  upsertNoteBodiesToLocalDb(uid, [
+    {
+      id: noteRef.id,
+      body: fullData.body || '',
+      locked: !!fullData.locked,
+      updatedMs: nowTs.toMillis(),
+    },
+  ]).catch(() => {});
+
   return noteRef.id;
 }
 
-// 메모 수정: 메모 문서 + 인덱스(복수 카테고리 추가·유지·제거 반영) + 카운트를 하나의 트랜잭션으로 처리
+// 메모 수정: 메모 문서 + 샤드 인덱스(복수 카테고리 추가·유지·제거 반영) + 카운트를 하나의 트랜잭션으로 처리
 export async function updateNoteWithIndex(noteId: string, updateData: Partial<Note>, oldNote: Partial<Note>) {
   const uid = requireUid();
   const oldCats = getNoteCategories(oldNote);
@@ -174,25 +337,26 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
   const newTags = updateData.tags !== undefined || updateData.tag !== undefined
     ? getNoteTags(updateData)
     : getNoteTags(oldNote);
+  const nowTs = Timestamp.now();
   const data = {
     ...updateData,
     category: primaryCat,
     categories: newCats,
     tag: newTags[0] || null,
     tags: newTags,
-    updatedAt: Timestamp.now()
+    updatedAt: nowTs
   };
   const merged = { ...oldNote, ...data };
   const allCats = Array.from(new Set([...oldCats, ...newCats]));
 
   await runTransaction(db, async (t) => {
-    const snaps = await Promise.all(allCats.map(c => t.get(catIndexRef(uid, c))));
+    const shardStates = await readCategoryShardsInTx(t, uid, allCats);
     t.update(noteRef, data);
     const countUpdates: Record<string, any> = {};
 
-    allCats.forEach((c, idx) => {
-      const snap = snaps[idx];
-      const existingList: NoteIndexItem[] = snap.exists() ? (snap.data().notes || []) : [];
+    allCats.forEach((c) => {
+      const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
+      const existingList = [...state.notes];
       const isInCat = newCats.includes(c);
 
       if (isInCat) {
@@ -200,12 +364,11 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
         const pos = existingList.findIndex(n => n.id === noteId);
         if (pos !== -1) existingList[pos] = item;
         else existingList.push(item);
-        warnIfIndexTooLarge(c, existingList);
-        t.set(catIndexRef(uid, c), { notes: existingList }, { merge: true });
+        writeCategoryShardsInTx(t, uid, c, existingList, state.prevShardCount);
         countUpdates[c] = existingList.length;
       } else {
         const filtered = existingList.filter(n => n.id !== noteId);
-        t.set(catIndexRef(uid, c), { notes: filtered }, { merge: true });
+        writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
         countUpdates[c] = filtered.length;
       }
     });
@@ -214,9 +377,20 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
       t.set(metaRefOf(uid), { categoryCount: countUpdates }, { merge: true });
     }
   });
+
+  if (typeof merged.body === 'string' || merged.locked !== undefined) {
+    upsertNoteBodiesToLocalDb(uid, [
+      {
+        id: noteId,
+        body: typeof merged.body === 'string' ? merged.body : undefined,
+        locked: !!merged.locked,
+        updatedMs: nowTs.toMillis(),
+      },
+    ]).catch(() => {});
+  }
 }
 
-// 백그라운드 임베딩 생성/무효화 완료 시 카테고리 인덱스 내 해당 메모의 임베딩 메타데이터 동기화
+// 백그라운드 임베딩 생성/무효화 완료 시 카테고리 샤드 인덱스 내 해당 메모의 임베딩 메타데이터 동기화
 export async function updateNoteIndexEmbeddingMeta(
   noteId: string,
   categories: string[],
@@ -229,13 +403,12 @@ export async function updateNoteIndexEmbeddingMeta(
   if (targetCats.length === 0) return;
 
   await runTransaction(db, async (t) => {
-    const snaps = await Promise.all(targetCats.map(c => t.get(catIndexRef(uid, c))));
-    targetCats.forEach((c, idx) => {
-      const snap = snaps[idx];
-      if (!snap.exists()) return;
-      const existingList: NoteIndexItem[] = snap.data().notes || [];
+    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
+    targetCats.forEach((c) => {
+      const state = shardStates.get(c);
+      if (!state || !state.exists) return;
       let changed = false;
-      const updatedList = existingList.map(item => {
+      const updatedList = state.notes.map(item => {
         if (item.id !== noteId) return item;
         changed = true;
         return {
@@ -245,30 +418,29 @@ export async function updateNoteIndexEmbeddingMeta(
         };
       });
       if (changed) {
-        t.set(catIndexRef(uid, c), { notes: updatedList }, { merge: true });
+        writeCategoryShardsInTx(t, uid, c, updatedList, state.prevShardCount);
       }
     });
   });
 }
 
-// 메모 삭제: 메모 문서 + 속해 있던 모든 카테고리 인덱스 + 카운트를 하나의 트랜잭션으로 처리
+// 메모 삭제: 메모 문서 + 속해 있던 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리
 export async function deleteNoteWithIndex(noteId: string, oldNote: Partial<Note>) {
   const uid = requireUid();
   const oldCats = getNoteCategories(oldNote);
 
   await runTransaction(db, async (t) => {
-    const snaps = await Promise.all(oldCats.map(c => t.get(catIndexRef(uid, c))));
+    const shardStates = await readCategoryShardsInTx(t, uid, oldCats);
     t.delete(doc(db, 'notes', noteId));
     const countUpdates: Record<string, any> = {};
     let wasRemovedFromAny = false;
 
-    oldCats.forEach((c, idx) => {
-      const snap = snaps[idx];
-      const notesIndex: NoteIndexItem[] = snap.exists() ? (snap.data().notes || []) : [];
-      const filtered = notesIndex.filter(n => n.id !== noteId);
-      t.set(catIndexRef(uid, c), { notes: filtered }, { merge: true });
+    oldCats.forEach((c) => {
+      const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
+      const filtered = state.notes.filter(n => n.id !== noteId);
+      writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
       countUpdates[c] = filtered.length;
-      if (filtered.length !== notesIndex.length) {
+      if (filtered.length !== state.notes.length) {
         wasRemovedFromAny = true;
       }
     });
@@ -286,7 +458,7 @@ export async function deleteNoteWithIndex(noteId: string, oldNote: Partial<Note>
   });
 }
 
-// 카테고리 인덱스를 notes 컬렉션 기준으로 재구성 (단일 category + 복수 categories 모두 포함)
+// 카테고리 인덱스를 notes 컬렉션 기준으로 재구성 (단일 category + 복수 categories + 샤딩 모두 포함)
 export async function rebuildCategoryIndex(catId: string) {
   const uid = requireUid();
   const qSingle = query(collection(db, 'notes'),
@@ -297,16 +469,151 @@ export async function rebuildCategoryIndex(catId: string) {
     where('categories', 'array-contains', catId));
   const [snapSingle, snapMulti] = await Promise.all([getDocs(qSingle), getDocs(qMulti)]);
   const map = new Map<string, NoteIndexItem>();
-  snapSingle.docs.forEach(d => map.set(d.id, toIndexItem(d.id, d.data(), catId)));
-  snapMulti.docs.forEach(d => map.set(d.id, toIndexItem(d.id, d.data(), catId)));
-  const notesIndex = Array.from(map.values());
-  warnIfIndexTooLarge(catId, notesIndex);
+  const bodyUpdates: Array<{ id: string; body?: string; locked?: boolean; updatedMs?: number }> = [];
 
-  // 인덱스와 카운트를 트랜잭션으로 원자적 갱신
+  for (const d of [...snapSingle.docs, ...snapMulti.docs]) {
+    const data = d.data();
+    map.set(d.id, toIndexItem(d.id, data, catId));
+    bodyUpdates.push({
+      id: d.id,
+      body: typeof data.body === 'string' ? data.body : '',
+      locked: !!data.locked,
+      updatedMs: toMillis(data.updatedAt) || toMillis(data.createdAt) || Date.now(),
+    });
+  }
+  const notesIndex = Array.from(map.values());
+
   await runTransaction(db, async (t) => {
-    t.set(catIndexRef(uid, catId), { notes: notesIndex });
+    const stateMap = await readCategoryShardsInTx(t, uid, [catId]);
+    const prevShardCount = stateMap.get(catId)?.prevShardCount || 1;
+    writeCategoryShardsInTx(t, uid, catId, notesIndex, prevShardCount);
     t.set(metaRefOf(uid), { categoryCount: { [catId]: notesIndex.length } }, { merge: true });
   });
+
+  if (bodyUpdates.length > 0) {
+    upsertNoteBodiesToLocalDb(uid, bodyUpdates).catch(() => {});
+  }
+}
+
+/**
+ * 메모 제목이 변경되었을 때 기존 제목을 [[이전 제목]]으로 참조하던 다른 메모들의 본문과 인덱스를 자동으로 일괄 갱신합니다.
+ */
+export async function propagateNoteTitleRename(
+  renamedNoteId: string,
+  oldTitle: string,
+  newTitle: string
+): Promise<number> {
+  if (!appState.currentUser) return 0;
+  const normOld = normalizeWikiLinkKey(oldTitle);
+  const normNew = normalizeWikiLinkKey(newTitle);
+  if (!normOld || !normNew || normOld === normNew) return 0;
+
+  const idKey = `id:${renamedNoteId}`;
+  const candidates = (appState.allNotesCache || []).filter(item => {
+    if (!item?.id || item.id === renamedNoteId) return false;
+    if (Array.isArray(item.links)) {
+      return item.links.includes(normOld) || item.links.includes(idKey);
+    }
+    return (item.snippet || '').toLowerCase().includes(`[[${normOld}`);
+  });
+
+  if (candidates.length === 0) return 0;
+
+  let updatedCount = 0;
+  for (const cand of candidates) {
+    try {
+      const full = await getSingleNote(cand.id);
+      if (!full || typeof full.body !== 'string') continue;
+      const replaced = replaceRenamedWikiLinks(full.body, oldTitle, newTitle, renamedNoteId);
+      if (!replaced.changed) continue;
+      await updateNoteWithIndex(cand.id, { body: replaced.body }, full);
+      updatedCount++;
+    } catch (e) {
+      console.warn(`위키 링크 제목 자동 갱신 실패 (${cand.id}):`, e);
+    }
+  }
+  return updatedCount;
+}
+
+/**
+ * 비잠금 긴 메모(snippet >= 200자) 중 아직 로컬 전체 본문 검색 캐시가 없거나 구버전인 메모를 배치로 조회해 채웁니다.
+ * 최초 1회 동기화 후에는 IndexedDB에 영구 유지되어 이후 추가 네트워크 읽기가 발생하지 않습니다.
+ */
+let bodySyncPromise: Promise<boolean> | null = null;
+export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
+  if (bodySyncPromise) return bodySyncPromise;
+  const uid = appState.currentUser?.uid;
+  if (!uid) return Promise.resolve(false);
+
+  bodySyncPromise = (async () => {
+    try {
+      const allItems = appState.allNotesCache || [];
+      if (allItems.length === 0) return false;
+
+      const missingIds: string[] = [];
+      const shortItemsToSeed: Array<{ id: string; body: string; locked: boolean; updatedMs: number }> = [];
+
+      for (const item of allItems) {
+        if (!item?.id) continue;
+        if (item.locked) continue;
+        const itemUpdatedMs = toMillis(item.updatedAt) || toMillis(item.createdAt) || 1;
+        const cached = getCachedBodyRecord(item.id);
+        if (cached && cached.updatedMs >= itemUpdatedMs) continue;
+
+        const snip = item.snippet || '';
+        // 200자 미만 메모는 snippet 자체가 곧 전체 본문이므로 네트워크 조회 없이 즉시 시드
+        if (snip.length < SNIPPET_LEN) {
+          shortItemsToSeed.push({
+            id: item.id,
+            body: snip,
+            locked: false,
+            updatedMs: itemUpdatedMs,
+          });
+        } else {
+          missingIds.push(item.id);
+        }
+      }
+
+      let updatedAny = false;
+      if (shortItemsToSeed.length > 0) {
+        await upsertNoteBodiesToLocalDb(uid, shortItemsToSeed);
+        updatedAny = true;
+      }
+
+      const CHUNK_SIZE = 30;
+      for (let i = 0; i < missingIds.length; i += CHUNK_SIZE) {
+        const chunk = missingIds.slice(i, i + CHUNK_SIZE);
+        try {
+          const qDocs = query(
+            collection(db, 'notes'),
+            where('uid', '==', uid),
+            where(documentId(), 'in', chunk)
+          );
+          const snap = await getDocs(qDocs);
+          const fetched = snap.docs.map(d => {
+            const data = d.data();
+            return {
+              id: d.id,
+              body: typeof data.body === 'string' ? data.body : '',
+              locked: !!data.locked,
+              updatedMs: toMillis(data.updatedAt) || toMillis(data.createdAt) || Date.now(),
+            };
+          });
+          if (fetched.length > 0) {
+            await upsertNoteBodiesToLocalDb(uid, fetched);
+            updatedAny = true;
+          }
+        } catch (e) {
+          console.warn('본문 검색 캐시 배치 동기화 오류:', e);
+        }
+      }
+      return updatedAny;
+    } finally {
+      bodySyncPromise = null;
+    }
+  })();
+
+  return bodySyncPromise;
 }
 
 export function subscribeUserMeta(
@@ -347,6 +654,97 @@ export async function syncUserMetaCounts(categoryCount: Record<string, number>, 
     { categoryCount: cleanCategoryCount, totalNotesCount: Math.max(0, totalNotesCount) },
     { merge: true }
   );
+}
+
+/**
+ * 단일 카테고리의 기본 샤드 및(존재하는 경우) 오버플로우 샤드들을 동적으로 구독하여 병합 전달합니다.
+ */
+function subscribeCategoryShardsInternal(
+  uid: string,
+  catId: string,
+  onChange: (notes: NoteIndexItem[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  let activeShardCount = 1;
+  const shardNotes = new Map<number, NoteIndexItem[]>();
+  const loadedShards = new Set<number>();
+  const overflowUnsubs = new Map<number, () => void>();
+  let isDisposed = false;
+
+  const emitIfReady = () => {
+    if (isDisposed) return;
+    for (let s = 0; s < activeShardCount; s++) {
+      if (!loadedShards.has(s)) return;
+    }
+    const mergedLists: NoteIndexItem[][] = [];
+    for (let s = 0; s < activeShardCount; s++) {
+      mergedLists.push(shardNotes.get(s) || []);
+    }
+    onChange(dedupeIndexItems(mergedLists.flat()));
+  };
+
+  const syncOverflowListeners = (nextShardCount: number) => {
+    // 줄어든 샤드 구독 해제
+    for (const [s, unsub] of Array.from(overflowUnsubs.entries())) {
+      if (s >= nextShardCount) {
+        unsub();
+        overflowUnsubs.delete(s);
+        shardNotes.delete(s);
+        loadedShards.delete(s);
+      }
+    }
+    // 새로 늘어난 오버플로우 샤드 구독 추가
+    for (let s = 1; s < nextShardCount; s++) {
+      if (overflowUnsubs.has(s)) continue;
+      const shardIdx = s;
+      const unsub = onSnapshot(
+        catIndexRef(uid, catId, shardIdx),
+        snap => {
+          shardNotes.set(shardIdx, snap.exists() ? (snap.data()?.notes || []) : []);
+          loadedShards.add(shardIdx);
+          emitIfReady();
+        },
+        err => {
+          console.warn(`오버플로우 샤드 구독 오류 (${catId}__s${shardIdx}):`, err);
+          shardNotes.set(shardIdx, []);
+          loadedShards.add(shardIdx);
+          emitIfReady();
+        }
+      );
+      overflowUnsubs.set(shardIdx, unsub);
+    }
+  };
+
+  const primaryUnsub = onSnapshot(
+    catIndexRef(uid, catId, 0),
+    snap => {
+      if (!snap.exists()) {
+        activeShardCount = 1;
+        syncOverflowListeners(1);
+        shardNotes.set(0, []);
+        loadedShards.add(0);
+        emitIfReady();
+        return;
+      }
+      const data = snap.data() || {};
+      const nextShardCount = Math.max(1, Number(data.shardCount) || 1);
+      activeShardCount = nextShardCount;
+      shardNotes.set(0, data.notes || []);
+      loadedShards.add(0);
+      syncOverflowListeners(nextShardCount);
+      emitIfReady();
+    },
+    err => {
+      onError?.(err);
+    }
+  );
+
+  return () => {
+    isDisposed = true;
+    primaryUnsub();
+    overflowUnsubs.forEach(u => u());
+    overflowUnsubs.clear();
+  };
 }
 
 // 9개 카테고리 인덱스를 모두 구독하여 병합 (복수 카테고리 메모는 ID 기준으로 중복 제거 후 병합)
@@ -392,6 +790,9 @@ export function subscribeAllNotes(
           });
         } else {
           existing.categories = Array.from(new Set([...getNoteCategories(existing), ...getNoteCategories(item), c]));
+          if ((!existing.links || existing.links.length === 0) && Array.isArray(item.links) && item.links.length > 0) {
+            existing.links = item.links;
+          }
           if (!existing.embeddingUpdatedAt && item.embeddingUpdatedAt) {
             existing.embeddingUpdatedAt = item.embeddingUpdatedAt;
             existing.embeddingModel = item.embeddingModel || existing.embeddingModel;
@@ -411,10 +812,11 @@ export function subscribeAllNotes(
   };
 
   const unsubs = categoryKeys.map(cat =>
-    onSnapshot(
-      catIndexRef(uid, cat),
-      snap => {
-        perCategory[cat] = snap.exists() ? (snap.data().notes || []) : [];
+    subscribeCategoryShardsInternal(
+      uid,
+      cat,
+      notes => {
+        perCategory[cat] = notes;
         erroredCats.delete(cat);
         initialLoaded.add(cat);
         scheduleNotifyIfReady();
@@ -434,21 +836,30 @@ export function subscribeAllNotes(
   };
 }
 
-// 단일 카테고리 인덱스 구독 (목록 화면용 — 본문 전체 문서를 읽지 않음)
+// 단일 카테고리 인덱스 구독 (목록 화면용 — 오버플로우 샤드 자동 병합)
 export function subscribeCategoryIndex(catId: string, onChange: (notes: NoteIndexItem[]) => void, onError: (err: Error) => void) {
   if (!appState.currentUser) {
     console.warn(`subscribeCategoryIndex: 사용자 인증 완료 전 호출됨 (catId: ${catId})`);
     return () => {};
   }
-  return onSnapshot(catIndexRef(appState.currentUser.uid, catId), snap => {
-    onChange(snap.exists() ? (snap.data().notes || []) : []);
-  }, onError);
+  return subscribeCategoryShardsInternal(appState.currentUser.uid, catId, onChange, onError);
 }
 
 export async function getSingleNote(noteId: string) {
   const docSnap = await getDoc(doc(db, 'notes', noteId));
   if (docSnap.exists()) {
-    return { id: docSnap.id, ...docSnap.data() } as Note;
+    const note = { id: docSnap.id, ...docSnap.data() } as Note;
+    if (appState.currentUser?.uid) {
+      upsertNoteBodiesToLocalDb(appState.currentUser.uid, [
+        {
+          id: note.id!,
+          body: note.body || '',
+          locked: !!note.locked,
+          updatedMs: toMillis(note.updatedAt) || toMillis(note.createdAt) || Date.now(),
+        },
+      ]).catch(() => {});
+    }
+    return note;
   }
   return null;
 }

@@ -5,6 +5,7 @@ import { showToast } from '../utils/toast';
 import { currentScreen, showAppScreen } from '../pwa';
 import { NoteIndexItem } from '../types';
 import { $, openDialog, closeDialog } from './dom';
+import { requestVerifiedPin } from './pinModal';
 
 export interface SearchModuleDeps {
   getAi: () => Promise<typeof import('../services/ai')>;
@@ -241,9 +242,17 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   async function openAiConfigModal() {
     if (!aiConfigModal) return;
     const ai = await deps.getAi();
+    if (!ai.hasAiCredentials() && ai.hasPendingCloudEncryptedAiConfig()) {
+      await ai.syncAiConfigFromUserMeta(() =>
+        requestVerifiedPin(
+          'AI 설정 복호화',
+          '클라우드에 암호화된 API 키를 불러오려면 4자리 암호를 입력해주세요'
+        )
+      );
+    }
     if (aiApiKeyInput) aiApiKeyInput.value = ai.getGeminiApiKey();
     if (aiProxyUrlInput) aiProxyUrlInput.value = ai.getAiProxyUrl();
-    if (aiSyncCloudCb) aiSyncCloudCb.checked = false;
+    if (aiSyncCloudCb) aiSyncCloudCb.checked = ai.isAiCloudSyncEnabled();
     openDialog(aiConfigModal);
   }
 
@@ -397,6 +406,14 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       return;
     }
     const ai = await deps.getAi();
+    if (!ai.hasAiCredentials() && appState.currentUser) {
+      await ai.syncAiConfigFromUserMeta(() =>
+        requestVerifiedPin(
+          'AI 설정 복호화',
+          '클라우드에 암호화된 API 키를 불러오려면 4자리 암호를 입력해주세요'
+        )
+      );
+    }
     if (!ai.hasAiCredentials()) {
       showToast('AI 검색을 위해 먼저 Gemini API 키를 설정해주세요 ✨');
       openAiConfigModal();
@@ -859,8 +876,25 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       aiConfigSave.disabled = true;
       try {
         const ai = await deps.getAi();
-        await ai.saveAiConfig(key, proxy, syncCloud);
-        showToast(key || proxy ? 'AI 설정이 저장되었어요 ✨' : 'AI 설정이 초기화되었어요');
+        let pinForEnc: string | null = null;
+        if (syncCloud && (key || proxy) && appState.currentUser) {
+          closeAiConfigModal();
+          pinForEnc = await requestVerifiedPin(
+            'AI 설정 암호화 동기화',
+            'API 키를 AES-GCM으로 암호화하여 동기화하려면 4자리 암호를 입력해주세요'
+          );
+          if (!pinForEnc) {
+            openDialog(aiConfigModal);
+            showToast('암호 확인이 취소되어 클라우드 동기화를 진행하지 않았어요');
+            return;
+          }
+        }
+        await ai.saveAiConfig(key, proxy, syncCloud, pinForEnc);
+        showToast(
+          key || proxy
+            ? (syncCloud ? 'API 키가 암호화되어 계정에 동기화되었어요 🔒' : 'AI 설정이 이 기기에 저장되었어요 ✨')
+            : 'AI 설정이 초기화되었어요'
+        );
         closeAiConfigModal();
       } catch (e: any) {
         showToast('설정 저장 실패: ' + (e?.message || '오류'));
@@ -885,7 +919,21 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           showToast('먼저 Gemini API 키를 입력하고 저장해주세요');
           return;
         }
-        await ai.saveAiConfig(tempKey, tempProxy, aiSyncCloudCb ? aiSyncCloudCb.checked : false);
+        const wantCloudSync = aiSyncCloudCb ? aiSyncCloudCb.checked : false;
+        let pinForEnc: string | null = null;
+        if (wantCloudSync && appState.currentUser) {
+          closeAiConfigModal();
+          pinForEnc = await requestVerifiedPin(
+            'AI 설정 암호화 동기화',
+            'API 키를 AES-GCM으로 암호화하여 동기화하려면 4자리 암호를 입력해주세요'
+          );
+          openDialog(aiConfigModal);
+          if (!pinForEnc) {
+            showToast('암호 확인이 취소되었어요');
+            return;
+          }
+        }
+        await ai.saveAiConfig(tempKey, tempProxy, wantCloudSync, pinForEnc);
       }
       btnBackfillEmbeddings.disabled = true;
       btnBackfillEmbeddings.textContent = '⏳ 변환 중...';

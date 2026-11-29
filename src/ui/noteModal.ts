@@ -8,7 +8,8 @@ import {
   getNoteTags,
   createNoteWithIndex,
   updateNoteWithIndex,
-  updateNoteIndexEmbeddingMeta
+  updateNoteIndexEmbeddingMeta,
+  propagateNoteTitleRename
 } from '../services/database';
 import { escHtml, scoreKoreanTitleMatch, highlightKoreanTitleMatch } from '../utils/formatter';
 import { collectImagePaths } from '../utils/imagePaths';
@@ -1310,6 +1311,17 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         deps.onCacheNoteUpdated(appState.editingNoteId, { ...updateData, body } as any, deps.getDetailFrom());
         deps.openDetail(appState.currentNote, deps.getDetailFrom());
 
+        // 제목이 변경된 경우 이 메모를 [[이전 제목]]으로 참조하던 다른 메모들의 링크도 자동으로 갱신
+        if ((oldNote.title || '').trim() !== title) {
+          const editedId = appState.editingNoteId;
+          const prevTitle = oldNote.title || '';
+          propagateNoteTitleRename(editedId, prevTitle, title)
+            .then(cnt => {
+              if (cnt > 0) showToast(`연결된 메모 ${cnt}건의 위키 링크 제목도 함께 갱신했어요 🔗`);
+            })
+            .catch(err => console.warn('위키 링크 일괄 갱신 오류:', err));
+        }
+
         runBackgroundEmbeddingPipeline({
           noteId: appState.editingNoteId,
           uid: appState.currentUser?.uid || '',
@@ -1716,13 +1728,40 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   const voiceBtn = $('voice-btn');
   if (voiceBtn) {
+    // 음성 버튼 클릭 시 본문(#note-body) 포커스 해제 전 커서 위치를 보존
+    voiceBtn.addEventListener('pointerdown', () => {
+      if (noteBodyEl && document.activeElement === noteBodyEl) {
+        lastKnownBodySelection = {
+          start: noteBodyEl.selectionStart ?? noteBodyEl.value.length,
+          end: noteBodyEl.selectionEnd ?? noteBodyEl.value.length,
+          scrollTop: noteBodyEl.scrollTop
+        };
+        hasKnownBodySelection = true;
+      }
+    }, { passive: true });
+
     voiceBtn.onclick = () => {
       if (isRecording) { stopRecording(); return; }
       const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
       if (!SR) { showToast('이 브라우저는 음성 입력을 지원하지 않아요'); return; }
       const bodyTa = $('note-body') as HTMLTextAreaElement | null;
-      const rawBaseText = bodyTa ? bodyTa.value : '';
-      const baseText = rawBaseText && !/\s$/.test(rawBaseText) ? rawBaseText + ' ' : rawBaseText;
+      const fullVal = bodyTa ? bodyTa.value : '';
+      const isBodyFocused = bodyTa && document.activeElement === bodyTa;
+      const rawStart = bodyTa
+        ? (isBodyFocused
+            ? (bodyTa.selectionStart ?? fullVal.length)
+            : (hasKnownBodySelection ? Math.min(lastKnownBodySelection.start, fullVal.length) : fullVal.length))
+        : 0;
+      const rawEnd = bodyTa
+        ? (isBodyFocused
+            ? (bodyTa.selectionEnd ?? rawStart)
+            : (hasKnownBodySelection ? Math.max(rawStart, Math.min(lastKnownBodySelection.end, fullVal.length)) : rawStart))
+        : 0;
+
+      const beforeCursor = fullVal.slice(0, rawStart);
+      const afterCursor = fullVal.slice(rawEnd);
+      const prefix = beforeCursor && !/\s$/.test(beforeCursor) ? beforeCursor + ' ' : beforeCursor;
+      const suffix = afterCursor && !/^\s/.test(afterCursor) ? ' ' + afterCursor : afterCursor;
       let finalText = '';
 
       recognition = new SR();
@@ -1736,7 +1775,16 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           else interim += e.results[i][0].transcript;
         }
         if (bodyTa) {
-          bodyTa.value = baseText + finalText + interim;
+          const spoken = finalText + interim;
+          bodyTa.value = prefix + spoken + suffix;
+          const caret = prefix.length + spoken.length;
+          lastKnownBodySelection = { start: caret, end: caret, scrollTop: bodyTa.scrollTop };
+          hasKnownBodySelection = true;
+          try {
+            if (document.activeElement === bodyTa) {
+              bodyTa.setSelectionRange(caret, caret);
+            }
+          } catch {}
           scheduleSaveDraft();
         }
       };

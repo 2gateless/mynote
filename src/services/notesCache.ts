@@ -1,13 +1,25 @@
-// ── IndexedDB 기반 메모 인덱스 영구 로컬 캐시 레이어
-// localStorage(5MB 한계 및 동기 블로킹)를 대체하여 수천 건의 메모도 0초대로 고속 로드합니다.
+// ── IndexedDB 기반 메모 인덱스 및 전체 본문 검색 색인 영구 로컬 캐시 레이어
+// localStorage(5MB 한계 및 동기 블로킹)를 대체하여 수천 건의 메모도 0초대로 고속 로드하고,
+// Firestore 인덱스의 200자 snippet 한계를 넘어 비잠금 메모 전체 본문에 대한 실시간 키워드 검색을 지원합니다.
 import { NoteIndexItem } from '../types';
+import { stripMarkupForSearch } from '../utils/formatter';
 
 const DB_NAME = 'mynote_cache_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'note_index';
+const BODY_STORE_NAME = 'note_bodies';
 const CACHE_KEY = 'all_notes_index';
 
+export interface LocalNoteBodyRecord {
+  id: string;
+  uid: string;
+  plainLower: string;
+  updatedMs: number;
+}
+
 let dbPromise: Promise<IDBDatabase | null> | null = null;
+const memoryBodyMap = new Map<string, LocalNoteBodyRecord>();
+let isMemoryBodyHydrated = false;
 
 function getDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -20,6 +32,9 @@ function getDb(): Promise<IDBDatabase | null> {
         const db = req.result;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           db.createObjectStore(STORE_NAME);
+        }
+        if (!db.objectStoreNames.contains(BODY_STORE_NAME)) {
+          db.createObjectStore(BODY_STORE_NAME, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -81,17 +96,89 @@ export async function loadNotesFromLocalDb(): Promise<NoteIndexItem[] | null> {
 }
 
 /**
- * 로그아웃 시 로컬 캐시 삭제
+ * 메모의 정제된 전체 본문 검색 텍스트를 동기적으로 반환합니다 (인메모리 히트 시 0ms).
  */
-export async function clearNotesLocalDb(): Promise<void> {
+export function getCachedPlainBodyLower(noteId: string): string | undefined {
+  return memoryBodyMap.get(noteId)?.plainLower;
+}
+
+export function getCachedBodyRecord(noteId: string): LocalNoteBodyRecord | undefined {
+  return memoryBodyMap.get(noteId);
+}
+
+/**
+ * IndexedDB에 저장된 전체 본문 검색 캐시를 메모리 맵으로 1회 복원합니다.
+ */
+export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean> {
+  if (!uid) return false;
+  if (isMemoryBodyHydrated) return memoryBodyMap.size > 0;
   const db = await getDb();
-  if (!db) return;
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return false;
 
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-      store.delete(CACHE_KEY);
+      const tx = db.transaction(BODY_STORE_NAME, 'readonly');
+      const store = tx.objectStore(BODY_STORE_NAME);
+      const req = store.getAll();
+      req.onsuccess = () => {
+        const rows = (req.result || []) as LocalNoteBodyRecord[];
+        let loadedAny = false;
+        for (const r of rows) {
+          if (r && r.id && r.uid === uid && typeof r.plainLower === 'string') {
+            memoryBodyMap.set(r.id, r);
+            loadedAny = true;
+          }
+        }
+        isMemoryBodyHydrated = true;
+        resolve(loadedAny);
+      };
+      req.onerror = () => resolve(false);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+/**
+ * 단일 또는 복수 메모의 전체 본문을 정제하여 검색 캐시(메모리 + IndexedDB)에 반영합니다.
+ * 잠금 메모(locked: true)는 즉시 캐시에서 파기합니다.
+ */
+export async function upsertNoteBodiesToLocalDb(
+  uid: string,
+  items: Array<{ id: string; body?: string; locked?: boolean; updatedMs?: number }>
+): Promise<void> {
+  if (!uid || items.length === 0) return;
+  const toPut: LocalNoteBodyRecord[] = [];
+  const toDelete: string[] = [];
+
+  for (const item of items) {
+    if (!item.id) continue;
+    if (item.locked) {
+      memoryBodyMap.delete(item.id);
+      toDelete.push(item.id);
+      continue;
+    }
+    if (typeof item.body === 'string') {
+      const rec: LocalNoteBodyRecord = {
+        id: item.id,
+        uid,
+        plainLower: stripMarkupForSearch(item.body).toLowerCase(),
+        updatedMs: item.updatedMs || Date.now(),
+      };
+      memoryBodyMap.set(item.id, rec);
+      toPut.push(rec);
+    }
+  }
+
+  const db = await getDb();
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BODY_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(BODY_STORE_NAME);
+      for (const id of toDelete) store.delete(id);
+      for (const r of toPut) store.put(r);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -100,3 +187,49 @@ export async function clearNotesLocalDb(): Promise<void> {
   });
 }
 
+export async function removeNoteBodiesFromLocalDb(noteIds: string[]): Promise<void> {
+  if (noteIds.length === 0) return;
+  for (const id of noteIds) memoryBodyMap.delete(id);
+  const db = await getDb();
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BODY_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(BODY_STORE_NAME);
+      for (const id of noteIds) store.delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/**
+ * 로그아웃 시 로컬 인덱스 및 전체 본문 캐시 모두 삭제
+ */
+export async function clearNotesLocalDb(): Promise<void> {
+  memoryBodyMap.clear();
+  isMemoryBodyHydrated = false;
+  const db = await getDb();
+  if (!db) return;
+
+  return new Promise((resolve) => {
+    try {
+      const storeNames = [STORE_NAME];
+      if (db.objectStoreNames.contains(BODY_STORE_NAME)) {
+        storeNames.push(BODY_STORE_NAME);
+      }
+      const tx = db.transaction(storeNames, 'readwrite');
+      tx.objectStore(STORE_NAME).delete(CACHE_KEY);
+      if (storeNames.includes(BODY_STORE_NAME)) {
+        tx.objectStore(BODY_STORE_NAME).clear();
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}

@@ -6,10 +6,11 @@ import {
   getNoteTags,
   subscribeUserMeta,
   syncUserMetaCounts,
-  subscribeAllNotes
+  subscribeAllNotes,
+  syncMissingNoteBodiesForSearch
 } from './services/database';
 import { showToast } from './utils/toast';
-import { stripMarkupForSearch } from './utils/formatter';
+import { stripMarkupForSearch, extractWikiLinks } from './utils/formatter';
 import {
   initPinModal,
   scheduleInitialPinSetupCheck,
@@ -19,7 +20,14 @@ import {
 } from './ui/pinModal';
 import { showAppScreen, showRootScreen, initPwaNavigation, currentScreen, registerServiceWorker } from './pwa';
 import { NoteIndexItem } from './types';
-import { saveNotesToLocalDb, loadNotesFromLocalDb, clearNotesLocalDb } from './services/notesCache';
+import {
+  saveNotesToLocalDb,
+  loadNotesFromLocalDb,
+  clearNotesLocalDb,
+  getCachedPlainBodyLower,
+  hydrateNoteBodiesFromLocalDb,
+  removeNoteBodiesFromLocalDb
+} from './services/notesCache';
 import { $, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
 import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
@@ -111,11 +119,16 @@ function schedulePersistSearchCache(notes: NoteIndexItem[]) {
 function getSearchIndex(): SearchIndexEntry[] {
   if (isSearchIndexDirty || !Array.isArray(appState.searchIndex)) {
     const notes = appState.allNotesCache || [];
-    appState.searchIndex = notes.map(n => ({
-      note: n,
-      // HTML 태그·URL·이미지 마크업을 제거한 순수 텍스트 기준으로 키워드 색인 생성
-      text: `${n.title || ''}\n${n.locked ? '' : stripMarkupForSearch(n.snippet || '')}\n${n.keywords || ''}\n${getNoteTags(n).join(' ')}`.toLowerCase()
-    }));
+    appState.searchIndex = notes.map(n => {
+      // 로컬 IndexedDB 전체 본문 캐시가 있으면 200자 이후 본문까지 모두 색인하고, 없으면 인덱스 snippet으로 폴백
+      const bodyLower = n.locked
+        ? ''
+        : (getCachedPlainBodyLower(n.id) ?? stripMarkupForSearch(n.snippet || '').toLowerCase());
+      return {
+        note: n,
+        text: `${n.title || ''}\n${bodyLower}\n${n.keywords || ''}\n${getNoteTags(n).join(' ')}`.toLowerCase()
+      };
+    });
     isSearchIndexDirty = false;
   }
   return appState.searchIndex;
@@ -242,6 +255,28 @@ function subscribeAllNotesCache() {
       } catch {}
       applyCounts(exactCounts);
       reconcileUserMetaIfNeeded(exactCounts, notes.length);
+
+      // 비잠금 긴 메모(200자 이상)의 전체 본문 검색 색인을 로컬 IndexedDB에서 복원 및 증분 보충
+      const uid = appState.currentUser?.uid;
+      if (uid) {
+        hydrateNoteBodiesFromLocalDb(uid)
+          .then(hydrated => {
+            if (hydrated) {
+              isSearchIndexDirty = true;
+              appState.searchIndex = null;
+            }
+            return syncMissingNoteBodiesForSearch();
+          })
+          .then(updated => {
+            if (updated) {
+              isSearchIndexDirty = true;
+              appState.searchIndex = null;
+              const qSync = searchApi?.shouldSyncSearchOnCacheUpdate();
+              if (qSync) searchApi.doSearch(qSync, true);
+            }
+          })
+          .catch(() => {});
+      }
     } else if (typeof lastCounts._total !== 'number') {
       const totalCnt = $('cnt-total-notes');
       if (totalCnt) totalCnt.textContent = String(notes.length);
@@ -361,6 +396,7 @@ listDetailApi = initListDetailModule({
   restoreSearchScreenIfHasContent: () => searchApi.restoreSearchScreenIfHasContent(),
   resetSearchUI: () => searchApi.resetSearchUI(),
   onCacheNoteDeleted: (noteId, detailFrom) => {
+    removeNoteBodiesFromLocalDb([noteId]).catch(() => {});
     if (Array.isArray(appState.allNotesCache)) {
       appState.allNotesCache = appState.allNotesCache.filter(n => n.id !== noteId);
       isSearchIndexDirty = true;
@@ -400,6 +436,7 @@ function handleCacheNoteUpdated(
         updatedAt: updated.updatedAt !== undefined ? updated.updatedAt : prev.updatedAt,
         locked: updated.locked ?? prev.locked,
         snippet: updated.locked ? '' : (typeof updated.body === 'string' ? updated.body.substring(0, 200) : prev.snippet),
+        links: updated.locked ? [] : (typeof updated.body === 'string' ? extractWikiLinks(updated.body) : prev.links),
       };
       isSearchIndexDirty = true;
       isNotesByTitleDirty = true;

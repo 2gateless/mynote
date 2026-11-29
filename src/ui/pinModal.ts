@@ -32,6 +32,9 @@ let firstPin = '';
 let currentInput = '';
 let isProcessingStep = false;
 let pendingResolve: ((ok: boolean) => void) | null = null;
+let lastVerifiedPinOnce: string | null = null;
+let customVerifyTitle: string | null = null;
+let customVerifyDesc: string | null = null;
 let hasTriggeredInitialSetup = false;
 let lockoutTimerInterval: any = null;
 let pinMetaSyncedUid: string | null = null;
@@ -55,7 +58,7 @@ function getLockoutRemainingMs(): number {
       localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
       localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
     }
-  } catch {}
+  } catch { }
   return 0;
 }
 
@@ -207,7 +210,7 @@ export function hasStoredLockPin(): boolean {
     if (localStorage.getItem(LOCK_PIN_HASH_KEY)) return true;
     const legacy = localStorage.getItem(LEGACY_LOCK_PIN_STORAGE_KEY);
     if (legacy && /^\d{4}$/.test(legacy)) return true;
-  } catch {}
+  } catch { }
   return false;
 }
 
@@ -252,7 +255,7 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
             localStorage.removeItem(LOCK_PIN_HASH_VER_KEY);
           }
           localStorage.removeItem(LEGACY_LOCK_PIN_STORAGE_KEY);
-        } catch {}
+        } catch { }
       } else {
         // 클라우드에 아직 없고 로컬에만 해시가 있다면 클라우드에 백업
         try {
@@ -266,7 +269,7 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
               { merge: true }
             );
           }
-        } catch {}
+        } catch { }
       }
 
       // 2) 24시간 잠금 만료 시각 & 실패 횟수 복원
@@ -277,7 +280,7 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
       if (remoteUntil > Date.now() && remoteUntil > localUntil) {
         try {
           localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(remoteUntil));
-        } catch {}
+        } catch { }
       }
 
       const remoteFails = Number(data.pinFailCount || 0);
@@ -285,7 +288,7 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
       if (remoteFails > localFails && (remoteUntil > Date.now() || localUntil === 0)) {
         try {
           localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
-        } catch {}
+        } catch { }
       }
 
       pinMetaSyncedUid = user.uid;
@@ -364,8 +367,8 @@ function updateModalTexts() {
     }
   } else {
     if (iconEl) iconEl.textContent = '🔒';
-    if (titleEl) titleEl.textContent = '잠긴 메모';
-    if (descEl) descEl.textContent = '메모를 열려면 4자리 암호를 입력해주세요';
+    if (titleEl) titleEl.textContent = customVerifyTitle || '잠긴 메모';
+    if (descEl) descEl.textContent = customVerifyDesc || '메모를 열려면 4자리 암호를 입력해주세요';
     if (actionsWrap && cancelBtn) {
       actionsWrap.style.display = 'block';
       cancelBtn.textContent = '취소';
@@ -456,6 +459,11 @@ function finishModal(result: boolean) {
   currentInput = '';
   firstPin = '';
   setupStep = 1;
+  customVerifyTitle = null;
+  customVerifyDesc = null;
+  if (!result) {
+    lastVerifiedPinOnce = null;
+  }
   renderDots();
   setErrorMsg('');
   if (pendingResolve) {
@@ -501,10 +509,27 @@ export async function verifyLockPinForNote(): Promise<boolean> {
     await syncPinFromUserMeta();
   }
   const savedPin = getStoredLockPin();
-  if (!savedPin) {
-    return openPinModal('setup', true);
+  const ok = !savedPin ? await openPinModal('setup', true) : await openPinModal('verify', true);
+  lastVerifiedPinOnce = null;
+  return ok;
+}
+
+/**
+ * Web Crypto(AES-GCM) 암·복호화 키 유도를 위해 4자리 PIN을 검증받고 1회용으로 반환합니다.
+ * 반환 직후 내부 임시 변수는 즉시 파기되어 메모리에 평문 PIN이 잔류하지 않습니다.
+ */
+export async function requestVerifiedPin(titleText?: string, descText?: string): Promise<string | null> {
+  if (appState.currentUser) {
+    await syncPinFromUserMeta();
   }
-  return openPinModal('verify', true);
+  lastVerifiedPinOnce = null;
+  customVerifyTitle = titleText || null;
+  customVerifyDesc = descText || null;
+  const savedPin = getStoredLockPin();
+  const ok = !savedPin ? await openPinModal('setup', true) : await openPinModal('verify', true);
+  const pin = ok ? lastVerifiedPinOnce : null;
+  lastVerifiedPinOnce = null;
+  return pin;
 }
 
 // 뒤로가기(PWA popstate)나 취소 버튼 처리
@@ -549,7 +574,9 @@ function handleFourDigitsEntered() {
         renderDots();
       } else {
         if (currentInput === firstPin) {
-          await setStoredLockPin(currentInput);
+          const confirmedPin = currentInput;
+          await setStoredLockPin(confirmedPin);
+          lastVerifiedPinOnce = confirmedPin;
           localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
           localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
           showToast('이 기기에 4자리 잠금 암호가 암호화되어 저장되었어요 🔒');
@@ -605,6 +632,7 @@ function handleFourDigitsEntered() {
     }
 
     if (isValid) {
+      lastVerifiedPinOnce = pinToVerify;
       // 검증 성공 시 실패 카운트 및 잠금 해제 (로컬 + 클라우드 동시 초기화)
       localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
       localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
@@ -613,7 +641,7 @@ function handleFourDigitsEntered() {
           doc(db, 'user_meta', appState.currentUser.uid),
           { pinFailCount: 0, pinLockoutUntil: null },
           { merge: true }
-        ).catch(() => {});
+        ).catch(() => { });
       }
       finishModal(true);
     } else {
@@ -637,7 +665,7 @@ function handleFourDigitsEntered() {
             doc(db, 'user_meta', appState.currentUser.uid),
             { pinFailCount: failCount },
             { merge: true }
-          ).catch(() => {});
+          ).catch(() => { });
         }
         const remain = MAX_FAIL_COUNT - failCount;
         setErrorMsg(`암호가 일치하지 않아요 (${failCount}/${MAX_FAIL_COUNT}회 오류 · ${remain}회 후 24시간 잠금)`, true);

@@ -17,6 +17,8 @@ import {
   splitTextIntoSearchChunks,
   computeTimeDecayBonus,
   computeProximityRerankBonus,
+  encryptAiConfigWithPin,
+  decryptAiConfigWithPin,
   EMBEDDING_VERSION,
   EMBEDDING_DIM
 } from '../src/services/ai';
@@ -119,5 +121,16 @@ describe('ai 서비스 순수 함수', () => {
       [['감기약'], ['복용법']]
     );
     expect(bonusExact).toBeGreaterThan(bonusScattered);
+  });
+
+  it('encryptAiConfigWithPin 및 decryptAiConfigWithPin은 PIN 기반 AES-GCM 암·복호화를 수행하고 잘못된 PIN을 거부해야 한다', async () => {
+    const original = { geminiApiKey: 'AIzaSySecretTestKey123', aiProxyUrl: 'https://proxy.example.com' };
+    const encrypted = await encryptAiConfigWithPin(original, '1234', 'user_uid_1');
+    expect(encrypted.cipherText).not.toContain('AIzaSySecretTestKey123');
+
+    const decrypted = await decryptAiConfigWithPin(encrypted, '1234', 'user_uid_1');
+    expect(decrypted).toEqual(original);
+
+    await expect(decryptAiConfigWithPin(encrypted, '9999', 'user_uid_1')).rejects.toThrow();
   });
 });

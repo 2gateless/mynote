@@ -11,7 +11,7 @@ import {
   deleteNoteWithIndex,
   updateNoteWithIndex
 } from '../services/database';
-import { escHtml, fmtDate, toMillis, parseMarkdownBody } from '../utils/formatter';
+import { escHtml, fmtDate, toMillis, parseMarkdownBody, normalizeWikiLinkKey } from '../utils/formatter';
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
 import { verifyLockPinForNote } from './pinModal';
@@ -221,7 +221,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       renderList();
 
       const needsRebuild =
-        notes.some(n => n.createdAt === undefined || n.pinned === undefined) ||
+        notes.some(
+          n =>
+            n.createdAt === undefined ||
+            n.pinned === undefined ||
+            (!n.locked && n.links === undefined && (n.snippet || '').length >= 200)
+        ) ||
         (notes.length === 0 && (deps.getLastCounts()[catId] || 0) > 0);
       if (needsRebuild && !rebuiltCats.has(catId)) {
         rebuiltCats.add(catId);
@@ -324,6 +329,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         const slot = $('detail-backlinks-slot');
         if (!slot) return;
         const allNotes = appState.allNotesCache || [];
+        const normTargetTitle = normalizeWikiLinkKey(noteTitleTrimmed);
+        const targetIdKey = note.id ? `id:${note.id}` : '';
         const linkPatternLower = `[[${noteTitleTrimmed.toLowerCase()}]]`;
         const referencingNotes: NoteIndexItem[] = [];
         for (let i = 0; i < allNotes.length; i++) {
@@ -333,7 +340,14 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           }
           const n = allNotes[i];
           if (!n?.id || n.id === note.id || n.locked) continue;
-          if ((n.snippet || '').toLowerCase().includes(linkPatternLower)) {
+          if (Array.isArray(n.links)) {
+            if (
+              (normTargetTitle && n.links.includes(normTargetTitle)) ||
+              (targetIdKey && n.links.includes(targetIdKey))
+            ) {
+              referencingNotes.push(n);
+            }
+          } else if ((n.snippet || '').toLowerCase().includes(linkPatternLower)) {
             referencingNotes.push(n);
           }
         }

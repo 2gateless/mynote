@@ -14,6 +14,49 @@ export function computeWrappedGalleryIndex(currentIndex: number, delta: number, 
   return ((currentIndex + delta) % total + total) % total;
 }
 
+export interface PinchZoomInput {
+  startScale: number;
+  startDist: number;
+  currentDist: number;
+  startPanX: number;
+  startPanY: number;
+  startMidX: number;
+  startMidY: number;
+  currentMidX: number;
+  currentMidY: number;
+  viewportCenterX: number;
+  viewportCenterY: number;
+  minScale?: number;
+  maxScale?: number;
+}
+
+/**
+ * 두 손가락 핀치 줌(Pinch-to-zoom) 시 두 손가락 중점이 가리키는 이미지 지점이
+ * 그대로 손가락 중점을 따라 이동·확대되도록 새 배율과 팬 좌표를 정밀 계산합니다.
+ */
+export function computePinchZoomState(input: PinchZoomInput): { scale: number; panX: number; panY: number } {
+  const minS = input.minScale ?? 1;
+  const maxS = input.maxScale ?? 5;
+  const safeStartDist = Math.max(1, input.startDist);
+  const rawScale = input.startScale * (Math.max(1, input.currentDist) / safeStartDist);
+  const clampedScale = Math.min(maxS, Math.max(minS, Math.round(rawScale * 100) / 100));
+
+  if (clampedScale <= 1) {
+    return { scale: 1, panX: 0, panY: 0 };
+  }
+
+  const scaleRatio = clampedScale / Math.max(0.01, input.startScale);
+  const relStartX = input.startMidX - input.viewportCenterX;
+  const relStartY = input.startMidY - input.viewportCenterY;
+  const midDeltaX = input.currentMidX - input.startMidX;
+  const midDeltaY = input.currentMidY - input.startMidY;
+
+  const panX = Math.round(relStartX - (relStartX - input.startPanX) * scaleRatio + midDeltaX);
+  const panY = Math.round(relStartY - (relStartY - input.startPanY) * scaleRatio + midDeltaY);
+
+  return { scale: clampedScale, panX, panY };
+}
+
 let imageModPromise: Promise<typeof import('../utils/image')> | null = null;
 function getImageMod() {
   if (!imageModPromise) imageModPromise = import('../utils/image');
@@ -238,7 +281,7 @@ export function initImageViewer() {
   let hasMoved = false;
   let rafId = 0;
 
-  // 다중 이미지 갤러리 상태
+  // 다중 이미지 갤러리 및 멀티터치 핀치 줌 상태
   let galleryUrls: string[] = [];
   let galleryIndex = 0;
   let isSwipingGallery = false;
@@ -247,6 +290,13 @@ export function initImageViewer() {
   let swipeStartY = 0;
   let swipeStartTime = 0;
   let swipeDeltaX = 0;
+  let isPinching = false;
+  let pinchStartDist = 1;
+  let pinchStartScale = 1;
+  let pinchStartPanX = 0;
+  let pinchStartPanY = 0;
+  let pinchStartMidX = 0;
+  let pinchStartMidY = 0;
 
   const viewer = document.getElementById('img-viewer');
   const viewerViewport = document.getElementById('img-viewer-viewport');
@@ -433,6 +483,7 @@ export function initImageViewer() {
   function closeImageViewer() {
     closeDialog(viewer);
     isPanning = false;
+    isPinching = false;
     isSwipingGallery = false;
     swipeAxis = null;
     viewerBlobCache.clear();
@@ -663,10 +714,39 @@ export function initImageViewer() {
       if (e.target === viewerViewport) closeImageViewer();
     });
 
-    // 모바일 터치 제스처 (1배율: 좌우 스와이프 순환 / 확대 상태: 드래그 Pan / 더블탭 2x 확대)
+    // 모바일 터치 제스처 (두 손가락: 핀치 줌 / 1배율: 좌우 스와이프 순환 / 확대 상태: 드래그 Pan / 더블탭 2x 확대)
     let lastViewerTouchEnd = 0;
+    const getTouchDistanceAndMid = (t1: Touch, t2: Touch) => ({
+      dist: Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY),
+      midX: (t1.clientX + t2.clientX) / 2,
+      midY: (t1.clientY + t2.clientY) / 2
+    });
+
     viewerViewport.addEventListener('touchstart', (e: TouchEvent) => {
       if ((e.target as HTMLElement).closest('.img-viewer-nav')) return;
+
+      if (e.touches.length === 2) {
+        clearTimeout(longPressTimer);
+        if (isSwipingGallery) {
+          isSwipingGallery = false;
+          swipeAxis = null;
+          swipeDeltaX = 0;
+          viewerPanX = 0;
+        }
+        isPanning = false;
+        isPinching = true;
+        hasMoved = true;
+        const { dist, midX, midY } = getTouchDistanceAndMid(e.touches[0], e.touches[1]);
+        pinchStartDist = Math.max(1, dist);
+        pinchStartScale = viewerScale;
+        pinchStartPanX = viewerPanX;
+        pinchStartPanY = viewerPanY;
+        pinchStartMidX = midX;
+        pinchStartMidY = midY;
+        viewerImg?.classList.add('dragging');
+        return;
+      }
+
       if (e.touches.length !== 1) {
         if (isSwipingGallery) {
           isSwipingGallery = false;
@@ -702,6 +782,34 @@ export function initImageViewer() {
     }, { passive: true });
 
     viewerViewport.addEventListener('touchmove', (e: TouchEvent) => {
+      if (isPinching && e.touches.length === 2) {
+        if (e.cancelable) e.preventDefault();
+        clearTimeout(longPressTimer);
+        hasMoved = true;
+        const { dist, midX, midY } = getTouchDistanceAndMid(e.touches[0], e.touches[1]);
+        const rect = viewerViewport.getBoundingClientRect();
+        const next = computePinchZoomState({
+          startScale: pinchStartScale,
+          startDist: pinchStartDist,
+          currentDist: dist,
+          startPanX: pinchStartPanX,
+          startPanY: pinchStartPanY,
+          startMidX: pinchStartMidX,
+          startMidY: pinchStartMidY,
+          currentMidX: midX,
+          currentMidY: midY,
+          viewportCenterX: rect.left + rect.width / 2,
+          viewportCenterY: rect.top + rect.height / 2,
+          minScale: 1,
+          maxScale: 5
+        });
+        viewerScale = next.scale;
+        viewerPanX = next.panX;
+        viewerPanY = next.panY;
+        scheduleDragTransform();
+        return;
+      }
+
       if (e.touches.length !== 1) return;
       const touch = e.touches[0];
 
@@ -732,10 +840,34 @@ export function initImageViewer() {
           scheduleDragTransform();
         }
       }
-    }, { passive: true });
+    }, { passive: false });
 
     viewerViewport.addEventListener('touchend', (e: TouchEvent) => {
       if ((e.target as HTMLElement).closest('.img-viewer-nav')) return;
+
+      if (isPinching) {
+        if (e.touches.length < 2) {
+          isPinching = false;
+          lastViewerTouchEnd = 0;
+          if (e.touches.length === 1 && viewerScale > 1.05) {
+            // 두 손가락 중 하나를 먼저 뗐을 때 남은 손가락으로 점프 없이 자연스럽게 Pan 이어가기
+            isPanning = true;
+            panStartX = e.touches[0].clientX;
+            panStartY = e.touches[0].clientY;
+            panStartPanX = viewerPanX;
+            panStartPanY = viewerPanY;
+          } else {
+            isPanning = false;
+            viewerImg?.classList.remove('dragging');
+            if (viewerScale <= 1.05) {
+              resetViewerZoom(true);
+            } else {
+              updateViewerTransform(false);
+            }
+          }
+        }
+        return;
+      }
 
       if (isPanning) {
         isPanning = false;
@@ -763,6 +895,7 @@ export function initImageViewer() {
 
     viewerViewport.addEventListener('touchcancel', () => {
       isPanning = false;
+      isPinching = false;
       if (isSwipingGallery) {
         isSwipingGallery = false;
         swipeAxis = null;
@@ -770,6 +903,8 @@ export function initImageViewer() {
         viewerPanX = 0;
         viewerImg?.classList.remove('dragging');
         updateViewerTransform(true);
+      } else {
+        viewerImg?.classList.remove('dragging');
       }
     }, { passive: true });
   }
@@ -778,6 +913,7 @@ export function initImageViewer() {
   if (viewer) {
     viewer.addEventListener('close', () => {
       isPanning = false;
+      isPinching = false;
       isSwipingGallery = false;
       swipeAxis = null;
       viewerBlobCache.clear();

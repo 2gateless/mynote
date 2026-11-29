@@ -7,13 +7,22 @@ vi.mock('../src/services/database', () => ({
   },
 }));
 
+vi.mock('dompurify', () => ({
+  default: {
+    sanitize: (html: string) => html,
+  },
+}));
+
 import {
   escHtml,
   toMillis,
   buildVideoEmbed,
+  parseMarkdownBody,
   linkify,
   scoreKoreanTitleMatch,
-  highlightKoreanTitleMatch
+  highlightKoreanTitleMatch,
+  extractWikiLinks,
+  replaceRenamedWikiLinks
 } from '../src/utils/formatter';
 
 describe('formatter 유틸리티', () => {
@@ -65,5 +74,29 @@ describe('formatter 유틸리티', () => {
     const hl = highlightKoreanTitleMatch('양자역학 <정리>', '양ㅈ');
     expect(hl).toContain('<mark class="search-hl">양자</mark>');
     expect(hl).toContain('&lt;정리&gt;');
+  });
+
+  it('parseMarkdownBody는 카카오TV embed/player/cliplink URL도 동영상 플레이어로 변환해야 한다', async () => {
+    const html = await parseMarkdownBody('영상 보기: https://tv.kakao.com/embed/player/cliplink/123456789');
+    expect(html).toContain('video-embed-wrap');
+    expect(html).toContain('Kakao TV');
+    expect(html).toContain('https://tv.kakao.com/embed/player/cliplink/123456789');
+  });
+
+  it('extractWikiLinks는 코드 블록을 제외하고 200자 이후의 [[제목]] 및 [[ID|제목]] 링크를 모두 추출해야 한다', () => {
+    const longPrefix = '가'.repeat(300);
+    const body = `${longPrefix}\n참고: [[양자역학 정리]] 그리고 [[note_abc12345|상대성이론]] \`[[코드내부무시]]\``;
+    const links = extractWikiLinks(body);
+    expect(links).toContain('양자역학 정리');
+    expect(links).toContain('id:note_abc12345');
+    expect(links).toContain('상대성이론');
+    expect(links).not.toContain('코드내부무시');
+  });
+
+  it('replaceRenamedWikiLinks는 코드 블록을 보존하면서 본문 내 변경된 제목의 위키 링크만 정확히 치환해야 한다', () => {
+    const raw = '본문 [[기존 제목]] 및 [[note_12345678|기존 제목]] 그리고 `[[기존 제목]]` 유지';
+    const res = replaceRenamedWikiLinks(raw, '기존 제목', '새 제목', 'note_12345678');
+    expect(res.changed).toBe(true);
+    expect(res.body).toBe('본문 [[새 제목]] 및 [[note_12345678|새 제목]] 그리고 `[[기존 제목]]` 유지');
   });
 });

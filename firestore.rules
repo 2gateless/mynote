@@ -1,0 +1,296 @@
+rules_version = '2';
+
+// ===============================================================
+// MyNote Cloud Firestore 보안 규칙 (firestore.rules)
+// ===============================================================
+//
+// [가정된 데이터 모델 (Assumed Data Model)]
+//
+// 1. 컬렉션: notes/{noteId}
+//    - 문서 ID: 자동 생성된 고유 ID
+//    - 주요 필드:
+//      * uid: string (필수, 최대 128자, 생성 시 본인 UID 고정 및 수정 불가) - 메모 소유자 UID
+//      * title: string (필수, 최대 200자) - 메모 제목
+//      * category: string (필수, 최대 60자) - 주 카테고리 키
+//      * categories: list<string> (선택, 최대 20개) - 복수 카테고리 목록
+//      * tag: string | null (선택, 최대 100자) - 주 서브 태그
+//      * tags: list<string> (선택, 최대 50개) - 복수 서브 태그 목록
+//      * body: string (선택, 최대 500,000자) - 메모 마크다운 본문
+//      * images: list<map> (선택, 최대 200개) - 첨부 이미지 메타데이터 배열
+//      * keywords: string (선택, 최대 500자) - 검색 키워드 문자열
+//      * links: list<string> (선택, 최대 500개) - 위키 링크 참조 목록
+//      * pinned: bool (선택) - 상단 핀 고정 여부
+//      * pinnedAt: timestamp | null (선택) - 상단 핀 고정 시각
+//      * locked: bool (선택) - 4자리 PIN 잠금 여부
+//      * embedding: list<number> | null (선택, 최대 768차원) - 시맨틱 검색 벡터
+//      * embeddingUpdatedAt: timestamp | null (선택) - 임베딩 갱신 시각
+//      * embeddingModel: string | null (선택, 최대 100자) - 임베딩 모델 식별자
+//      * createdAt: timestamp | null (선택, 설정 후 수정 불가) - 생성 시각
+//      * updatedAt: timestamp | null (선택) - 최종 수정 시각
+//
+// 2. 컬렉션: note_index/{indexDocId}
+//    - 문서 ID 형식:
+//      * 기본 샤드: ${uid}_${category} (예: abc123_memory, abc123_ref_science)
+//      * 오버플로우 샤드: ${uid}_${category}__s${shardIdx} (예: abc123_memory__s1)
+//    - 주요 필드:
+//      * notes: list<map> (선택/기본, 최대 5,000개) - 카테고리별 메모 요약 인덱스 항목 배열
+//      * shardCount: int (선택, 0 ~ 1,000) - 분할된 샤드 개수
+//      * updatedAt: timestamp | null (선택) - 인덱스 갱신 시각
+//    - 특이사항: 트랜잭션 내 존재하지 않는 인덱스 문서의 선행 조회(t.get)를 지원하기 위해
+//      문서 ID의 소유자 UID 접두사 패턴으로 읽기 권한을 검증함.
+//
+// 3. 컬렉션: user_meta/{userId}
+//    - 문서 ID: 사용자 본인의 Firebase Auth UID (userId == request.auth.uid)
+//    - 주요 필드 (모두 선택적 병합 저장 지원):
+//      * categoryCount: map (최대 30개 키) - 카테고리별 메모 수 집계
+//      * totalNotesCount: number (-10,000 ~ 1,000,000) - 전체 고유 메모 수
+//      * pinHash: string | null (최대 256자) - PBKDF2/SHA-256 잠금 PIN 해시
+//      * pinSalt: string | null (최대 128자) - 잠금 PIN 솔트
+//      * pinHashVer: string | null (최대 16자) - 해시 알고리즘 버전
+//      * pinFailCount: number (0 ~ 1,000) - 연속 PIN 인증 실패 횟수
+//      * pinLockoutUntil: timestamp | null - 24시간 잠금 해제 예정 시각
+//      * lastSecurityAlertAt: timestamp | null - 최근 보안 경고 발생 시각
+//      * geminiApiKey: string | null (최대 512자) - 레거시/동기화 AI API 키
+//      * aiProxyUrl: string | null (최대 2,048자) - AI 프록시 엔드포인트 URL
+//      * encryptedAiConfig: map | null - 암호화된 AI 설정 페이로드 (ver, salt, iv, cipherText)
+//
+// 4. 컬렉션: security_alerts/{alertId}
+//    - 문서 ID: 자동 생성된 고유 ID (Append-only 불변 감사 로그)
+//    - 필수 필드 (엄격한 화이트리스트 적용, 수정·삭제 영구 금지):
+//      * uid: string (필수, request.auth.uid와 일치) - 대상 사용자 UID
+//      * email: string (필수, 유효한 이메일 형식, 최대 320자) - 경고 수신 이메일
+//      * type: string (필수, 최대 64자) - 보안 이벤트 유형 (예: PIN_LOCKOUT_24H)
+//      * attempts: number (필수, 1 ~ 1,000) - 실패 시도 횟수
+//      * lockedUntil: timestamp (필수) - 잠금 만료 시각
+//      * createdAt: timestamp (필수) - 로그 기록 시각
+//      * userAgent: string (필수, 최대 1,024자) - 접속 브라우저/기기 정보
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // 공통 헬퍼 함수 (Helper Functions)
+    // ===============================================================
+
+    // 사용자 로그인(Firebase Auth Google OAuth) 여부 확인
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // 경로 파라미터 userId가 현재 인증된 사용자 본인인지 확인
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // 기존 문서(resource.data)의 uid 필드가 현재 인증된 사용자 본인인지 확인
+    function isDocOwner() {
+      return isAuthenticated() && resource != null && resource.data.uid == request.auth.uid;
+    }
+
+    // 문서 생성 시 uid 필드가 현재 인증된 사용자의 UID로 설정되었는지 확인
+    function uidMatchesAuth() {
+      return 'uid' in request.resource.data &&
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // 문서 수정 시 소유자 uid 필드가 변조되지 않았는지 확인
+    function uidNotModified() {
+      return 'uid' in request.resource.data &&
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // 기존 문서에 유효한 createdAt 타임스탬프가 존재하는 경우 수정되지 않았는지 확인
+    function isCreatedAtUnchanged() {
+      return !('createdAt' in resource.data) ||
+             resource.data.createdAt == null ||
+             ('createdAt' in request.resource.data &&
+              request.resource.data.createdAt == resource.data.createdAt);
+    }
+
+    // 필수 필드들이 모두 포함되어 있는지 확인
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // 허용된 필드 외의 임의 필드가 없는지 엄격히 확인 (불변 감사 로그용)
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // 이메일 문자열 형식 검증
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 320 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // note_index 문서 ID가 '${uid}_${category}' 또는 '${uid}_${category}__s${shardIdx}' 패턴으로 본인 소유인지 확인
+    function isNoteIndexOwner(indexDocId) {
+      return isAuthenticated() &&
+             indexDocId.size() <= 256 &&
+             indexDocId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_]+$');
+    }
+
+    // ===============================================================
+    // 도메인 데이터 검증 함수 (Domain Validators - create 및 update 공통 호출)
+    // ===============================================================
+
+    // 1. notes/{noteId} 문서 스키마 및 크기 검증 (기존/레거시 부분 필드 호환 유지)
+    function isValidNote(data) {
+      return data.keys().size() <= 30 &&
+             hasRequiredFields(data, ['uid', 'title', 'category']) &&
+             data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             data.title is string && data.title.size() <= 200 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+             (!('categories' in data) || data.categories == null ||
+               (data.categories is list && data.categories.size() <= 20 &&
+                (data.categories.size() == 0 || (data.categories[0] is string && data.categories[0].size() <= 60)))) &&
+             (!('tag' in data) || data.tag == null ||
+               (data.tag is string && data.tag.size() <= 100)) &&
+             (!('tags' in data) || data.tags == null ||
+               (data.tags is list && data.tags.size() <= 50 &&
+                (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 100)))) &&
+             (!('body' in data) || data.body == null ||
+               (data.body is string && data.body.size() <= 500000)) &&
+             (!('images' in data) || data.images == null ||
+               (data.images is list && data.images.size() <= 200 &&
+                (data.images.size() == 0 || data.images[0] is map))) &&
+             (!('keywords' in data) || data.keywords == null ||
+               (data.keywords is string && data.keywords.size() <= 500)) &&
+             (!('links' in data) || data.links == null ||
+               (data.links is list && data.links.size() <= 500 &&
+                (data.links.size() == 0 || (data.links[0] is string && data.links[0].size() <= 250)))) &&
+             (!('pinned' in data) || data.pinned == null || data.pinned is bool) &&
+             (!('pinnedAt' in data) || data.pinnedAt == null || data.pinnedAt is timestamp) &&
+             (!('locked' in data) || data.locked == null || data.locked is bool) &&
+             (!('embedding' in data) || data.embedding == null ||
+               (data.embedding is list && data.embedding.size() <= 768 &&
+                (data.embedding.size() == 0 || data.embedding[0] is number))) &&
+             (!('embeddingUpdatedAt' in data) || data.embeddingUpdatedAt == null || data.embeddingUpdatedAt is timestamp) &&
+             (!('embeddingModel' in data) || data.embeddingModel == null ||
+               (data.embeddingModel is string && data.embeddingModel.size() <= 100)) &&
+             (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
+             (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+    }
+
+    // 2. note_index/{indexDocId} 문서 스키마 및 크기 검증
+    function isValidNoteIndex(data) {
+      return data.keys().size() <= 10 &&
+             (!('notes' in data) ||
+               (data.notes is list && data.notes.size() <= 5000 &&
+                (data.notes.size() == 0 || data.notes[0] is map))) &&
+             (!('shardCount' in data) ||
+               (data.shardCount is int && data.shardCount >= 0 && data.shardCount <= 1000)) &&
+             (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+    }
+
+    // user_meta 내 암호화된 AI 설정 맵 구조 검증
+    function isValidEncryptedAiConfig(cfg) {
+      return cfg is map &&
+             cfg.size() <= 10 &&
+             (!('ver' in cfg) || cfg.ver is number) &&
+             (!('salt' in cfg) || (cfg.salt is string && cfg.salt.size() <= 256)) &&
+             (!('iv' in cfg) || (cfg.iv is string && cfg.iv.size() <= 256)) &&
+             (!('cipherText' in cfg) || (cfg.cipherText is string && cfg.cipherText.size() <= 16384));
+    }
+
+    // 3. user_meta/{userId} 문서 스키마 및 크기 검증 (부분 병합 및 레거시 필드 호환 유지)
+    function isValidUserMeta(data) {
+      return data.keys().size() <= 25 &&
+             (!('categoryCount' in data) ||
+               (data.categoryCount is map && data.categoryCount.size() <= 30)) &&
+             (!('totalNotesCount' in data) ||
+               (data.totalNotesCount is number && data.totalNotesCount >= -10000 && data.totalNotesCount <= 1000000)) &&
+             (!('pinHash' in data) || data.pinHash == null ||
+               (data.pinHash is string && data.pinHash.size() <= 256)) &&
+             (!('pinSalt' in data) || data.pinSalt == null ||
+               (data.pinSalt is string && data.pinSalt.size() <= 128)) &&
+             (!('pinHashVer' in data) || data.pinHashVer == null ||
+               (data.pinHashVer is string && data.pinHashVer.size() <= 16)) &&
+             (!('pinFailCount' in data) ||
+               (data.pinFailCount is number && data.pinFailCount >= 0 && data.pinFailCount <= 1000)) &&
+             (!('pinLockoutUntil' in data) || data.pinLockoutUntil == null || data.pinLockoutUntil is timestamp) &&
+             (!('lastSecurityAlertAt' in data) || data.lastSecurityAlertAt == null || data.lastSecurityAlertAt is timestamp) &&
+             (!('geminiApiKey' in data) || data.geminiApiKey == null ||
+               (data.geminiApiKey is string && data.geminiApiKey.size() <= 512)) &&
+             (!('aiProxyUrl' in data) || data.aiProxyUrl == null ||
+               (data.aiProxyUrl is string && data.aiProxyUrl.size() <= 2048)) &&
+             (!('encryptedAiConfig' in data) || data.encryptedAiConfig == null ||
+               isValidEncryptedAiConfig(data.encryptedAiConfig));
+    }
+
+    // 4. security_alerts/{alertId} 불변 감사 로그 엄격 검증
+    function isValidSecurityAlert(data) {
+      let allowedFields = ['uid', 'email', 'type', 'attempts', 'lockedUntil', 'createdAt', 'userAgent'];
+      return hasOnlyAllowedFields(data, allowedFields) &&
+             hasRequiredFields(data, allowedFields) &&
+             data.uid is string && data.uid == request.auth.uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+             isValidEmail(data.email) &&
+             data.type is string && data.type.size() >= 1 && data.type.size() <= 64 &&
+             data.attempts is number && data.attempts >= 1 && data.attempts <= 1000 &&
+             data.lockedUntil is timestamp &&
+             data.createdAt is timestamp &&
+             data.userAgent is string && data.userAgent.size() <= 1024;
+    }
+
+    // ===============================================================
+    // 컬렉션별 접근 제어 규칙 (Collection Match Rules)
+    // ===============================================================
+
+    // 1. 메모 본문 컬렉션
+    match /notes/{noteId} {
+      allow read, delete: if isDocOwner();
+
+      allow create: if isAuthenticated() &&
+                       uidMatchesAuth() &&
+                       request.resource.data.title is string &&
+                       request.resource.data.title.size() >= 1 &&
+                       isValidNote(request.resource.data);
+
+      allow update: if isDocOwner() &&
+                       uidNotModified() &&
+                       isCreatedAtUnchanged() &&
+                       (request.resource.data.title.size() >= 1 ||
+                        request.resource.data.title == resource.data.title) &&
+                       isValidNote(request.resource.data);
+    }
+
+    // 2. 카테고리별 메모 인덱스 및 오버플로우 샤드 컬렉션
+    // 트랜잭션 내 미존재 문서 get(catIndexRef)이 정상 동작하도록 문서 ID 패턴으로 소유권 판별
+    match /note_index/{indexDocId} {
+      allow read, delete: if isNoteIndexOwner(indexDocId);
+
+      allow create, update: if isNoteIndexOwner(indexDocId) &&
+                               isValidNoteIndex(request.resource.data);
+    }
+
+    // 3. 사용자별 메타데이터(카운트, PIN 해시/잠금 상태, AI 설정) 컬렉션
+    // 최초 로그인 시 미존재 문서 getDoc(user_meta/{uid})이 정상 동작하도록 문서 ID로 소유권 판별
+    match /user_meta/{userId} {
+      allow read, delete: if isOwner(userId);
+
+      allow create, update: if isOwner(userId) &&
+                               isValidUserMeta(request.resource.data);
+    }
+
+    // 4. 보안 경고 로그 컬렉션 (PIN 5회 연속 실패 기록용 Append-only 감사 로그)
+    match /security_alerts/{alertId} {
+      allow read: if isDocOwner();
+
+      allow create: if isAuthenticated() &&
+                       uidMatchesAuth() &&
+                       isValidSecurityAlert(request.resource.data);
+
+      // 감사 로그 위변조 및 삭제 영구 차단
+      allow update, delete: if false;
+    }
+
+    // 5. 기본 거부 규칙 (명시되지 않은 모든 경로 및 하위 컬렉션 접근 원천 차단)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
