@@ -539,11 +539,18 @@ export async function propagateNoteTitleRename(
  * 비잠금 긴 메모(snippet >= 200자) 중 아직 로컬 전체 본문 검색 캐시가 없거나 구버전인 메모를 배치로 조회해 채웁니다.
  * 최초 1회 동기화 후에는 IndexedDB에 영구 유지되어 이후 추가 네트워크 읽기가 발생하지 않습니다.
  */
+function isEditorModalCurrentlyOpen(): boolean {
+  if (typeof document === 'undefined') return false;
+  const el = document.getElementById('note-modal') as HTMLDialogElement | null;
+  if (!el) return false;
+  return Boolean(el.open || (el.style && el.style.display && el.style.display !== 'none'));
+}
+
 let bodySyncPromise: Promise<boolean> | null = null;
 export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
   if (bodySyncPromise) return bodySyncPromise;
   const uid = appState.currentUser?.uid;
-  if (!uid) return Promise.resolve(false);
+  if (!uid || isEditorModalCurrentlyOpen()) return Promise.resolve(false);
 
   bodySyncPromise = (async () => {
     try {
@@ -580,8 +587,10 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
         updatedAny = true;
       }
 
-      const CHUNK_SIZE = 30;
+      const CHUNK_SIZE = 20;
       for (let i = 0; i < missingIds.length; i += CHUNK_SIZE) {
+        // 메모 작성·수정 모달이 열리면 즉시 백그라운드 본문 동기화를 중단하여 편집 반응성 보호
+        if (isEditorModalCurrentlyOpen()) break;
         const chunk = missingIds.slice(i, i + CHUNK_SIZE);
         try {
           const qDocs = query(
@@ -590,6 +599,7 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
             where(documentId(), 'in', chunk)
           );
           const snap = await getDocs(qDocs);
+          if (isEditorModalCurrentlyOpen()) break;
           const fetched = snap.docs.map(d => {
             const data = d.data();
             return {
@@ -603,6 +613,8 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
             await upsertNoteBodiesToLocalDb(uid, fetched);
             updatedAny = true;
           }
+          // 청크 사이마다 메인 스레드에 제어권을 양보하여 입력/스크롤 프리징 방지
+          await new Promise(resolve => setTimeout(resolve, 16));
         } catch (e) {
           console.warn('본문 검색 캐시 배치 동기화 오류:', e);
         }

@@ -24,8 +24,8 @@ import {
   saveNotesToLocalDb,
   loadNotesFromLocalDb,
   clearNotesLocalDb,
-  getCachedPlainBodyLower,
   hydrateNoteBodiesFromLocalDb,
+  releaseNoteBodiesMemoryCache,
   removeNoteBodiesFromLocalDb
 } from './services/notesCache';
 import { $, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
@@ -119,19 +119,52 @@ function schedulePersistSearchCache(notes: NoteIndexItem[]) {
 function getSearchIndex(): SearchIndexEntry[] {
   if (isSearchIndexDirty || !Array.isArray(appState.searchIndex)) {
     const notes = appState.allNotesCache || [];
+    // 메모리 폭주 방지: searchIndex에는 제목·200자 스니펫·키워드·태그 경량 문자열만 보관하고,
+    // 200자 이후 전체 본문은 검색 시점에 getCachedPlainBodyLower(id)로 참조만 수행해 본문 2중 복제를 차단합니다.
     appState.searchIndex = notes.map(n => {
-      // 로컬 IndexedDB 전체 본문 캐시가 있으면 200자 이후 본문까지 모두 색인하고, 없으면 인덱스 snippet으로 폴백
-      const bodyLower = n.locked
-        ? ''
-        : (getCachedPlainBodyLower(n.id) ?? stripMarkupForSearch(n.snippet || '').toLowerCase());
+      const snipLower = n.locked ? '' : stripMarkupForSearch(n.snippet || '').toLowerCase();
       return {
         note: n,
-        text: `${n.title || ''}\n${bodyLower}\n${n.keywords || ''}\n${getNoteTags(n).join(' ')}`.toLowerCase()
+        text: `${n.title || ''}\n${snipLower}\n${n.keywords || ''}\n${getNoteTags(n).join(' ')}`.toLowerCase()
       };
     });
     isSearchIndexDirty = false;
   }
   return appState.searchIndex;
+}
+
+let bodyHydrateInFlight = false;
+function warmFullBodySearchCache() {
+  const uid = appState.currentUser?.uid;
+  if (!uid || bodyHydrateInFlight) return;
+  bodyHydrateInFlight = true;
+  hydrateNoteBodiesFromLocalDb(uid)
+    .then(hydrated => {
+      if (hydrated) {
+        const qSync = searchApi?.shouldSyncSearchOnCacheUpdate();
+        if (qSync) searchApi.doSearch(qSync, true);
+      }
+      return syncMissingNoteBodiesForSearch();
+    })
+    .then(updated => {
+      if (updated) {
+        const qSync = searchApi?.shouldSyncSearchOnCacheUpdate();
+        if (qSync) searchApi.doSearch(qSync, true);
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      bodyHydrateInFlight = false;
+    });
+}
+
+function releaseTransientMemoryCaches() {
+  appState.searchIndex = null;
+  isSearchIndexDirty = true;
+  releaseNoteBodiesMemoryCache();
+  if (aiModulePromise) {
+    aiModulePromise.then(ai => ai.releaseVectorMemoryCache()).catch(() => {});
+  }
 }
 
 function getNotesByTitle(): Map<string, NoteIndexItem> {
@@ -255,27 +288,9 @@ function subscribeAllNotesCache() {
       } catch {}
       applyCounts(exactCounts);
       reconcileUserMetaIfNeeded(exactCounts, notes.length);
-
-      // 비잠금 긴 메모(200자 이상)의 전체 본문 검색 색인을 로컬 IndexedDB에서 복원 및 증분 보충
-      const uid = appState.currentUser?.uid;
-      if (uid) {
-        hydrateNoteBodiesFromLocalDb(uid)
-          .then(hydrated => {
-            if (hydrated) {
-              isSearchIndexDirty = true;
-              appState.searchIndex = null;
-            }
-            return syncMissingNoteBodiesForSearch();
-          })
-          .then(updated => {
-            if (updated) {
-              isSearchIndexDirty = true;
-              appState.searchIndex = null;
-              const qSync = searchApi?.shouldSyncSearchOnCacheUpdate();
-              if (qSync) searchApi.doSearch(qSync, true);
-            }
-          })
-          .catch(() => {});
+      // 부팅 시 전체 메모 본문을 RAM에 올리지 않음 (검색창 오픈 시에만 온디맨드 로드하여 편집 메모리 확보)
+      if (searchApi?.isSearchWrapOpen()) {
+        warmFullBodySearchCache();
       }
     } else if (typeof lastCounts._total !== 'number') {
       const totalCnt = $('cnt-total-notes');
@@ -365,6 +380,8 @@ searchApi = initSearchModule({
   getAi,
   ensureSearchIndexReady,
   ensureAllNotesCache,
+  warmFullBodySearchCache,
+  releaseSearchMemoryCaches: releaseTransientMemoryCaches,
   getSearchIndex,
   isNotesLoaded: () => hasNotesLoaded,
   openNoteById: (id, from, push) => listDetailApi.openNoteById(id, from, push),
@@ -454,6 +471,7 @@ noteModalApi = initNoteModalModule({
   getImage,
   ensureSearchIndexReady,
   ensureAllNotesCache,
+  onEditorOpened: releaseTransientMemoryCaches,
   isNotesLoaded: () => hasNotesLoaded,
   openList: (catId, tag) => listDetailApi.openList(catId, tag),
   openDetail: (note, from) => listDetailApi.openDetail(note, from),

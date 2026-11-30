@@ -1,6 +1,7 @@
 import { appState, SearchIndexEntry } from '../state';
 import { CATEGORIES, getNoteCategories, getNoteTags } from '../services/database';
 import { escHtml, matchesSearchToken, parseMarkdownBody } from '../utils/formatter';
+import { getCachedPlainBodyLower } from '../services/notesCache';
 import { showToast } from '../utils/toast';
 import { currentScreen, showAppScreen } from '../pwa';
 import { NoteIndexItem } from '../types';
@@ -11,6 +12,8 @@ export interface SearchModuleDeps {
   getAi: () => Promise<typeof import('../services/ai')>;
   ensureSearchIndexReady: () => boolean;
   ensureAllNotesCache: () => void;
+  warmFullBodySearchCache?: () => void;
+  releaseSearchMemoryCaches?: () => void;
   getSearchIndex: () => SearchIndexEntry[];
   isNotesLoaded: () => boolean;
   openNoteById: (noteId: string, from: string, pushCurrentToHistory?: boolean) => Promise<void>;
@@ -206,6 +209,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     appState.searchReturnTarget = null;
     if (searchWrap) searchWrap.style.display = 'none';
     resetSearchUI();
+    deps.releaseSearchMemoryCaches?.();
     syncSearchInputPlaceholder();
     mountSearchPanelTo('home');
     if (ret && ret.catId) {
@@ -664,11 +668,18 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
       const cleanQueryLower = keyword.trim().toLowerCase();
       const matchedScored = scopedIdx
-        .filter(entry => keywords.every(kw => matchesSearchToken(entry.text, kw)))
+        .filter(entry => {
+          const fullBodyLower = entry.note.locked ? '' : (getCachedPlainBodyLower(entry.note.id) || '');
+          return keywords.every(kw =>
+            matchesSearchToken(entry.text, kw) ||
+            (fullBodyLower ? matchesSearchToken(fullBodyLower, kw) : false)
+          );
+        })
         .map(entry => {
           const n = entry.note;
           const titleLower = (n.title || '').toLowerCase();
           const metaLower = `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
+          const fullBodyLower = n.locked ? '' : (getCachedPlainBodyLower(n.id) || '');
           let rank = 0;
           if (titleLower.trim() === cleanQueryLower) {
             rank += 200;
@@ -678,7 +689,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
             else if (matchesSearchToken(titleLower, kw)) rank += 90;
             else if (matchesSearchToken(metaLower, kw, true)) rank += 60;
             else if (matchesSearchToken(metaLower, kw)) rank += 45;
-            else if (matchesSearchToken(entry.text, kw, true)) rank += 20;
+            else if (matchesSearchToken(entry.text, kw, true) || (fullBodyLower && matchesSearchToken(fullBodyLower, kw, true))) rank += 20;
             else rank += 10;
           }
           return { note: n, rank };
@@ -786,6 +797,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         mountSearchPanelTo('home');
         syncSearchInputPlaceholder();
         searchWrap.style.display = 'block';
+        deps.warmFullBodySearchCache?.();
         searchInput?.focus();
       } else {
         exitSearchAndReturn();
@@ -1223,6 +1235,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     openSearchWrapAndFocus: (mode: 'home' | 'list' = 'home') => {
       deps.ensureSearchIndexReady();
       deps.ensureAllNotesCache();
+      deps.warmFullBodySearchCache?.();
       mountSearchPanelTo(mode);
       syncSearchInputPlaceholder();
       if (searchWrap) searchWrap.style.display = 'block';
@@ -1237,6 +1250,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       appState.searchReturnTarget = null;
       if (searchWrap) searchWrap.style.display = 'none';
       resetSearchUI();
+      deps.releaseSearchMemoryCaches?.();
       syncSearchInputPlaceholder();
       mountSearchPanelTo('home');
     },

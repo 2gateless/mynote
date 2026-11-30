@@ -26,6 +26,7 @@ export interface NoteModalDeps {
   getImage: () => Promise<typeof import('../utils/image')>;
   ensureSearchIndexReady: () => boolean;
   ensureAllNotesCache: () => void;
+  onEditorOpened?: () => void;
   isNotesLoaded: () => boolean;
   openList: (catId: string, tag?: string | null) => void;
   openDetail: (note: Note, from?: string) => Promise<void>;
@@ -401,24 +402,27 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     if (el) {
       el.addEventListener('focus', () => {
         lastFocusedFieldId = id;
-        scheduleActiveFieldVisibilityCheck(el);
+        // #note-body는 멀티라인 본문이므로 포커스 시 3연속 강제 스크롤 타이머를 돌리면 사용자 터치 스크롤이 꺾임
+        if (id !== 'note-body') {
+          scheduleActiveFieldVisibilityCheck(el);
+        }
       });
     }
   });
 
-  // 본문(#note-body)의 마지막 커서/스크롤 위치를 상시 추적하여 툴바 버튼 클릭 시에도 정확한 삽입 위치 보장
-  if (noteBodyEl) {
-    const syncBodySelection = () => {
-      lastKnownBodySelection = {
-        start: noteBodyEl.selectionStart ?? 0,
-        end: noteBodyEl.selectionEnd ?? 0,
-        scrollTop: noteBodyEl.scrollTop
-      };
-      hasKnownBodySelection = true;
+  // 본문(#note-body) 커서/스크롤 위치는 타이핑·터치 중 매번 동기 조회하지 않고(레이아웃 스래싱 방지),
+  // 포커스가 빠져나갈 때(blur)와 하단 툴바 버튼 pointerdown 시점에만 가볍게 기록합니다.
+  const syncBodySelectionSnapshot = () => {
+    if (!noteBodyEl) return;
+    lastKnownBodySelection = {
+      start: noteBodyEl.selectionStart ?? 0,
+      end: noteBodyEl.selectionEnd ?? 0,
+      scrollTop: noteBodyEl.scrollTop
     };
-    ['focus', 'click', 'keyup', 'mouseup', 'select', 'input', 'touchend'].forEach(evt => {
-      noteBodyEl.addEventListener(evt, syncBodySelection, { passive: true });
-    });
+    hasKnownBodySelection = true;
+  };
+  if (noteBodyEl) {
+    noteBodyEl.addEventListener('blur', syncBodySelectionSnapshot, { passive: true });
   }
 
   // 미러 엘리먼트를 사용해 textarea 내 특정 문자 인덱스의 정확한 픽셀 Y좌표·줄 높이를 측정
@@ -711,8 +715,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       if (prevScrollTop > 0 && modalBox.scrollTop === 0) {
         modalBox.scrollTop = prevScrollTop;
       }
-      // 메모 링크 모달이 닫혀 있고 키보드가 올라오며 뷰포트가 줄어드는 매 프레임마다 활성 입력칸 가시성 보정
-      if (!isDialogOpen(noteLinkModal) && prevHeight - vv.height > 1) {
+      // 소프트 키보드가 실제로 올라오며 뷰포트가 크게(80px 이상) 줄어들었을 때만 1회 가시성 보정
+      // (1~5px 미세 뷰포트 흔들림에 반응하면 사용자 상하 스크롤을 커서 위치로 강제 되돌리는 버그 발생)
+      if (!isDialogOpen(noteLinkModal) && prevHeight - vv.height > 80) {
         const activeEl = document.activeElement as HTMLElement | null;
         if (activeEl && (activeEl.id === 'note-body' || activeEl.id === 'note-title' || activeEl.id === 'note-keywords')) {
           requestAnimationFrame(() => ensureActiveFieldVisibleInModal(modalBox, activeEl));
@@ -752,6 +757,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function showNoteModalOverlay() {
+    // 편집 진입 즉시 검색용 전체 본문/벡터 인메모리 캐시를 해제하여 모바일 가용 RAM 최대 확보
+    deps.onEditorOpened?.();
     hasKnownBodySelection = false;
     lastKnownBodySelection = { start: 0, end: 0, scrollTop: 0 };
     openDialog('note-modal');
@@ -769,6 +776,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     savedNoteLinkPosition = null;
     hasKnownBodySelection = false;
     lastFocusedFieldId = null;
+    appState.sortedNotesByTitle = null;
+    if (caretMirrorEl) {
+      caretMirrorEl.remove();
+      caretMirrorEl = null;
+    }
     closeDialog('note-modal');
     resetNoteModalViewportStyle();
     stopRecording();
@@ -1665,6 +1677,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   if (inlineImgBtn) {
+    inlineImgBtn.addEventListener('pointerdown', () => {
+      if (noteBodyEl && document.activeElement === noteBodyEl) {
+        syncBodySelectionSnapshot();
+      }
+    }, { passive: true });
     inlineImgBtn.onclick = () => inlineImgInput?.click();
   }
 

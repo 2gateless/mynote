@@ -21,6 +21,31 @@ let dbPromise: Promise<IDBDatabase | null> | null = null;
 const memoryBodyMap = new Map<string, LocalNoteBodyRecord>();
 let isMemoryBodyHydrated = false;
 
+// 검색 미사용 시 전체 본문 힙 메모리를 자동 반납하기 위한 유휴 타이머 (2분)
+const BODY_CACHE_EVICT_MS = 120_000;
+let bodyEvictTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleBodyMemoryEviction() {
+  if (bodyEvictTimer) clearTimeout(bodyEvictTimer);
+  bodyEvictTimer = setTimeout(() => {
+    bodyEvictTimer = null;
+    releaseNoteBodiesMemoryCache();
+  }, BODY_CACHE_EVICT_MS);
+}
+
+/**
+ * 메모리에 적재된 전체 본문 검색 맵을 즉시 비워 모바일 RAM을 확보합니다.
+ * (IndexedDB 영구 캐시는 유지되므로 다음 검색 시 네트워크 읽기 없이 복원)
+ */
+export function releaseNoteBodiesMemoryCache() {
+  if (bodyEvictTimer) {
+    clearTimeout(bodyEvictTimer);
+    bodyEvictTimer = null;
+  }
+  memoryBodyMap.clear();
+  isMemoryBodyHydrated = false;
+}
+
 function getDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (dbPromise) return dbPromise;
@@ -99,6 +124,9 @@ export async function loadNotesFromLocalDb(): Promise<NoteIndexItem[] | null> {
  * 메모의 정제된 전체 본문 검색 텍스트를 동기적으로 반환합니다 (인메모리 히트 시 0ms).
  */
 export function getCachedPlainBodyLower(noteId: string): string | undefined {
+  if (memoryBodyMap.size > 0) {
+    scheduleBodyMemoryEviction();
+  }
   return memoryBodyMap.get(noteId)?.plainLower;
 }
 
@@ -111,7 +139,10 @@ export function getCachedBodyRecord(noteId: string): LocalNoteBodyRecord | undef
  */
 export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean> {
   if (!uid) return false;
-  if (isMemoryBodyHydrated) return memoryBodyMap.size > 0;
+  if (isMemoryBodyHydrated) {
+    if (memoryBodyMap.size > 0) scheduleBodyMemoryEviction();
+    return memoryBodyMap.size > 0;
+  }
   const db = await getDb();
   if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return false;
 
@@ -130,6 +161,7 @@ export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean
           }
         }
         isMemoryBodyHydrated = true;
+        if (loadedAny) scheduleBodyMemoryEviction();
         resolve(loadedAny);
       };
       req.onerror = () => resolve(false);
@@ -165,7 +197,11 @@ export async function upsertNoteBodiesToLocalDb(
         plainLower: stripMarkupForSearch(item.body).toLowerCase(),
         updatedMs: item.updatedMs || Date.now(),
       };
-      memoryBodyMap.set(item.id, rec);
+      // 검색 세션이 활성화된 상태(isMemoryBodyHydrated)일 때만 인메모리 맵에 유지하여 상시 RAM 폭주 방지
+      if (isMemoryBodyHydrated) {
+        memoryBodyMap.set(item.id, rec);
+        scheduleBodyMemoryEviction();
+      }
       toPut.push(rec);
     }
   }
@@ -210,8 +246,7 @@ export async function removeNoteBodiesFromLocalDb(noteIds: string[]): Promise<vo
  * 로그아웃 시 로컬 인덱스 및 전체 본문 캐시 모두 삭제
  */
 export async function clearNotesLocalDb(): Promise<void> {
-  memoryBodyMap.clear();
-  isMemoryBodyHydrated = false;
+  releaseNoteBodiesMemoryCache();
   const db = await getDb();
   if (!db) return;
 

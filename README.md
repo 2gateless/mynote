@@ -36,8 +36,8 @@
   - 검색 즉시 하이브리드 상위 메모를 0초대로 먼저 보여주고, **`✨ AI 종합 답변 보기`** 버튼(또는 **`항상 자동 요약`** 토글)으로 원할 때만 `gemini-2.5-flash-lite` 스트리밍 RAG 답변을 생성합니다.
 
 ### 4. ⚡ 0초대 고속 시동 & 모바일 메모리·성능 최적화
-- **IndexedDB 이중 영구 캐시 (`notesCache.ts` & `ai.ts`)**:
-  - 메모 인덱스(`mynote_cache_db`)와 L2 정규화된 `Float32Array` 벡터 캐시(`mynote_ai_vector_cache_db`)를 IndexedDB에 분리 저장하여 수천 건의 메모도 첫 화면 0초대 즉시 렌더링과 Firestore 읽기 최소화를 달성했습니다.
+- **IndexedDB 이중 영구 캐시 (`notesCache.ts` & `ai.ts`) + 온디맨드 메모리 관리**:
+  - 메모 인덱스(`mynote_cache_db`), 전체 본문 검색 색인(`note_bodies`), L2 정규화된 `Float32Array` 벡터 캐시(`mynote_ai_vector_cache_db`)를 IndexedDB에 영구 저장하되, 무거운 본문·벡터 맵은 **검색 시에만 온디맨드로 로드**하고 **검색 종료 · 2분 유휴 · 에디터 진입 즉시 RAM에서 자동 반납**합니다.
 - **코드 스플리팅 & 핫패스 경량화**:
   - AI 엔진(`ai.ts`), 이미지 뷰어(`imageViewer.ts`), 마크다운(`marked` + `DOMPurify`), 수식(`KaTeX`) 모듈을 온디맨드 동적 `import()` 및 벤더 청크로 분리하고, 한글 IME 타이핑 중 불필요한 전역 DOM 조회와 뷰포트 강제 리플로우를 차단했습니다.
 
@@ -61,6 +61,27 @@
 - **이미지 자동 압축 & 멀티터치 제스처 뷰어**: 클립보드 붙여넣기(`Ctrl+V`) 및 파일 선택 시 고해상도(최대 2560px) WebP/JPEG 자동 압축 업로드를 수행하며, 더블클릭·두 손가락 핀치/휠 줌·드래그 팬·순환 스와이프·다운로드를 지원하는 전용 뷰어를 제공합니다.
 - **커서 위치 음성 입력 & 자동 임시저장**: Web Speech API 한국어 음성 받아쓰기(현재 커서 위치 삽입)와 새 메모·기존 메모 수정 중 비정상 종료 시 임시저장 복구를 지원합니다.
 - **그림·서식 포함 하이브리드 복사 & 단축키**: 상세 화면 `복사` 시 리치 HTML(`text/html`)과 순수 텍스트(`text/plain`)를 동시에 복사하며, PC 단축키(`Ctrl+S` 저장, `Ctrl+K` 또는 `/` 검색, `Esc` 닫기/뒤로가기)를 지원합니다.
+
+---
+
+## ⚠️ 모바일 메모리 관리 및 에디터 안정성 필수 수칙 (향후 개선 작업 시 필독)
+
+모바일(PWA/WebView) 환경에서 대량 메모 사용 시 **RAM 폭주로 인한 GC 프리징, 키보드 입력 지연, 편집 화면 스크롤 먹통·커서 흔들림**이 재발하지 않도록, 향후 기능 추가·리팩토링 시 아래 5가지 원칙을 **예외 없이 준수**해야 합니다.
+
+1. **전체 본문·임베딩 벡터의 상시(Permanent) RAM 적재 절대 금지**
+   - 상시 메모리(`appState.allNotesCache`)에는 경량 인덱스 메타데이터(제목·카테고리·태그·키워드·200자 `snippet`·`links`)만 유지합니다.
+   - 전체 본문 맵(`notesCache.ts`의 `memoryBodyMap`)과 AI 벡터 맵(`ai.ts`의 `memoryVectorMap`)을 앱 부팅 직후(`subscribeAllNotesCache` 등) 자동으로 메모리에 올리거나 백그라운드 전체 동기화를 돌리지 마세요.
+   - 반드시 **사용자가 검색창을 열었을 때만 온디맨드로 로드**하고, **① 검색창 닫기, ② 2분 유휴 타이머 만료, ③ 메모 작성·수정 모달(`#note-modal`) 오픈 즉시** 인메모리 캐시를 비워(`releaseTransientMemoryCaches`) 가용 RAM을 확보해야 합니다.
+2. **검색 색인(`appState.searchIndex`) 내 전체 본문 문자열 중복 결합 금지**
+   - `appState.searchIndex`에 전체 본문(`plainLower`)을 문자열 결합(`${title}\n${bodyLower}...`)하여 저장하면 `memoryBodyMap`과 본문이 2~3중으로 힙에 복제됩니다.
+   - `searchIndex.text`에는 경량 메타데이터(제목·200자 스니펫·키워드·태그)만 담고, 200자 이후 본문은 검색 필터링 시점에 `getCachedPlainBodyLower(id)`를 참조로만 조회하세요.
+3. **메모 편집 모달(`#note-modal`) 열림 중 백그라운드 대량 작업 중단**
+   - `syncMissingNoteBodiesForSearch()` 등 다수 문서를 조회·정규식 정제·IndexedDB에 기록하는 작업은 `#note-modal`이 열려 있을 때 시작하지 않으며, 진행 중이더라도 즉시 루프를 중단(`isEditorModalCurrentlyOpen()`)하고 청크 사이에 메인 스레드를 양보해야 합니다.
+4. **에디터 스크롤 강제 개입 및 타이핑 핫패스 레이아웃 측정 금지**
+   - `visualViewport` 리사이즈 시 입력칸 가시성 보정은 **실제 소프트 키보드가 올라와 뷰포트 높이가 `80px` 이상 줄어들었을 때(`prevHeight - vv.height > 80`)만 1회** 실행해야 합니다. `> 1` 같은 미세 임계값이나 `#note-body` 포커스 연속 타이머(`120ms`/`280ms`)를 걸면 손가락 스크롤 중 브라우저 바 미세 변화마다 화면이 커서 위치로 강제 복귀하여 스크롤이 먹통이 됩니다.
+   - `#note-body`에서 매 키 입력·터치(`input`, `keyup`, `touchend` 등)마다 `selectionStart`, `scrollTop`, `getComputedStyle`, 미러 DOM(`caretMirrorEl`) 측정을 수행하지 마세요. 커서 스냅샷은 `blur` 및 하단 툴바 버튼 `pointerdown` 시점에만 기록합니다.
+5. **모바일 키보드 가시 영역을 고려한 반응형 본문 높이 유지**
+   - `.form-textarea`(`#note-body`)에 모바일 가시 영역보다 큰 고정 `min-height`(예: `390px`)를 주면 안쪽 `textarea` 스크롤과 바깥 `.modal` 스크롤이 충돌(Nested Scroll Trap)하여 상하 이동이 막힙니다. `clamp(190px, 38dvh, 360px)`처럼 `dvh` 기반 반응형 높이를 유지하세요.
 
 ---
 

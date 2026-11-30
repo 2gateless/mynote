@@ -846,6 +846,7 @@
   }
   #note-modal .modal {
     padding: 20px 20px 0;
+    touch-action: pan-y;
   }
   #note-modal .form-group {
     margin-bottom: 12px;
@@ -882,7 +883,7 @@
     font-size: 15px; color: var(--text); outline: none; transition: border-color 0.2s; font-family: inherit;
   }
   .form-input:focus, .form-textarea:focus { border-color: var(--sky-dark); background: white; }
-  .form-textarea { min-height: 390px; resize: vertical; }
+  .form-textarea { min-height: clamp(190px, 38dvh, 360px); resize: vertical; touch-action: pan-y; }
   .form-label-row {
     display: flex; align-items: center; justify-content: space-between;
     gap: 8px; margin-bottom: 7px;
