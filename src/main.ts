@@ -7,7 +7,8 @@ import {
   subscribeUserMeta,
   syncUserMetaCounts,
   subscribeAllNotes,
-  syncMissingNoteBodiesForSearch
+  syncMissingNoteBodiesForSearch,
+  migrateLegacyTagsOnce
 } from './services/database';
 import { showToast } from './utils/toast';
 import { stripMarkupForSearch, extractWikiLinks } from './utils/formatter';
@@ -288,6 +289,15 @@ function subscribeAllNotesCache() {
       } catch {}
       applyCounts(exactCounts);
       reconcileUserMetaIfNeeded(exactCounts, notes.length);
+      // 구버전 태그(예술/종교·식물/새/곤충) 유휴 시간 1회 영구 마이그레이션
+      const runTagMig = () => {
+        migrateLegacyTagsOnce(notes).catch(() => {});
+      };
+      if ('requestIdleCallback' in window) {
+        (window as any).requestIdleCallback(runTagMig, { timeout: 3000 });
+      } else {
+        setTimeout(runTagMig, 1200);
+      }
       // 부팅 시 전체 메모 본문을 RAM에 올리지 않음 (검색창 오픈 시에만 온디맨드 로드하여 편집 메모리 확보)
       if (searchApi?.isSearchWrapOpen()) {
         warmFullBodySearchCache();

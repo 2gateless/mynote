@@ -897,7 +897,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
               fillNoteForm(draft.title || '', draft.body || '', draft.keywords || '', '메모 수정 (임시저장 복구)');
               const draftCats = Array.isArray(draft.categories) && draft.categories.length > 0 ? draft.categories : editCats;
               renderCategorySelect(draftCats);
-              renderTagOptions(draftCats, Array.isArray(draft.tags) ? draft.tags : getNoteTags(note));
+              renderTagOptions(
+                draftCats,
+                Array.isArray(draft.tags) ? getNoteTags({ categories: draftCats, tags: draft.tags }) : getNoteTags(note)
+              );
               setPinToggleUI(!!draft.pinned);
               setLockToggleUI(!!draft.locked);
             } else {

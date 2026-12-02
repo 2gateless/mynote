@@ -9,6 +9,7 @@ import {
   getDoc,
   setDoc,
   runTransaction,
+  writeBatch,
   increment,
   Timestamp,
   Transaction
@@ -41,14 +42,53 @@ export const CATEGORIES: Record<string, { name: string; icon: string }> = {
 
 export const SUB_TAGS: Record<string, string[]> = {
   ref_science: ['물리', '수학', '화학', '생명', '지구/지질', '돌/암석', '기타'],
-  ref_art: ['문학', '미술', '음악', '종교', '기타'],
-  nature: ['나무', '풀/꽃', '양치/선태', '균류/지의류', '새', '절지/곤충', '기타'],
+  ref_art: ['문학/철학', '미술', '음악', '종교', '언어/미학/책'],
+  nature: ['나무', '풀/꽃', '양치/선태', '균류/지의류', '새', '절지/곤충', '동/식물(포괄)'],
   it_history: ['IT', '국가/역사/문화', '생활/화폐'],
   finance_realty: ['경제', '금융/crypto', '부동산'],
   ref_others: ['좋은글', '건강', '레시피', '여행', '영화', '기타'],
   office: ['법률', '사무실'],
   family: ['가족', 'private']
 };
+
+// 구버전 태그명 자동 치환 맵 (전역 고유 태그명)
+const LEGACY_TAG_RENAME_MAP: Record<string, string> = {
+  문학: '문학/철학',
+};
+
+// 카테고리별 구버전 '기타' 태그 치환 맵
+const CATEGORY_ETC_RENAME_MAP: Record<string, string> = {
+  ref_art: '언어/미학/책',
+  nature: '동/식물(포괄)',
+};
+
+// '기타'를 하위 태그로 그대로 유지하는 다른 카테고리 목록 (과학, 좋은글/건강/기타)
+const CATS_KEEPING_ETC_TAG = new Set(['ref_science', 'ref_others']);
+
+/**
+ * 메모의 카테고리 구성을 기준으로 구버전 '기타' 태그를 치환할 새 태그명을 반환합니다.
+ * 과학(ref_science)·좋은글/건강/기타(ref_others) 전용 메모의 '기타'는 그대로 유지(null 반환)합니다.
+ */
+function resolveLegacyEtcReplacement(data: any): string | null {
+  const cats = getNoteCategories(data);
+  if (cats.length === 0) return null;
+  const primary =
+    typeof data?.category === 'string' && data.category in CATEGORIES ? data.category : cats[0];
+  const ordered = [primary, ...cats.filter(c => c !== primary)];
+  for (const c of ordered) {
+    if (c in CATEGORY_ETC_RENAME_MAP) return CATEGORY_ETC_RENAME_MAP[c];
+    if (CATS_KEEPING_ETC_TAG.has(c)) return null;
+  }
+  return null;
+}
+
+function normalizeTagName(raw: string, etcReplacement: string | null): string {
+  const trimmed = raw.trim();
+  if (trimmed === '기타' && etcReplacement) {
+    return etcReplacement;
+  }
+  return LEGACY_TAG_RENAME_MAP[trimmed] || trimmed;
+}
 
 // 메모 객체에서 복수 카테고리 배열을 안전하게 추출 (구버전 단일 category 호환)
 export function getNoteCategories(data: any): string[] {
@@ -63,14 +103,21 @@ export function getNoteCategories(data: any): string[] {
   return [];
 }
 
-// 메모 객체에서 복수 태그 배열을 안전하게 추출 (구버전 단일 tag 호환)
+// 메모 객체에서 복수 태그 배열을 안전하게 추출 (구버전 단일 tag 및 변경된 레거시 태그명 자동 호환)
 export function getNoteTags(data: any): string[] {
   if (!data) return [];
+  const etcReplacement = resolveLegacyEtcReplacement(data);
   if (Array.isArray(data.tags)) {
-    return Array.from(new Set(data.tags.filter((t: any) => typeof t === 'string' && t.trim() !== ''))) as string[];
+    return Array.from(
+      new Set(
+        data.tags
+          .filter((t: any) => typeof t === 'string' && t.trim() !== '')
+          .map((t: string) => normalizeTagName(t, etcReplacement))
+      )
+    ) as string[];
   }
   if (typeof data.tag === 'string' && data.tag.trim() !== '') {
-    return [data.tag.trim()];
+    return [normalizeTagName(data.tag, etcReplacement)];
   }
   return [];
 }
@@ -245,7 +292,8 @@ function metaRefOf(uid: string) {
 export function toIndexItem(id: string, data: any, shardCategory?: string): NoteIndexItem {
   const cats = getNoteCategories(data);
   const primaryCat = shardCategory || data.category || cats[0] || '';
-  const tags = getNoteTags(data);
+  const effectiveCats = cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []);
+  const tags = getNoteTags({ ...data, category: primaryCat, categories: effectiveCats });
   const isLocked = !!data.locked;
   const links = isLocked
     ? []
@@ -335,8 +383,8 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
   const primaryCat = newCats[0] || updateData.category || oldNote.category || '';
   const noteRef = doc(db, 'notes', noteId);
   const newTags = updateData.tags !== undefined || updateData.tag !== undefined
-    ? getNoteTags(updateData)
-    : getNoteTags(oldNote);
+    ? getNoteTags({ ...oldNote, ...updateData, category: primaryCat, categories: newCats })
+    : getNoteTags({ ...oldNote, category: primaryCat, categories: newCats });
   const nowTs = Timestamp.now();
   const data = {
     ...updateData,
@@ -533,6 +581,128 @@ export async function propagateNoteTitleRename(
     }
   }
   return updatedCount;
+}
+
+const TAG_MIGRATION_FLAG_PREFIX = 'mynote_tag_mig_v3_';
+let legacyTagMigrationPromise: Promise<number> | null = null;
+
+function hasRawLegacyTag(data: any): boolean {
+  if (!data) return false;
+  const rawList: string[] = [];
+  if (typeof data.tag === 'string' && data.tag.trim()) rawList.push(data.tag.trim());
+  if (Array.isArray(data.tags)) {
+    for (const t of data.tags) {
+      if (typeof t === 'string' && t.trim()) rawList.push(t.trim());
+    }
+  }
+  if (rawList.includes('문학')) return true;
+  if (rawList.includes('기타') && resolveLegacyEtcReplacement(data) !== null) return true;
+  return false;
+}
+
+/**
+ * 구버전 태그(예술/종교: '문학' → '문학/철학', '기타' → '언어/미학/책' / 식물·새·곤충: '기타' → '동/식물(포괄)')가
+ * 남아 있는 기존 메모 문서(notes)와 카테고리 샤드 인덱스(note_index)를 영구 일괄 마이그레이션합니다.
+ * (과학·좋은글 카테고리의 '기타'는 유지하며, 최초 1회 완료 후 추가 네트워크 조회 0회)
+ */
+export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Promise<number> {
+  if (legacyTagMigrationPromise) return legacyTagMigrationPromise;
+  const uid = appState.currentUser?.uid;
+  if (!uid || isEditorModalCurrentlyOpen()) return Promise.resolve(0);
+
+  const flagKey = `${TAG_MIGRATION_FLAG_PREFIX}${uid}`;
+  const hasAnyInIndex = Array.isArray(currentIndexNotes) && currentIndexNotes.some(hasRawLegacyTag);
+  try {
+    if (localStorage.getItem(flagKey) === '1' && !hasAnyInIndex) {
+      return Promise.resolve(0);
+    }
+  } catch {}
+
+  legacyTagMigrationPromise = (async () => {
+    try {
+      const [snapLitSingle, snapLitMulti, snapEtcSingle, snapEtcMulti] = await Promise.all([
+        getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tag', '==', '문학'))),
+        getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tags', 'array-contains', '문학'))),
+        getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tag', '==', '기타'))),
+        getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tags', 'array-contains', '기타'))),
+      ]);
+
+      const docMap = new Map<string, { category?: any; categories?: any; tag?: any; tags?: any }>();
+      for (const d of [...snapLitSingle.docs, ...snapLitMulti.docs, ...snapEtcSingle.docs, ...snapEtcMulti.docs]) {
+        if (docMap.has(d.id)) continue;
+        const data = d.data();
+        if (hasRawLegacyTag(data)) {
+          docMap.set(d.id, {
+            category: data.category,
+            categories: data.categories,
+            tag: data.tag,
+            tags: data.tags,
+          });
+        }
+      }
+
+      const touchedCats = new Set<string>(['ref_art', 'nature']);
+      if (Array.isArray(currentIndexNotes)) {
+        for (const item of currentIndexNotes) {
+          if (hasRawLegacyTag(item)) {
+            getNoteCategories(item).forEach(c => touchedCats.add(c));
+          }
+        }
+      }
+
+      const entries = Array.from(docMap.entries());
+      const BATCH_LIMIT = 400;
+      for (let i = 0; i < entries.length; i += BATCH_LIMIT) {
+        const slice = entries.slice(i, i + BATCH_LIMIT);
+        const batch = writeBatch(db);
+        for (const [noteId, meta] of slice) {
+          getNoteCategories(meta).forEach(c => touchedCats.add(c));
+          const nextTags = getNoteTags(meta);
+          batch.update(doc(db, 'notes', noteId), {
+            tag: nextTags[0] || null,
+            tags: nextTags,
+          });
+        }
+        await batch.commit();
+      }
+
+      if (entries.length > 0 || hasAnyInIndex) {
+        const targetCats = Array.from(touchedCats).filter(c => c in CATEGORIES);
+        if (targetCats.length > 0) {
+          await runTransaction(db, async (t) => {
+            const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
+            for (const c of targetCats) {
+              const state = shardStates.get(c);
+              if (!state || !state.exists) continue;
+              if (!state.notes.some(hasRawLegacyTag)) continue;
+              const updatedNotes = state.notes.map(item => {
+                if (!hasRawLegacyTag(item)) return item;
+                const normalizedTags = getNoteTags(item);
+                return {
+                  ...item,
+                  tag: normalizedTags[0] || '',
+                  tags: normalizedTags,
+                };
+              });
+              writeCategoryShardsInTx(t, uid, c, updatedNotes, state.prevShardCount);
+            }
+          });
+        }
+      }
+
+      try {
+        localStorage.setItem(flagKey, '1');
+      } catch {}
+      return entries.length;
+    } catch (e) {
+      console.warn('레거시 태그 마이그레이션 오류:', e);
+      return 0;
+    } finally {
+      legacyTagMigrationPromise = null;
+    }
+  })();
+
+  return legacyTagMigrationPromise;
 }
 
 /**

@@ -19,10 +19,19 @@ describe('database 및 imagePaths 헬퍼', () => {
     ]);
   });
 
-  it('getNoteTags는 중복 및 빈 문자열을 제거해 태그 배열을 반환해야 한다', () => {
+  it('getNoteTags는 중복·빈 문자열을 제거하고 카테고리별 레거시 태그(문학, 기타)만 정확히 정규화해야 한다', () => {
     expect(getNoteTags(null)).toEqual([]);
     expect(getNoteTags({ tag: ' 물리 ' })).toEqual(['물리']);
     expect(getNoteTags({ tags: ['물리', '', '  ', '화학', '물리'] })).toEqual(['물리', '화학']);
+    expect(getNoteTags({ category: 'ref_art', tag: '문학' })).toEqual(['문학/철학']);
+    expect(getNoteTags({ category: 'ref_art', tags: ['문학', '미술', '문학/철학'] })).toEqual(['문학/철학', '미술']);
+    expect(getNoteTags({ category: 'ref_art', tag: '기타' })).toEqual(['언어/미학/책']);
+    expect(getNoteTags({ categories: ['it_history', 'ref_art'], tags: ['IT', '기타'] })).toEqual(['IT', '언어/미학/책']);
+    expect(getNoteTags({ category: 'nature', tags: ['새', '기타'] })).toEqual(['새', '동/식물(포괄)']);
+    expect(getNoteTags({ categories: ['it_history', 'nature'], tags: ['IT', '기타'] })).toEqual(['IT', '동/식물(포괄)']);
+    // 다른 카테고리(과학, 좋은글)의 '기타'는 그대로 유지되어야 함
+    expect(getNoteTags({ category: 'ref_science', tag: '기타' })).toEqual(['기타']);
+    expect(getNoteTags({ category: 'ref_others', tag: '기타' })).toEqual(['기타']);
   });
 
   it('collectImagePaths는 첨부 이미지와 본문 인라인 Firebase Storage URL을 모두 추출해야 한다', () => {
