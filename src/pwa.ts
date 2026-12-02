@@ -4,6 +4,8 @@ import { isDialogOpen } from './ui/dom';
 export function currentScreen(): string {
   if (isDialogOpen('pin-modal')) return 'pin-modal';
   if (isDialogOpen('ai-config-modal')) return 'ai-config-modal';
+  if (isDialogOpen('img-crop-modal')) return 'img-crop-modal';
+  if (isDialogOpen('img-source-modal')) return 'img-source-modal';
   if (isDialogOpen('img-viewer')) return 'img-viewer';
   if (isDialogOpen('note-link-modal')) return 'note-link-modal';
   if (isDialogOpen('note-modal')) return 'modal';

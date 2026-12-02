@@ -272,7 +272,8 @@
     <div class="form-group" style="margin-bottom:8px">
       <label class="form-label" for="note-body">내용</label>
       <textarea class="form-textarea" id="note-body" placeholder="메모 내용을 입력하세요..."></textarea>
-      <input type="file" id="inline-img-input" accept="image/jpeg,image/png,image/gif,image/webp,image/heic,image/heif" style="display:none">
+      <input type="file" id="inline-img-input" accept="image/*" style="display:none">
+      <input type="file" id="camera-img-input" accept="image/*" capture="environment" style="display:none">
     </div>
     <div class="modal-sticky-footer" id="note-modal-footer">
       <div class="note-tools-bar">
@@ -421,6 +422,76 @@
   <div class="img-viewer-bottombar">
     <button type="button" class="img-viewer-download" id="img-viewer-download">⬇️ 이미지 저장</button>
     <button type="button" class="img-viewer-share" id="img-viewer-share" style="display:none">📤 공유</button>
+  </div>
+</dialog>
+
+<!-- 이미지 소스 선택 시트 (카메라 촬영 vs 보관함 선택 · Native <dialog>) -->
+<dialog class="modal-overlay" id="img-source-modal" closedby="any" aria-labelledby="img-source-modal-title">
+  <div class="img-source-sheet">
+    <div class="modal-handle" aria-hidden="true"></div>
+    <h2 id="img-source-modal-title">🖼️ 이미지 추가 방법 선택</h2>
+    <div class="img-source-options">
+      <button type="button" class="img-source-option primary" id="btn-img-source-camera">
+        <span class="img-source-icon" aria-hidden="true">📷</span>
+        <span class="img-source-text">
+          <strong>카메라로 직접 촬영</strong>
+          <small>촬영 후 종이문서 트림 · 자르기 · 선명화 가능</small>
+        </span>
+      </button>
+      <button type="button" class="img-source-option" id="btn-img-source-gallery">
+        <span class="img-source-icon" aria-hidden="true">🖼️</span>
+        <span class="img-source-text">
+          <strong>사진 보관함에서 바로 올리기</strong>
+          <small>갤러리/파일에서 선택해 즉시 본문에 삽입</small>
+        </span>
+      </button>
+      <button type="button" class="img-source-option" id="btn-img-source-gallery-crop">
+        <span class="img-source-icon" aria-hidden="true">✂️</span>
+        <span class="img-source-text">
+          <strong>사진 보관함에서 선택 후 다듬기</strong>
+          <small>기존 문서 사진의 여백을 자르거나 보정 후 삽입</small>
+        </span>
+      </button>
+    </div>
+    <button type="button" class="btn-secondary" id="btn-img-source-cancel" style="width:100%;margin-top:10px">취소</button>
+  </div>
+</dialog>
+
+<!-- 카메라/문서 사진 트림 & 직접 자르기 모달 (Native <dialog>) -->
+<dialog class="img-crop-overlay" id="img-crop-modal" aria-labelledby="img-crop-title">
+  <div class="img-crop-topbar">
+    <h2 id="img-crop-title" class="img-crop-title">📷 사진 다듬기</h2>
+    <div class="img-crop-top-actions">
+      <button type="button" class="img-viewer-tool-btn" id="btn-crop-reset" title="원본 영역으로 초기화">↺ 초기화</button>
+      <button type="button" class="img-viewer-close" id="btn-crop-close" title="취소 (Esc)" aria-label="편집 취소">✕</button>
+    </div>
+  </div>
+  <div class="img-crop-stage" id="img-crop-stage">
+    <div class="img-crop-canvas-wrap" id="img-crop-canvas-wrap">
+      <canvas id="img-crop-preview"></canvas>
+      <div class="img-crop-box" id="img-crop-box">
+        <div class="img-crop-grid" aria-hidden="true"></div>
+        <span class="img-crop-handle nw" data-crop-handle="nw"></span>
+        <span class="img-crop-handle ne" data-crop-handle="ne"></span>
+        <span class="img-crop-handle sw" data-crop-handle="sw"></span>
+        <span class="img-crop-handle se" data-crop-handle="se"></span>
+        <span class="img-crop-handle n" data-crop-handle="n"></span>
+        <span class="img-crop-handle s" data-crop-handle="s"></span>
+        <span class="img-crop-handle w" data-crop-handle="w"></span>
+        <span class="img-crop-handle e" data-crop-handle="e"></span>
+      </div>
+    </div>
+  </div>
+  <div class="img-crop-bottombar">
+    <div class="img-crop-tools">
+      <button type="button" class="img-crop-tool-btn" id="btn-crop-autotrim">📄 문서 자동 트림</button>
+      <button type="button" class="img-crop-tool-btn" id="btn-crop-enhance" aria-pressed="false">🔆 문서 선명화</button>
+      <button type="button" class="img-crop-tool-btn" id="btn-crop-rotate">↻ 90° 회전</button>
+    </div>
+    <div class="img-crop-actions">
+      <button type="button" class="img-crop-btn-cancel" id="btn-crop-cancel">취소</button>
+      <button type="button" class="img-crop-btn-confirm" id="btn-crop-confirm">✓ 확인 · 메모에 올리기</button>
+    </div>
   </div>
 </dialog>
 

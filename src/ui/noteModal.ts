@@ -44,6 +44,7 @@ export interface NoteModalApi {
   closeModal: (saved?: boolean) => void;
   requestCloseModal: (saved?: boolean) => boolean;
   closeNoteLinkModal: () => void;
+  closeImageSubModals: () => void;
   isNoteLinkModalOpen: () => boolean;
   refreshNoteLinkListIfOpen: () => void;
   clearDraftTimer: () => void;
@@ -73,6 +74,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const catMultiselectPanel = $('cat-multiselect-panel') as HTMLElement | null;
   const inlineImgBtn = $('inline-img-btn') as HTMLButtonElement | null;
   const inlineImgInput = $('inline-img-input') as HTMLInputElement | null;
+  const cameraImgInput = $('camera-img-input') as HTMLInputElement | null;
+  const imgSourceModal = $('img-source-modal') as HTMLElement | null;
   const noteBodyEl = $('note-body') as HTMLTextAreaElement | null;
   const noteKeywordsEl = $('note-keywords') as (HTMLTextAreaElement | HTMLInputElement) | null;
   const keywordChipsPreviewEl = $('keyword-chips-preview') as HTMLElement | null;
@@ -95,6 +98,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   let initialNoteFormSnapshot: NoteFormSnapshot | null = null;
   let sessionUploadedInlineImages: { url: string; path: string }[] = [];
   let activeImageUploadCount = 0; // 연속 붙여넣기/업로드 시 버튼 상태 경합 방지 카운터
+  let galleryPickNeedsCrop = false;
+  let isAwaitingExternalPicker = false;
+  let cropModalModulePromise: Promise<typeof import('./imageCropModal')> | null = null;
+  function getCropModal() {
+    if (!cropModalModulePromise) cropModalModulePromise = import('./imageCropModal');
+    return cropModalModulePromise;
+  }
+  const isAnySubDialogOpen = () =>
+    isDialogOpen(noteLinkModal) || isDialogOpen(imgSourceModal) || isDialogOpen('img-crop-modal');
   let isSaving = false;
   let recognition: any = null;
   let isRecording = false;
@@ -386,7 +398,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     clearFocusVisibilityTimers();
     const runCheck = () => {
       const overlay = $('note-modal');
-      if (!overlay || !isDialogOpen(overlay) || isDialogOpen(noteLinkModal)) return;
+      if (!overlay || !isDialogOpen(overlay) || isAnySubDialogOpen()) return;
       if (document.activeElement !== fieldEl) return;
       const modalBox = overlay.querySelector('.modal') as HTMLElement | null;
       if (modalBox) ensureActiveFieldVisibleInModal(modalBox, fieldEl);
@@ -517,7 +529,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function captureModalEditPosition() {
-    if (isDialogOpen(noteLinkModal) || Date.now() < suppressFocusRestoreUntil) return;
+    if (isAnySubDialogOpen() || isAwaitingExternalPicker || Date.now() < suppressFocusRestoreUntil) return;
     const overlay = $('note-modal');
     if (!overlay || !isDialogOpen(overlay)) return;
     const modalBox = overlay.querySelector('.modal') as HTMLElement | null;
@@ -574,7 +586,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function restoreModalEditPosition() {
-    if (isDialogOpen(noteLinkModal) || Date.now() < suppressFocusRestoreUntil) return;
+    if (isAnySubDialogOpen() || isAwaitingExternalPicker || Date.now() < suppressFocusRestoreUntil) return;
     const overlay = $('note-modal');
     if (!overlay || !isDialogOpen(overlay) || !savedEditCursor) return;
     const snapshot = savedEditCursor;
@@ -583,7 +595,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     syncNoteModalViewportHeight();
     requestAnimationFrame(() => {
-      if (!isDialogOpen(overlay) || isDialogOpen(noteLinkModal) || Date.now() < suppressFocusRestoreUntil) return;
+      if (!isDialogOpen(overlay) || isAnySubDialogOpen() || isAwaitingExternalPicker || Date.now() < suppressFocusRestoreUntil) return;
       if (snapshot.fieldId === 'note-body' && noteBodyEl) {
         try {
           noteBodyEl.focus({ preventScroll: true });
@@ -717,7 +729,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       }
       // 소프트 키보드가 실제로 올라오며 뷰포트가 크게(80px 이상) 줄어들었을 때만 1회 가시성 보정
       // (1~5px 미세 뷰포트 흔들림에 반응하면 사용자 상하 스크롤을 커서 위치로 강제 되돌리는 버그 발생)
-      if (!isDialogOpen(noteLinkModal) && prevHeight - vv.height > 80) {
+      if (!isAnySubDialogOpen() && prevHeight - vv.height > 80) {
         const activeEl = document.activeElement as HTMLElement | null;
         if (activeEl && (activeEl.id === 'note-body' || activeEl.id === 'note-title' || activeEl.id === 'note-keywords')) {
           requestAnimationFrame(() => ensureActiveFieldVisibleInModal(modalBox, activeEl));
@@ -776,6 +788,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     savedNoteLinkPosition = null;
     hasKnownBodySelection = false;
     lastFocusedFieldId = null;
+    isAwaitingExternalPicker = false;
+    galleryPickNeedsCrop = false;
+    closeImageSubModals();
     appState.sortedNotesByTitle = null;
     if (caretMirrorEl) {
       caretMirrorEl.remove();
@@ -1109,17 +1124,48 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     showToast(`"${title}" 메모 링크를 삽입했어요 📝`);
   }
 
-  async function uploadAndInsertImage(file: File, prefix: string, token: number): Promise<boolean> {
+  async function uploadBlobAndInsertImage(blob: Blob, prefix: string, token: number): Promise<boolean> {
     const imgMod = await deps.getImage();
-    const blob = await imgMod.compressImage(file, 2560, 2560, 0.88);
     const { url, path } = await imgMod.uploadImageToStorage(blob, imgMod.imageFileName(prefix, blob));
     if (token !== modalSessionToken) {
       imgMod.deleteImagesFromStorage([path || url]).catch(console.error);
       return false;
     }
     sessionUploadedInlineImages.push({ url, path });
-    if (noteBodyEl) insertAtCursor(noteBodyEl, `\n![이미지](${url})\n`);
+    if (noteBodyEl) {
+      const md = `\n![이미지](${url})\n`;
+      const isFocused = document.activeElement === noteBodyEl;
+      const len = noteBodyEl.value.length;
+      const start = isFocused
+        ? (noteBodyEl.selectionStart ?? len)
+        : (hasKnownBodySelection ? Math.min(lastKnownBodySelection.start, len) : len);
+      const end = isFocused
+        ? (noteBodyEl.selectionEnd ?? start)
+        : (hasKnownBodySelection ? Math.max(start, Math.min(lastKnownBodySelection.end, len)) : start);
+      insertAtCursor(noteBodyEl, md, { start, end, preventScroll: true });
+      const nextCaret = start + md.length;
+      lastKnownBodySelection = { start: nextCaret, end: nextCaret, scrollTop: noteBodyEl.scrollTop };
+      hasKnownBodySelection = true;
+      scheduleSaveDraft();
+    }
     return true;
+  }
+
+  async function uploadAndInsertImage(file: File, prefix: string, token: number): Promise<boolean> {
+    const imgMod = await deps.getImage();
+    const blob = await imgMod.compressImage(file, 2560, 2560, 0.88);
+    return uploadBlobAndInsertImage(blob, prefix, token);
+  }
+
+  function closeImageSubModals() {
+    if (imgSourceModal && isDialogOpen(imgSourceModal)) {
+      closeDialog(imgSourceModal);
+    }
+    if (cropModalModulePromise && isDialogOpen('img-crop-modal')) {
+      cropModalModulePromise.then(m => m.closeImageCropModalCancel()).catch(() => {});
+    } else if (isDialogOpen('img-crop-modal')) {
+      closeDialog('img-crop-modal');
+    }
   }
 
   function runBackgroundEmbeddingPipeline(params: {
@@ -1676,38 +1722,173 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
   }
 
+  async function handlePickedImageFile(file: File, prefix: string, openCropEditor: boolean) {
+    const token = modalSessionToken;
+    isAwaitingExternalPicker = false;
+    suppressFocusRestoreUntil = Date.now() + 500;
+    savedEditCursor = null;
+
+    if (openCropEditor) {
+      let editedBlob: Blob | null = null;
+      try {
+        const cropMod = await getCropModal();
+        if (token !== modalSessionToken) return;
+        editedBlob = await cropMod.openImageCropModal(file);
+      } catch (err: any) {
+        if (token === modalSessionToken) {
+          showToast('사진 편집기 열기 실패: ' + (err?.message || '오류'));
+        }
+        return;
+      }
+      // 취소 시 업로드하지 않고 즉시 메모 편집 화면으로 복귀
+      if (!editedBlob || token !== modalSessionToken) {
+        if (noteBodyEl && hasKnownBodySelection) {
+          try {
+            noteBodyEl.focus({ preventScroll: true });
+            const len = noteBodyEl.value.length;
+            noteBodyEl.setSelectionRange(
+              Math.min(lastKnownBodySelection.start, len),
+              Math.min(lastKnownBodySelection.end, len)
+            );
+          } catch {}
+        }
+        return;
+      }
+
+      activeImageUploadCount++;
+      setInlineImgBtnUploading();
+      try {
+        const inserted = await uploadBlobAndInsertImage(editedBlob, prefix, token);
+        if (inserted) showToast('다듬은 사진이 본문에 삽입되었어요 📷');
+      } catch (e: any) {
+        if (token === modalSessionToken) {
+          showToast('업로드 실패: ' + (e?.message || '알 수 없는 오류'));
+        }
+      } finally {
+        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
+        if (token === modalSessionToken) {
+          resetInlineImgBtn();
+        }
+      }
+      return;
+    }
+
+    activeImageUploadCount++;
+    setInlineImgBtnUploading();
+    try {
+      const inserted = await uploadAndInsertImage(file, prefix, token);
+      if (inserted) showToast('이미지가 본문에 삽입되었어요 🖼️');
+    } catch (e: any) {
+      if (token === modalSessionToken) {
+        showToast('업로드 실패: ' + (e?.message || '알 수 없는 오류'));
+      }
+    } finally {
+      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
+      if (token === modalSessionToken) {
+        resetInlineImgBtn();
+      }
+    }
+  }
+
   if (inlineImgBtn) {
     inlineImgBtn.addEventListener('pointerdown', () => {
       if (noteBodyEl && document.activeElement === noteBodyEl) {
         syncBodySelectionSnapshot();
       }
     }, { passive: true });
-    inlineImgBtn.onclick = () => inlineImgInput?.click();
+    inlineImgBtn.addEventListener('mousedown', e => e.preventDefault());
+    inlineImgBtn.onclick = () => {
+      if (imgSourceModal) {
+        suppressFocusRestoreUntil = Date.now() + 450;
+        savedEditCursor = null;
+        openDialog(imgSourceModal);
+      } else {
+        galleryPickNeedsCrop = false;
+        inlineImgInput?.click();
+      }
+    };
+  }
+
+  const btnImgSourceCamera = $('btn-img-source-camera');
+  const btnImgSourceGallery = $('btn-img-source-gallery');
+  const btnImgSourceGalleryCrop = $('btn-img-source-gallery-crop');
+  const btnImgSourceCancel = $('btn-img-source-cancel');
+
+  if (btnImgSourceCamera) {
+    btnImgSourceCamera.onclick = () => {
+      closeDialog(imgSourceModal);
+      isAwaitingExternalPicker = true;
+      setTimeout(() => { isAwaitingExternalPicker = false; }, 60000);
+      if (cameraImgInput) {
+        cameraImgInput.value = '';
+        cameraImgInput.click();
+      }
+    };
+  }
+
+  if (btnImgSourceGallery) {
+    btnImgSourceGallery.onclick = () => {
+      closeDialog(imgSourceModal);
+      galleryPickNeedsCrop = false;
+      isAwaitingExternalPicker = true;
+      setTimeout(() => { isAwaitingExternalPicker = false; }, 60000);
+      if (inlineImgInput) {
+        inlineImgInput.value = '';
+        inlineImgInput.click();
+      }
+    };
+  }
+
+  if (btnImgSourceGalleryCrop) {
+    btnImgSourceGalleryCrop.onclick = () => {
+      closeDialog(imgSourceModal);
+      galleryPickNeedsCrop = true;
+      isAwaitingExternalPicker = true;
+      setTimeout(() => { isAwaitingExternalPicker = false; }, 60000);
+      if (inlineImgInput) {
+        inlineImgInput.value = '';
+        inlineImgInput.click();
+      }
+    };
+  }
+
+  if (btnImgSourceCancel) {
+    btnImgSourceCancel.onclick = () => closeDialog(imgSourceModal);
+  }
+
+  if (imgSourceModal) {
+    imgSourceModal.addEventListener('click', e => {
+      if ((e.target as HTMLElement).id === 'img-source-modal') {
+        closeDialog(imgSourceModal);
+      }
+    });
+  }
+
+  if (cameraImgInput) {
+    cameraImgInput.onchange = async e => {
+      const files = (e.target as HTMLInputElement).files;
+      const file = files && files.length > 0 ? files[0] : null;
+      cameraImgInput.value = '';
+      if (!file) {
+        isAwaitingExternalPicker = false;
+        return;
+      }
+      await handlePickedImageFile(file, 'camera', true);
+    };
   }
 
   if (inlineImgInput) {
     inlineImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
-      if (!files || files.length === 0) return;
-      const file = files[0];
-      const token = modalSessionToken;
-
-      activeImageUploadCount++;
-      setInlineImgBtnUploading();
-      try {
-        const inserted = await uploadAndInsertImage(file, 'inline', token);
-        if (inserted) showToast('이미지가 본문에 삽입되었어요 🖼️');
-      } catch (e: any) {
-        if (token === modalSessionToken) {
-          showToast('업로드 실패: ' + (e?.message || '알 수 없는 오류'));
-        }
-      } finally {
-        inlineImgInput.value = '';
-        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
-        if (token === modalSessionToken) {
-          resetInlineImgBtn();
-        }
+      const file = files && files.length > 0 ? files[0] : null;
+      const shouldCrop = galleryPickNeedsCrop;
+      galleryPickNeedsCrop = false;
+      inlineImgInput.value = '';
+      if (!file) {
+        isAwaitingExternalPicker = false;
+        return;
       }
+      await handlePickedImageFile(file, 'inline', shouldCrop);
     };
   }
 
@@ -1866,6 +2047,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     closeModal,
     requestCloseModal,
     closeNoteLinkModal,
+    closeImageSubModals,
     isNoteLinkModalOpen: () => isDialogOpen(noteLinkModal),
     refreshNoteLinkListIfOpen: () => {
       if (isDialogOpen(noteLinkModal)) {

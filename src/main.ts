@@ -368,6 +368,7 @@ function stopAllSubscriptions() {
   pendingAllNotesSubscription = false;
   hasReconciledMetaOnce = false;
   closePinModalSilently();
+  noteModalApi?.closeImageSubModals();
   noteModalApi?.closeModal(true);
   searchApi?.closeAiConfigModal();
   noteModalApi?.closeNoteLinkModal();
@@ -649,6 +650,11 @@ initPwaNavigation((screen) => {
     history.pushState(null, '', location.href);
     return;
   }
+  if (screen === 'img-crop-modal' || screen === 'img-source-modal') {
+    noteModalApi.closeImageSubModals();
+    history.pushState(null, '', location.href);
+    return;
+  }
   if (screen === 'img-viewer') {
     appState.closeImageViewer?.();
     history.pushState(null, '', location.href);
@@ -722,6 +728,8 @@ window.addEventListener('online', () => {
 const DIALOG_SCREENS: Record<string, string> = {
   'ai-config-modal': 'ai-config-modal',
   'pin-modal': 'pin-modal',
+  'img-crop-modal': 'img-crop-modal',
+  'img-source-modal': 'img-source-modal',
   'img-viewer': 'img-viewer',
   'note-link-modal': 'note-link-modal',
   modal: 'note-modal',
@@ -803,6 +811,9 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
     } else if (screen === 'pin-modal') {
       e.preventDefault();
       closePinModalByBack();
+    } else if (screen === 'img-crop-modal' || screen === 'img-source-modal') {
+      e.preventDefault();
+      noteModalApi.closeImageSubModals();
     } else if (screen === 'img-viewer') {
       e.preventDefault();
       appState.closeImageViewer?.();

@@ -793,6 +793,128 @@
   }
 
   /* 이미지 다운로드 컨텍스트 메뉴 (Native Popover) */
+  .img-source-sheet {
+    background: var(--white); border-radius: 24px 24px 0 0; padding: 22px 20px calc(22px + env(safe-area-inset-bottom, 0px));
+    width: 100%; max-width: 480px;
+    box-shadow: 0 -8px 40px rgba(44, 74, 90, 0.22);
+  }
+  .img-source-sheet h2 {
+    font-size: 17px; font-weight: 800; margin-bottom: 14px; color: var(--text);
+  }
+  .img-source-options {
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .img-source-option {
+    width: 100%; border: 1.5px solid var(--border-color); background: var(--bg-base);
+    border-radius: 14px; padding: 13px 15px; cursor: pointer;
+    display: flex; align-items: center; gap: 13px; text-align: left; font-family: inherit;
+    transition: background 0.15s, border-color 0.15s;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .img-source-option.primary {
+    background: var(--sky-pale); border-color: var(--sky-dark);
+  }
+  .img-source-option:hover { background: var(--sky-light); border-color: var(--sky-dark); }
+  .img-source-option:active { transform: scale(0.99); }
+  .img-source-icon { font-size: 24px; flex-shrink: 0; line-height: 1; }
+  .img-source-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .img-source-text strong { font-size: 14.5px; font-weight: 800; color: var(--text); }
+  .img-source-text small { font-size: 12px; color: var(--text-light); line-height: 1.35; }
+
+  /* 카메라/문서 사진 트림 & 직접 자르기 모달 */
+  dialog.img-crop-overlay {
+    border: none; padding: 0; margin: 0; max-width: none; max-height: none;
+    width: 100%; height: 100%; position: fixed; inset: 0;
+    background: #0E151C; color: #fff; z-index: 1500;
+    display: none; flex-direction: column; overflow: hidden;
+    user-select: none; -webkit-user-select: none;
+  }
+  dialog.img-crop-overlay[open] { display: flex; }
+  dialog.img-crop-overlay::backdrop { background: rgba(10, 15, 22, 0.92); }
+  .img-crop-topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 14px 8px;
+    background: rgba(15, 23, 34, 0.92); border-bottom: 1px solid rgba(255,255,255,0.1);
+    flex-shrink: 0;
+  }
+  .img-crop-title { font-size: 15.5px; font-weight: 800; color: #fff; margin: 0; }
+  .img-crop-top-actions { display: flex; align-items: center; gap: 8px; }
+  .img-crop-stage {
+    flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center;
+    padding: 12px; overflow: hidden; position: relative; touch-action: none;
+  }
+  .img-crop-canvas-wrap {
+    position: relative; display: block; box-shadow: 0 8px 32px rgba(0,0,0,0.55);
+    touch-action: none;
+  }
+  #img-crop-preview {
+    display: block; border-radius: 2px; pointer-events: none;
+  }
+  .img-crop-box {
+    position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+    border: 2px solid #5EC4FF;
+    box-shadow: 0 0 0 9999px rgba(8, 13, 20, 0.58);
+    cursor: move; touch-action: none; box-sizing: border-box;
+  }
+  .img-crop-grid {
+    position: absolute; inset: 0; pointer-events: none;
+    background-image:
+      linear-gradient(to right, rgba(255,255,255,0.28) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(255,255,255,0.28) 1px, transparent 1px);
+    background-size: 33.333% 33.333%;
+  }
+  .img-crop-handle {
+    position: absolute; width: 28px; height: 28px;
+    touch-action: none; z-index: 3;
+  }
+  .img-crop-handle::after {
+    content: ''; position: absolute; inset: 6px;
+    background: #ffffff; border: 2.5px solid #0284C7; border-radius: 50%;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+  }
+  .img-crop-handle.nw { left: -14px; top: -14px; cursor: nwse-resize; }
+  .img-crop-handle.ne { right: -14px; top: -14px; cursor: nesw-resize; }
+  .img-crop-handle.sw { left: -14px; bottom: -14px; cursor: nesw-resize; }
+  .img-crop-handle.se { right: -14px; bottom: -14px; cursor: nwse-resize; }
+  .img-crop-handle.n { left: calc(50% - 14px); top: -14px; cursor: ns-resize; }
+  .img-crop-handle.s { left: calc(50% - 14px); bottom: -14px; cursor: ns-resize; }
+  .img-crop-handle.w { left: -14px; top: calc(50% - 14px); cursor: ew-resize; }
+  .img-crop-handle.e { right: -14px; top: calc(50% - 14px); cursor: ew-resize; }
+
+  .img-crop-bottombar {
+    background: rgba(15, 23, 34, 0.96); border-top: 1px solid rgba(255,255,255,0.1);
+    padding: 10px 14px calc(14px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; gap: 10px; flex-shrink: 0;
+  }
+  .img-crop-tools {
+    display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;
+  }
+  .img-crop-tool-btn {
+    padding: 8px 13px; border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.24); background: rgba(255,255,255,0.1);
+    color: #fff; font-size: 13px; font-weight: 700; font-family: inherit; cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .img-crop-tool-btn.active {
+    background: #0284C7; border-color: #38BDF8; color: #fff;
+  }
+  .img-crop-actions {
+    display: flex; gap: 10px; max-width: 520px; width: 100%; margin: 0 auto;
+  }
+  .img-crop-btn-cancel {
+    flex: 1; padding: 12px; border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.25); background: rgba(255,255,255,0.08);
+    color: #fff; font-size: 14.5px; font-weight: 700; font-family: inherit; cursor: pointer;
+  }
+  .img-crop-btn-confirm {
+    flex: 2; padding: 12px; border-radius: 12px; border: none;
+    background: linear-gradient(135deg, #38BDF8, #0284C7);
+    color: #fff; font-size: 14.5px; font-weight: 800; font-family: inherit; cursor: pointer;
+    box-shadow: 0 4px 14px rgba(2, 132, 199, 0.4);
+  }
+  .img-crop-btn-confirm:disabled { opacity: 0.6; cursor: wait; }
+
+  /* 이미지 다운로드 컨텍스트 메뉴 (Native Popover) */
   .img-ctx-menu {
     position: fixed; inset: auto; margin: 0; border: none; z-index: 2000;
     background: var(--white); border-radius: 14px;
