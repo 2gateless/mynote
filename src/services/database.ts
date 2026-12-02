@@ -41,7 +41,7 @@ export const CATEGORIES: Record<string, { name: string; icon: string }> = {
 };
 
 export const SUB_TAGS: Record<string, string[]> = {
-  ref_science: ['물리', '수학', '화학', '생명', '지구/지질', '돌/암석', '기타'],
+  ref_science: ['물리', '수학', '화학', '생명', '지구/지질', '돌/암석', '과학일반'],
   ref_art: ['문학/철학', '미술', '음악', '종교', '언어/미학/책'],
   nature: ['나무', '풀/꽃', '양치/선태', '균류/지의류', '새', '절지/곤충', '동/식물(포괄)'],
   it_history: ['IT', '국가/역사/문화', '생활/화폐'],
@@ -58,16 +58,17 @@ const LEGACY_TAG_RENAME_MAP: Record<string, string> = {
 
 // 카테고리별 구버전 '기타' 태그 치환 맵
 const CATEGORY_ETC_RENAME_MAP: Record<string, string> = {
+  ref_science: '과학일반',
   ref_art: '언어/미학/책',
   nature: '동/식물(포괄)',
 };
 
-// '기타'를 하위 태그로 그대로 유지하는 다른 카테고리 목록 (과학, 좋은글/건강/기타)
-const CATS_KEEPING_ETC_TAG = new Set(['ref_science', 'ref_others']);
+// '기타'를 하위 태그로 그대로 유지하는 카테고리 목록 (좋은글/건강/기타)
+const CATS_KEEPING_ETC_TAG = new Set(['ref_others']);
 
 /**
  * 메모의 카테고리 구성을 기준으로 구버전 '기타' 태그를 치환할 새 태그명을 반환합니다.
- * 과학(ref_science)·좋은글/건강/기타(ref_others) 전용 메모의 '기타'는 그대로 유지(null 반환)합니다.
+ * 좋은글/건강/기타(ref_others) 전용 메모의 '기타'는 그대로 유지(null 반환)합니다.
  */
 function resolveLegacyEtcReplacement(data: any): string | null {
   const cats = getNoteCategories(data);
@@ -583,7 +584,7 @@ export async function propagateNoteTitleRename(
   return updatedCount;
 }
 
-const TAG_MIGRATION_FLAG_PREFIX = 'mynote_tag_mig_v3_';
+const TAG_MIGRATION_FLAG_PREFIX = 'mynote_tag_mig_v4_';
 let legacyTagMigrationPromise: Promise<number> | null = null;
 
 function hasRawLegacyTag(data: any): boolean {
@@ -601,9 +602,9 @@ function hasRawLegacyTag(data: any): boolean {
 }
 
 /**
- * 구버전 태그(예술/종교: '문학' → '문학/철학', '기타' → '언어/미학/책' / 식물·새·곤충: '기타' → '동/식물(포괄)')가
+ * 구버전 태그(과학: '기타' → '과학일반' / 예술·종교: '문학' → '문학/철학', '기타' → '언어/미학/책' / 식물·새·곤충: '기타' → '동/식물(포괄)')가
  * 남아 있는 기존 메모 문서(notes)와 카테고리 샤드 인덱스(note_index)를 영구 일괄 마이그레이션합니다.
- * (과학·좋은글 카테고리의 '기타'는 유지하며, 최초 1회 완료 후 추가 네트워크 조회 0회)
+ * (좋은글/건강/기타 카테고리의 '기타'는 유지하며, 최초 1회 완료 후 추가 네트워크 조회 0회)
  */
 export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Promise<number> {
   if (legacyTagMigrationPromise) return legacyTagMigrationPromise;
@@ -641,7 +642,7 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
         }
       }
 
-      const touchedCats = new Set<string>(['ref_art', 'nature']);
+      const touchedCats = new Set<string>(['ref_science', 'ref_art', 'nature']);
       if (Array.isArray(currentIndexNotes)) {
         for (const item of currentIndexNotes) {
           if (hasRawLegacyTag(item)) {

@@ -29,8 +29,9 @@ describe('database 및 imagePaths 헬퍼', () => {
     expect(getNoteTags({ categories: ['it_history', 'ref_art'], tags: ['IT', '기타'] })).toEqual(['IT', '언어/미학/책']);
     expect(getNoteTags({ category: 'nature', tags: ['새', '기타'] })).toEqual(['새', '동/식물(포괄)']);
     expect(getNoteTags({ categories: ['it_history', 'nature'], tags: ['IT', '기타'] })).toEqual(['IT', '동/식물(포괄)']);
-    // 다른 카테고리(과학, 좋은글)의 '기타'는 그대로 유지되어야 함
-    expect(getNoteTags({ category: 'ref_science', tag: '기타' })).toEqual(['기타']);
+    expect(getNoteTags({ category: 'ref_science', tag: '기타' })).toEqual(['과학일반']);
+    expect(getNoteTags({ categories: ['it_history', 'ref_science'], tags: ['IT', '기타'] })).toEqual(['IT', '과학일반']);
+    // 좋은글/건강/기타 카테고리의 '기타'는 그대로 유지되어야 함
     expect(getNoteTags({ category: 'ref_others', tag: '기타' })).toEqual(['기타']);
   });
 
