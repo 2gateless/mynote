@@ -163,6 +163,7 @@ function releaseTransientMemoryCaches() {
   appState.searchIndex = null;
   isSearchIndexDirty = true;
   releaseNoteBodiesMemoryCache();
+  listDetailApi?.releaseDetailMemoryCache();
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.releaseVectorMemoryCache()).catch(() => {});
   }
@@ -375,6 +376,7 @@ function stopAllSubscriptions() {
   if (notesUnsubscribe) { notesUnsubscribe(); notesUnsubscribe = null; }
   if (metaUnsubscribe) { metaUnsubscribe(); metaUnsubscribe = null; }
   listDetailApi?.stopListSubscription();
+  listDetailApi?.releaseDetailMemoryCache();
   pendingAllNotesSubscription = false;
   hasReconciledMetaOnce = false;
   closePinModalSilently();
@@ -714,8 +716,13 @@ initPwaNavigation((screen) => {
 
 registerServiceWorker();
 
-// ── 모바일 백그라운드 복귀 & 네트워크 재연결 리스너
+// ── 모바일 백그라운드 전환 시 임시 메모리 반납 & 포그라운드 복귀/네트워크 재연결 리스너
 const handleForegroundResume = () => {
+  if (document.visibilityState === 'hidden') {
+    // 앱이 백그라운드로 내려갈 때 검색/벡터/상세 임시 RAM 캐시를 반납해 모바일 OS 강제 종료(OOM) 예방
+    releaseTransientMemoryCaches();
+    return;
+  }
   if (document.visibilityState === 'visible' && appState.currentUser) {
     // 폰 등 다른 기기에서 추가된 메모를 즉시 반영할 수 있도록 인덱스 동기화 상태 점검
     ensureAllNotesCache();

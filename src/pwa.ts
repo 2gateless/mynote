@@ -14,15 +14,34 @@ export function currentScreen(): string {
   return active ? active.id.replace('screen-', '') : 'home';
 }
 
+type ActiveViewTransition = {
+  finished?: Promise<void>;
+  skipTransition?: () => void;
+};
+let activeViewTransition: ActiveViewTransition | null = null;
+
 export function showAppScreen(name: string) {
   if (name !== 'detail') {
     stopAllVideos();
+    // 상세 화면 이탈 시 숨겨진 고해상도 이미지 DOM의 디코딩 비트맵 메모리를 즉시 반환
+    const detailContent = document.getElementById('detail-content');
+    if (detailContent && detailContent.childElementCount > 0) {
+      detailContent.innerHTML = '';
+    }
   }
   const applySwitch = () => {
     document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
     document.getElementById('screen-' + name)?.classList.add('active');
     window.scrollTo(0, 0);
   };
+
+  // 이전 화면 전환 애니메이션이 아직 진행 중이면 즉시 스킵하여 클릭/터치 씹힘 방지
+  if (activeViewTransition) {
+    try {
+      activeViewTransition.skipTransition?.();
+    } catch {}
+    activeViewTransition = null;
+  }
 
   const active = document.querySelector('.screen.active');
   const prevName = active ? active.id.replace('screen-', '') : '';
@@ -33,13 +52,18 @@ export function showAppScreen(name: string) {
 
   // Same-Document View Transitions API (지원 브라우저 & 모션 축소 비활성 시에만 적용)
   const docAny = document as Document & {
-    startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+    startViewTransition?: (cb: () => void) => ActiveViewTransition;
   };
   if (prevName && prevName !== name && !prefersReducedMotion && typeof docAny.startViewTransition === 'function') {
     try {
-      docAny.startViewTransition(applySwitch);
+      const vt = docAny.startViewTransition(applySwitch);
+      activeViewTransition = vt;
+      vt.finished?.finally(() => {
+        if (activeViewTransition === vt) activeViewTransition = null;
+      }).catch(() => {});
       return;
     } catch {
+      activeViewTransition = null;
       // 폴백으로 즉시 전환
     }
   }

@@ -24,11 +24,17 @@ let isMemoryBodyHydrated = false;
 // 검색 미사용 시 전체 본문 힙 메모리를 자동 반납하기 위한 유휴 타이머 (2분)
 const BODY_CACHE_EVICT_MS = 120_000;
 let bodyEvictTimer: ReturnType<typeof setTimeout> | null = null;
+let lastBodyEvictScheduledAt = 0;
 
-function scheduleBodyMemoryEviction() {
+function scheduleBodyMemoryEviction(force = false) {
+  const now = Date.now();
+  // 검색 루프에서 수천 건을 순회할 때마다 clearTimeout/setTimeout을 반복하지 않도록 1초 쓰로틀링
+  if (!force && bodyEvictTimer && now - lastBodyEvictScheduledAt < 1000) return;
+  lastBodyEvictScheduledAt = now;
   if (bodyEvictTimer) clearTimeout(bodyEvictTimer);
   bodyEvictTimer = setTimeout(() => {
     bodyEvictTimer = null;
+    lastBodyEvictScheduledAt = 0;
     releaseNoteBodiesMemoryCache();
   }, BODY_CACHE_EVICT_MS);
 }
@@ -42,6 +48,7 @@ export function releaseNoteBodiesMemoryCache() {
     clearTimeout(bodyEvictTimer);
     bodyEvictTimer = null;
   }
+  lastBodyEvictScheduledAt = 0;
   memoryBodyMap.clear();
   isMemoryBodyHydrated = false;
 }

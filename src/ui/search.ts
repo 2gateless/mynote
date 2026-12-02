@@ -1035,7 +1035,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     let isMoving = false;
     let touchStartId: string | null = null;
     let touchStartItem: HTMLElement | null = null;
-    let lastTouchEndTime = 0;
+    let lastHandledTouchAt = 0;
 
     let mouseDownId: string | null = null;
     let mouseDownItem: HTMLElement | null = null;
@@ -1067,7 +1067,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       const dx = Math.abs(touch.screenX - startScreenX);
       const dy = Math.abs(touch.screenY - startScreenY);
       const scrollDiff = Math.abs(window.scrollY - startScrollY);
-      if (dx > 12 || dy > 12 || scrollDiff > 8) {
+      if (dx > 14 || dy > 14 || scrollDiff > 10) {
         isMoving = true;
         touchStartId = null;
         touchStartItem = null;
@@ -1076,9 +1076,9 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
     searchResults.addEventListener('touchend', (e: TouchEvent) => {
       isPointerDownOnSearchResults = false;
-      lastTouchEndTime = Date.now();
 
       if (!isMoving && (e.target as HTMLElement).closest('[data-run-ai-search]')) {
+        lastHandledTouchAt = Date.now();
         if (e.cancelable) e.preventDefault();
         touchStartId = null;
         touchStartItem = null;
@@ -1089,6 +1089,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
 
       if (!isMoving && (e.target as HTMLElement).closest('#btn-search-more')) {
+        lastHandledTouchAt = Date.now();
         if (e.cancelable) e.preventDefault();
         touchStartId = null;
         touchStartItem = null;
@@ -1097,6 +1098,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
 
       if (!isMoving && (e.target as HTMLElement).closest('#search-home-btn')) {
+        lastHandledTouchAt = Date.now();
         if (e.cancelable) e.preventDefault();
         touchStartId = null;
         touchStartItem = null;
@@ -1110,20 +1112,20 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       touchStartItem = null;
 
       if (!targetId || isMoving) return;
+      lastHandledTouchAt = Date.now();
       if (e.cancelable) e.preventDefault();
       goToSearchDetailById(targetId, targetItem);
     }, { passive: false });
 
     searchResults.addEventListener('touchcancel', () => {
       isPointerDownOnSearchResults = false;
-      lastTouchEndTime = Date.now();
       isMoving = true;
       touchStartId = null;
       touchStartItem = null;
     }, { passive: true });
 
     searchResults.addEventListener('mousedown', (e: MouseEvent) => {
-      if (Date.now() - lastTouchEndTime < 700) return;
+      if (Date.now() - lastHandledTouchAt < 700) return;
       if (e.button !== 0) return;
       const item = itemOf(e);
       if (!item || !item.dataset.id) {
@@ -1146,7 +1148,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
     searchResults.addEventListener('click', (e: MouseEvent) => {
       isPointerDownOnSearchResults = false;
-      if (Date.now() - lastTouchEndTime < 700) return;
+      if (Date.now() - lastHandledTouchAt < 700) return;
 
       if ((e.target as HTMLElement).closest('[data-run-ai-search]')) {
         mouseDownId = null;

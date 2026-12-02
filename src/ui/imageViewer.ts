@@ -14,6 +14,52 @@ export function computeWrappedGalleryIndex(currentIndex: number, delta: number, 
   return ((currentIndex + delta) % total + total) % total;
 }
 
+export interface TapCheckInput {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  startScrollY: number;
+  endScrollY: number;
+  maxMovePx?: number;
+  maxScrollPx?: number;
+}
+
+/**
+ * 터치/클릭이 화면 스크롤이나 드래그가 아닌 '의도적 정지 탭'인지 판별합니다.
+ */
+export function isIntentionalTap(input: TapCheckInput): boolean {
+  const maxMove = input.maxMovePx ?? 10;
+  const maxScroll = input.maxScrollPx ?? 4;
+  const dx = Math.abs(input.endX - input.startX);
+  const dy = Math.abs(input.endY - input.startY);
+  const dScroll = Math.abs(input.endScrollY - input.startScrollY);
+  return dx <= maxMove && dy <= maxMove && dScroll <= maxScroll;
+}
+
+export interface DoubleTapCheckInput {
+  prevTime: number;
+  currTime: number;
+  prevX: number;
+  prevY: number;
+  currX: number;
+  currY: number;
+  maxIntervalMs?: number;
+  maxDistancePx?: number;
+}
+
+/**
+ * 두 번의 정지 탭이 동일한 이미지 영역을 의도적으로 빠르게 두 번 누른 더블탭인지 판별합니다.
+ */
+export function isIntentionalDoubleTap(input: DoubleTapCheckInput): boolean {
+  if (input.prevTime <= 0) return false;
+  const dt = input.currTime - input.prevTime;
+  const maxInterval = input.maxIntervalMs ?? 340;
+  if (dt <= 0 || dt > maxInterval) return false;
+  const dist = Math.hypot(input.currX - input.prevX, input.currY - input.prevY);
+  return dist <= (input.maxDistancePx ?? 40);
+}
+
 export interface PinchZoomInput {
   startScale: number;
   startDist: number;
@@ -487,6 +533,10 @@ export function initImageViewer() {
     isSwipingGallery = false;
     swipeAxis = null;
     viewerBlobCache.clear();
+    // 뷰어 닫힘 시 디코딩된 고해상도 이미지 비트맵 GPU/RAM 점유를 즉시 반환
+    if (viewerImg) {
+      viewerImg.removeAttribute('src');
+    }
     resetViewerZoom(false);
   }
 
@@ -909,7 +959,7 @@ export function initImageViewer() {
     }, { passive: true });
   }
 
-  // 네이티브 <dialog> 닫기(Esc/플랫폼 뒤로가기) 시 줌 상태 초기화
+  // 네이티브 <dialog> 닫기(Esc/플랫폼 뒤로가기) 시 줌 상태 초기화 및 이미지 비트맵 해제
   if (viewer) {
     viewer.addEventListener('close', () => {
       isPanning = false;
@@ -917,6 +967,9 @@ export function initImageViewer() {
       isSwipingGallery = false;
       swipeAxis = null;
       viewerBlobCache.clear();
+      if (viewerImg) {
+        viewerImg.removeAttribute('src');
+      }
       resetViewerZoom(false);
     });
   }
@@ -1007,8 +1060,26 @@ export function initImageViewer() {
     if (ctxMenu && !ctxMenu.contains(e.target as Node)) hideImgCtxMenu();
   });
 
-  // 상세 본문 이미지: 컨텍스트 메뉴 / 클릭 / 더블클릭 / 롱프레스 (이벤트 위임)
-  let detailTouchTime = 0;
+  // 상세 본문 이미지: 컨텍스트 메뉴 / 명시적 확대 버튼 / 터치 더블탭 / PC 클릭 / 롱프레스 (이벤트 위임)
+  // 모바일에서 화면을 스크롤하다가 이미지에 살짝 스쳐도 확대되지 않도록,
+  // 터치 입력은 [🔍 확대] 버튼 탭 또는 정지 더블탭(또는 롱프레스 메뉴)으로만 뷰어를 엽니다.
+  let detailLastTapTime = 0;
+  let detailLastTapX = 0;
+  let detailLastTapY = 0;
+  let detailLastTapImg: HTMLImageElement | null = null;
+  let lastDetailTouchAt = 0;
+
+  let detailTouchStartX = 0;
+  let detailTouchStartY = 0;
+  let detailTouchStartScrollY = 0;
+  let detailTouchMoved = false;
+  let detailTouchTargetImg: HTMLImageElement | null = null;
+  let detailTouchTargetZoomBtn: HTMLElement | null = null;
+
+  let detailMouseDownX = 0;
+  let detailMouseDownY = 0;
+  let detailMouseDownScrollY = 0;
+
   const detailContent = document.getElementById('detail-content');
   if (detailContent) {
     // Google Drive 동영상 카드(.video-drive-card) 내부의 썸네일 이미지는 뷰어 대상에서 제외
@@ -1018,6 +1089,27 @@ export function initImageViewer() {
       return img;
     };
 
+    const zoomBtnOf = (e: Event) =>
+      (e.target as HTMLElement).closest('.detail-img-zoom-btn') as HTMLElement | null;
+
+    const imgForZoomBtn = (btn: HTMLElement): HTMLImageElement | null => {
+      const frame = btn.closest('.detail-img-frame');
+      if (!frame) return null;
+      const img = frame.querySelector('img') as HTMLImageElement | null;
+      if (!img || img.closest('.video-drive-card')) return null;
+      return img;
+    };
+
+    const pulseZoomButtonHint = (img: HTMLImageElement) => {
+      const frame = img.closest('.detail-img-frame');
+      const btn = frame?.querySelector('.detail-img-zoom-btn') as HTMLElement | null;
+      if (!btn) return;
+      btn.classList.remove('pulse-hint');
+      void btn.offsetWidth;
+      btn.classList.add('pulse-hint');
+      setTimeout(() => btn.classList.remove('pulse-hint'), 650);
+    };
+
     detailContent.addEventListener('contextmenu', e => {
       const img = imgOf(e);
       if (!img) return;
@@ -1025,16 +1117,54 @@ export function initImageViewer() {
       showImgCtxMenu((e as MouseEvent).clientX, (e as MouseEvent).clientY, img.src, img);
     });
 
-    // 본문 이미지 1회 클릭 시 해당 메모의 전체 이미지 갤러리와 함께 뷰어 열기
+    detailContent.addEventListener('mousedown', e => {
+      if (e.button !== 0) return;
+      detailMouseDownX = e.clientX;
+      detailMouseDownY = e.clientY;
+      detailMouseDownScrollY = window.scrollY;
+    });
+
+    // 본문 이미지 클릭:
+    // - [🔍 확대] 버튼은 PC/모바일 모두 명시적 선택이므로 즉시 뷰어 열기
+    // - 이미지 본체 클릭은 PC 마우스 정지 클릭에만 열기 (모바일 터치 합성 click은 무시하여 스크롤 오작동 원천 차단)
     detailContent.addEventListener('click', e => {
       if (Date.now() - longPressTriggeredAt < 450) return;
+
+      const zoomBtn = zoomBtnOf(e);
+      if (zoomBtn) {
+        // 터치 직후 합성 click 중복 실행 방지 (touchend에서 이미 처리됨)
+        if (Date.now() - lastDetailTouchAt < 700) return;
+        const targetImg = imgForZoomBtn(zoomBtn);
+        if (targetImg) {
+          e.preventDefault();
+          e.stopPropagation();
+          openViewerFromElement(targetImg, 1);
+        }
+        return;
+      }
+
+      // 모바일 터치로 발생한 합성 click은 이미지 본체 1회 탭 확대를 차단
+      if (Date.now() - lastDetailTouchAt < 700) return;
+
       const img = imgOf(e);
       if (!img) return;
+      const isCleanMouseClick = isIntentionalTap({
+        startX: detailMouseDownX,
+        startY: detailMouseDownY,
+        endX: e.clientX,
+        endY: e.clientY,
+        startScrollY: detailMouseDownScrollY,
+        endScrollY: window.scrollY,
+        maxMovePx: 8,
+        maxScrollPx: 4,
+      });
+      if (!isCleanMouseClick) return;
       openViewerFromElement(img, 1);
     });
 
-    // 본문 이미지 더블클릭 시 즉시 2배 확대 상태로 열기
+    // PC 마우스 더블클릭 시 즉시 2배 확대 상태로 열기
     detailContent.addEventListener('dblclick', e => {
+      if (Date.now() - lastDetailTouchAt < 700) return;
       const img = imgOf(e);
       if (!img) return;
       e.preventDefault();
@@ -1042,34 +1172,145 @@ export function initImageViewer() {
     });
 
     detailContent.addEventListener('touchstart', e => {
-      const img = imgOf(e);
-      if (!img) return;
+      if (e.touches.length !== 1) {
+        clearTimeout(longPressTimer);
+        detailTouchMoved = true;
+        detailTouchTargetImg = null;
+        detailTouchTargetZoomBtn = null;
+        return;
+      }
+      const zoomBtn = zoomBtnOf(e);
+      const img = zoomBtn ? imgForZoomBtn(zoomBtn) : imgOf(e);
+      if (!img && !zoomBtn) {
+        detailTouchTargetImg = null;
+        detailTouchTargetZoomBtn = null;
+        return;
+      }
       const touch = e.touches[0];
+      lastDetailTouchAt = Date.now();
+      detailTouchStartX = touch.clientX;
+      detailTouchStartY = touch.clientY;
+      detailTouchStartScrollY = window.scrollY;
+      detailTouchMoved = false;
+      detailTouchTargetZoomBtn = zoomBtn;
+      detailTouchTargetImg = img;
+
       clearTimeout(longPressTimer);
-      longPressTimer = setTimeout(() => {
-        longPressTriggeredAt = Date.now();
-        showImgCtxMenu(touch.clientX, touch.clientY, img.src, img);
-      }, 600);
+      if (img && !zoomBtn) {
+        longPressTimer = setTimeout(() => {
+          if (detailTouchMoved || Math.abs(window.scrollY - detailTouchStartScrollY) > 4) return;
+          longPressTriggeredAt = Date.now();
+          showImgCtxMenu(touch.clientX, touch.clientY, img.src, img);
+        }, 600);
+      }
+    }, { passive: true });
+
+    detailContent.addEventListener('touchmove', e => {
+      if (!detailTouchTargetImg && !detailTouchTargetZoomBtn) return;
+      const touch = e.touches[0];
+      if (!touch) {
+        detailTouchMoved = true;
+        clearTimeout(longPressTimer);
+        return;
+      }
+      const moved = !isIntentionalTap({
+        startX: detailTouchStartX,
+        startY: detailTouchStartY,
+        endX: touch.clientX,
+        endY: touch.clientY,
+        startScrollY: detailTouchStartScrollY,
+        endScrollY: window.scrollY,
+        maxMovePx: detailTouchTargetZoomBtn ? 12 : 10,
+        maxScrollPx: detailTouchTargetZoomBtn ? 6 : 4,
+      });
+      if (moved) {
+        detailTouchMoved = true;
+        clearTimeout(longPressTimer);
+      }
     }, { passive: true });
 
     detailContent.addEventListener('touchend', e => {
       clearTimeout(longPressTimer);
+      lastDetailTouchAt = Date.now();
       if (Date.now() - longPressTriggeredAt < 450) {
         if (e.cancelable) e.preventDefault();
+        detailTouchTargetImg = null;
+        detailTouchTargetZoomBtn = null;
         return;
       }
-      const img = imgOf(e);
-      if (!img) return;
-      const now = Date.now();
-      // 모바일 더블 탭 시 2배 확대 뷰어로 즉시 열기
-      if (now - detailTouchTime <= 300) {
-        if (e.cancelable) e.preventDefault();
-        openViewerFromElement(img, 2);
+
+      const targetZoomBtn = detailTouchTargetZoomBtn;
+      const targetImg = detailTouchTargetImg;
+      const wasMoved = detailTouchMoved;
+      detailTouchTargetZoomBtn = null;
+      detailTouchTargetImg = null;
+      detailTouchMoved = false;
+
+      if (!targetImg && !targetZoomBtn) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+
+      const isCleanTap = !wasMoved && isIntentionalTap({
+        startX: detailTouchStartX,
+        startY: detailTouchStartY,
+        endX: touch.clientX,
+        endY: touch.clientY,
+        startScrollY: detailTouchStartScrollY,
+        endScrollY: window.scrollY,
+        maxMovePx: targetZoomBtn ? 12 : 10,
+        maxScrollPx: targetZoomBtn ? 6 : 4,
+      });
+
+      if (!isCleanTap) {
+        // 스크롤/드래그였으므로 더블탭 상태 초기화 후 즉시 종료
+        detailLastTapTime = 0;
+        detailLastTapImg = null;
+        return;
       }
-      detailTouchTime = now;
+
+      // 1) 명시적 [🔍 확대] 버튼을 정지 탭한 경우 즉시 뷰어 열기
+      if (targetZoomBtn && targetImg) {
+        if (e.cancelable) e.preventDefault();
+        detailLastTapTime = 0;
+        detailLastTapImg = null;
+        openViewerFromElement(targetImg, 1);
+        return;
+      }
+
+      // 2) 이미지 본체를 정지 탭한 경우: 의도적 더블탭일 때만 뷰어 열기 (1회 탭은 확대 버튼 강조만 표시)
+      if (targetImg) {
+        const now = Date.now();
+        const isDoubleTap =
+          detailLastTapImg === targetImg &&
+          isIntentionalDoubleTap({
+            prevTime: detailLastTapTime,
+            currTime: now,
+            prevX: detailLastTapX,
+            prevY: detailLastTapY,
+            currX: touch.clientX,
+            currY: touch.clientY,
+          });
+        if (isDoubleTap) {
+          if (e.cancelable) e.preventDefault();
+          detailLastTapTime = 0;
+          detailLastTapImg = null;
+          openViewerFromElement(targetImg, 1);
+        } else {
+          detailLastTapTime = now;
+          detailLastTapX = touch.clientX;
+          detailLastTapY = touch.clientY;
+          detailLastTapImg = targetImg;
+          pulseZoomButtonHint(targetImg);
+        }
+      }
     });
 
-    detailContent.addEventListener('touchmove', () => clearTimeout(longPressTimer), { passive: true });
+    detailContent.addEventListener('touchcancel', () => {
+      clearTimeout(longPressTimer);
+      detailTouchMoved = true;
+      detailTouchTargetImg = null;
+      detailTouchTargetZoomBtn = null;
+    }, { passive: true });
   }
 
   // 이미지 뷰어 내부 롱프레스 / 우클릭 (현재 보고 있는 이미지 기준 다운로드 메뉴)

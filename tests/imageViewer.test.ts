@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { computeWrappedGalleryIndex, computePinchZoomState } from '../src/ui/imageViewer';
+import {
+  computeWrappedGalleryIndex,
+  computePinchZoomState,
+  isIntentionalTap,
+  isIntentionalDoubleTap,
+} from '../src/ui/imageViewer';
 
 describe('이미지 뷰어 순환 갤러리 인덱스 계산', () => {
   it('다음(+1)으로 이동 시 마지막 이미지에서 첫 번째 이미지(0)로 순환해야 한다', () => {
@@ -54,5 +59,79 @@ describe('이미지 뷰어 순환 갤러리 인덱스 계산', () => {
       viewportCenterY: 300,
     });
     expect(clampedMin).toEqual({ scale: 1, panX: 0, panY: 0 });
+  });
+
+  it('isIntentionalTap은 스크롤이나 손가락 이동이 발생하면 false, 정지 탭이면 true를 반환해야 한다', () => {
+    expect(
+      isIntentionalTap({
+        startX: 120,
+        startY: 300,
+        endX: 123,
+        endY: 304,
+        startScrollY: 200,
+        endScrollY: 201,
+      })
+    ).toBe(true);
+
+    // 화면을 위로 쓸어 올리는 스크롤 중 이미지에 닿은 경우
+    expect(
+      isIntentionalTap({
+        startX: 120,
+        startY: 300,
+        endX: 122,
+        endY: 270,
+        startScrollY: 200,
+        endScrollY: 230,
+      })
+    ).toBe(false);
+
+    // 손가락 위치는 비슷해도 페이지 스크롤이 움직인 경우
+    expect(
+      isIntentionalTap({
+        startX: 120,
+        startY: 300,
+        endX: 121,
+        endY: 301,
+        startScrollY: 200,
+        endScrollY: 215,
+      })
+    ).toBe(false);
+  });
+
+  it('isIntentionalDoubleTap은 짧은 시간 내 동일 위치의 연속 정지 탭만 true를 반환해야 한다', () => {
+    expect(
+      isIntentionalDoubleTap({
+        prevTime: 1000,
+        currTime: 1220,
+        prevX: 150,
+        prevY: 260,
+        currX: 158,
+        currY: 265,
+      })
+    ).toBe(true);
+
+    // 시간 간격 초과
+    expect(
+      isIntentionalDoubleTap({
+        prevTime: 1000,
+        currTime: 1500,
+        prevX: 150,
+        prevY: 260,
+        currX: 152,
+        currY: 261,
+      })
+    ).toBe(false);
+
+    // 서로 멀리 떨어진 위치의 두 탭
+    expect(
+      isIntentionalDoubleTap({
+        prevTime: 1000,
+        currTime: 1200,
+        prevX: 100,
+        prevY: 200,
+        currX: 220,
+        currY: 200,
+      })
+    ).toBe(false);
   });
 });

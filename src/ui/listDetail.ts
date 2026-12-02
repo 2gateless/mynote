@@ -54,6 +54,7 @@ export interface ListDetailApi {
   setSavedSearchScrollY: (y: number) => void;
   getSavedSearchScrollY: () => number;
   hasActiveListSubscription: () => boolean;
+  releaseDetailMemoryCache: () => void;
 }
 
 export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
@@ -72,6 +73,53 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   let savedSearchScrollY = 0;
   let detailHistoryStack: { noteId: string; from: string }[] = [];
   let detailRenderToken = 0;
+  let inFlightNoteId: string | null = null;
+  let lastRenderedListSignature = '';
+  let isPointerDownOnList = false;
+  let pendingListRender = false;
+
+  // 최근 열어본 비잠금 메모의 경량 LRU 상세 캐시 (최대 12건 · 백그라운드/편집/로그아웃 시 즉시 반납)
+  const MAX_DETAIL_CACHE = 12;
+  const noteDetailCache = new Map<string, Note>();
+
+  function rememberDetailCache(note: Note) {
+    if (!note?.id || note.locked) return;
+    if (noteDetailCache.has(note.id)) noteDetailCache.delete(note.id);
+    noteDetailCache.set(note.id, note);
+    if (noteDetailCache.size > MAX_DETAIL_CACHE) {
+      const oldestKey = noteDetailCache.keys().next().value;
+      if (oldestKey) noteDetailCache.delete(oldestKey);
+    }
+  }
+
+  function releaseDetailMemoryCache() {
+    noteDetailCache.clear();
+  }
+
+  /**
+   * 상세 화면의 일반 이미지(.video-drive-card 제외)에 명시적 [🔍 확대] 버튼을 부착하여
+   * 모바일 스크롤 중 이미지에 살짝 닿아도 확대되지 않고 의도적으로 선택했을 때만 열리도록 합니다.
+   */
+  function decorateDetailImages(container: HTMLElement) {
+    const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
+      .filter(img => !img.closest('.video-drive-card') && !img.closest('.detail-img-frame'));
+    for (const img of imgs) {
+      const parent = img.parentNode;
+      if (!parent) continue;
+      const frame = document.createElement('span');
+      frame.className = 'detail-img-frame';
+      parent.insertBefore(frame, img);
+      frame.appendChild(img);
+
+      const zoomBtn = document.createElement('button');
+      zoomBtn.type = 'button';
+      zoomBtn.className = 'detail-img-zoom-btn';
+      zoomBtn.setAttribute('aria-label', '이미지 크게 보기');
+      zoomBtn.title = '이미지 크게 보기';
+      zoomBtn.textContent = '🔍 확대';
+      frame.appendChild(zoomBtn);
+    }
+  }
 
   function syncSortButtonUI() {
     const btn = $('btn-sort-list');
@@ -109,6 +157,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (listUnsubscribe) { listUnsubscribe(); listUnsubscribe = null; }
     listCatId = null;
     listNotesCache = [];
+    lastRenderedListSignature = '';
+    isPointerDownOnList = false;
+    pendingListRender = false;
   }
 
   function resolveCategoryForTag(note: Pick<NoteIndexItem, 'category' | 'categories'>, tag: string, fallbackCat: string): string {
@@ -118,15 +169,26 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     return fallbackCat;
   }
 
-  function renderList() {
+  function renderList(force = false) {
     if (listLoadTimer) { clearTimeout(listLoadTimer); listLoadTimer = null; }
     const content = $('list-content');
     if (!content) return;
+    // 사용자가 목록 항목을 누르는 중(touchstart/mousedown ~ click)에 실시간 스냅샷이 도착해
+    // DOM을 덮어쓰면 클릭이 증발(두 번 클릭 필요)하므로 포인터가 떼어질 때까지 렌더링을 보류합니다.
+    if (!force && isPointerDownOnList) {
+      pendingListRender = true;
+      return;
+    }
+    pendingListRender = false;
+
     const notes = appState.currentTag
       ? listNotesCache.filter(n => getNoteTags(n).includes(appState.currentTag!))
       : listNotesCache;
 
     if (notes.length === 0) {
+      const emptySig = `EMPTY::${appState.currentCat || ''}::${appState.currentTag || ''}`;
+      if (!force && lastRenderedListSignature === emptySig && content.querySelector('.empty-list')) return;
+      lastRenderedListSignature = emptySig;
       content.innerHTML = `<div class="empty-list">
         <div class="ei">${(appState.currentCat && CATEGORIES[appState.currentCat]?.icon) || '📝'}</div>
         <p>아직 메모가 없어요.<br>첫 번째 메모를 추가해보세요!</p>
@@ -142,7 +204,16 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       return toMillis(b.createdAt) - toMillis(a.createdAt);
     });
 
-    content.innerHTML = [...pinned, ...unpinned].map(note => `
+    const ordered = [...pinned, ...unpinned];
+    const sig = `${appState.currentCat || ''}::${appState.currentTag || ''}::${listSortMode}::${ordered
+      .map(n => `${n.id}|${n.title || ''}|${n.pinned ? 1 : 0}|${n.locked ? 1 : 0}|${getNoteTags(n).join(',')}|${toMillis(n.createdAt)}`)
+      .join(';;')}`;
+    if (!force && sig === lastRenderedListSignature && content.querySelector('.note-list-item')) {
+      return;
+    }
+    lastRenderedListSignature = sig;
+
+    content.innerHTML = ordered.map(note => `
       <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
         <div class="note-list-bullet" aria-hidden="true"></div>
         <div class="note-list-info">
@@ -270,10 +341,13 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     return false;
   }
 
-  async function openDetail(note: Note, from?: string, existingToken?: number) {
+  async function openDetail(note: Note, from?: string, existingToken?: number, isPartialPreview = false) {
     deps.ensureAllNotesCache();
     const token = existingToken !== undefined ? existingToken : ++detailRenderToken;
     appState.currentNote = note;
+    if (!isPartialPreview) {
+      rememberDetailCache(note);
+    }
     detailFrom = from || 'list';
     const detailHeaderTitle = $('detail-header-title');
     if (detailHeaderTitle) detailHeaderTitle.textContent = note.title || '제목 없음';
@@ -308,6 +382,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       : createdStr;
 
     syncPinButtonUI(!!note.pinned);
+    const loadingMoreHtml = isPartialPreview
+      ? `<div style="display:flex;align-items:center;gap:8px;color:var(--text-light);font-size:13px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--sky-mid)"><div class="spinner" style="width:15px;height:15px;border-width:2px;margin:0"></div><span>전체 내용을 불러오는 중...</span></div>`
+      : '';
     content.innerHTML = `
       <div class="detail-meta">
         ${catBadgesHtml}
@@ -315,9 +392,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         ${note.locked ? '<span class="detail-lock-badge">🔒 잠금</span>' : ''}
         <span class="detail-date">${dateDisplay}</span>
       </div>
-      <div class="detail-body" style="background: ${note.pinned ? '#F2EFE6' : 'var(--white)'}">${parsedBody}</div>
+      <div class="detail-body" style="background: ${note.pinned ? '#F2EFE6' : 'var(--white)'}">${parsedBody}${loadingMoreHtml}</div>
       ${imgHtml}
       <div id="detail-backlinks-slot"></div>`;
+    decorateDetailImages(content);
     showAppScreen('detail');
 
     // ⑤ 역방향 링크(Backlinks): scheduler.yield로 메인 스레드를 양보하며 비동기 스캔 (Long Task 방지)
@@ -374,6 +452,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   }
 
   async function openNoteById(noteId: string, from: string, pushCurrentToHistory = false) {
+    if (!noteId) return;
+    // 동일한 메모를 이미 불러오는 중일 때 중복 클릭이 들어오면 기존 요청을 취소하지 않고 유지
+    if (inFlightNoteId === noteId) return;
+
     const prevNoteId = currentScreen() === 'detail' && appState.currentNote?.id ? appState.currentNote.id : null;
     const prevFrom = detailFrom || 'list';
     let verified = false;
@@ -383,62 +465,97 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       verified = true;
     }
     const reqToken = ++detailRenderToken;
+    inFlightNoteId = noteId;
 
-    // Stale-While-Revalidate: 짧은 메모(snippet < 200자)만 ai 모듈 로드 없이 0ms 즉시 표시
+    // 1) 최근 열어본 LRU 상세 캐시 히트 시 네트워크 대기 없이 0ms 즉시 표시 후 백그라운드 최신화
     let fastRendered = false;
+    let fastRenderedIsPartial = false;
     let fastRenderedBody = '';
     let fastRenderedTitle = '';
-    const cachedItem = (appState.allNotesCache || []).find(n => n.id === noteId);
-    if (cachedItem && !cachedItem.locked) {
-      const snip = cachedItem.snippet || '';
-      if (snip.length > 0 && snip.length < 200 && reqToken === detailRenderToken) {
-        const optimisticNote: Note = {
-          id: cachedItem.id,
-          uid: appState.currentUser?.uid || '',
-          title: cachedItem.title || '',
-          category: cachedItem.category || '',
-          categories: getNoteCategories(cachedItem),
-          tag: cachedItem.tag || '',
-          tags: getNoteTags(cachedItem),
-          body: snip,
-          keywords: cachedItem.keywords || '',
-          locked: false,
-          pinned: !!cachedItem.pinned,
-          pinnedAt: cachedItem.pinnedAt || undefined,
-          createdAt: cachedItem.createdAt || undefined,
-          updatedAt: cachedItem.updatedAt || undefined,
-          embeddingUpdatedAt: cachedItem.embeddingUpdatedAt instanceof Timestamp ? cachedItem.embeddingUpdatedAt : undefined,
-          embeddingModel: cachedItem.embeddingModel || undefined,
-        };
-        if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
-          detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
-          pushCurrentToHistory = false; // 중복 push 방지
-        }
-        const noteCats = getNoteCategories(optimisticNote);
-        if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
-          appState.currentCat = noteCats[0] || optimisticNote.category;
-        }
-        const listTitle = $('list-title');
-        if (listTitle && appState.currentCat) {
-          listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
-        }
-        fastRendered = true;
-        fastRenderedBody = snip;
-        fastRenderedTitle = optimisticNote.title;
-        openDetail(optimisticNote, from, reqToken);
+    let fastRenderedImagesCount = 0;
+
+    const cachedDetail = noteDetailCache.get(noteId);
+    const cachedItem =
+      listNotesCache.find(n => n.id === noteId) ||
+      (appState.allNotesCache || []).find(n => n.id === noteId);
+
+    if (cachedDetail && !cachedDetail.locked) {
+      if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
+        detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
+        pushCurrentToHistory = false;
       }
+      const noteCats = getNoteCategories(cachedDetail);
+      if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
+        appState.currentCat = noteCats[0] || cachedDetail.category;
+      }
+      const listTitle = $('list-title');
+      if (listTitle && appState.currentCat) {
+        listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
+      }
+      fastRendered = true;
+      fastRenderedIsPartial = false;
+      fastRenderedBody = cachedDetail.body || '';
+      fastRenderedTitle = cachedDetail.title || '';
+      fastRenderedImagesCount = cachedDetail.images?.length || 0;
+      await openDetail(cachedDetail, from, reqToken, false);
+    } else if (cachedItem && !cachedItem.locked && reqToken === detailRenderToken) {
+      // 2) Stale-While-Revalidate: 짧은 메모는 즉시 전체 표시, 긴 메모도 스니펫+로딩 표시로 1클릭 0ms 즉각 반응
+      const snip = cachedItem.snippet || '';
+      const isPartial = snip.length >= 200 || snip.length === 0;
+      const optimisticNote: Note = {
+        id: cachedItem.id,
+        uid: appState.currentUser?.uid || '',
+        title: cachedItem.title || '',
+        category: cachedItem.category || '',
+        categories: getNoteCategories(cachedItem),
+        tag: cachedItem.tag || '',
+        tags: getNoteTags(cachedItem),
+        body: snip,
+        keywords: cachedItem.keywords || '',
+        locked: false,
+        pinned: !!cachedItem.pinned,
+        pinnedAt: cachedItem.pinnedAt || undefined,
+        createdAt: cachedItem.createdAt || undefined,
+        updatedAt: cachedItem.updatedAt || undefined,
+        embeddingUpdatedAt: cachedItem.embeddingUpdatedAt instanceof Timestamp ? cachedItem.embeddingUpdatedAt : undefined,
+        embeddingModel: cachedItem.embeddingModel || undefined,
+      };
+      if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
+        detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
+        pushCurrentToHistory = false; // 중복 push 방지
+      }
+      const noteCats = getNoteCategories(optimisticNote);
+      if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
+        appState.currentCat = noteCats[0] || optimisticNote.category;
+      }
+      const listTitle = $('list-title');
+      if (listTitle && appState.currentCat) {
+        listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
+      }
+      fastRendered = true;
+      fastRenderedIsPartial = isPartial;
+      fastRenderedBody = snip;
+      fastRenderedTitle = optimisticNote.title;
+      fastRenderedImagesCount = 0;
+      await openDetail(optimisticNote, from, reqToken, isPartial);
     }
 
     try {
       const note = await getSingleNote(noteId);
       if (reqToken !== detailRenderToken) return;
       if (!note) {
+        noteDetailCache.delete(noteId);
         if (!fastRendered) showToast('해당 메모를 찾을 수 없어요');
         return;
       }
       if (note.locked && !verified) {
         const ok = await verifyLockPinForNote();
         if (!ok || reqToken !== detailRenderToken) return;
+      }
+      if (!note.locked) {
+        rememberDetailCache(note);
+      } else {
+        noteDetailCache.delete(noteId);
       }
       if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
         detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
@@ -451,22 +568,28 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (listTitle && appState.currentCat) {
         listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
       }
-      // 이미 1차 렌더링한 내용과 완전히 동일하고 첨부 이미지도 없으면 중복 2차 렌더링 생략
+      // 이미 1차 렌더링한 내용과 완전히 동일하고 부분 미리보기가 아니며 첨부 이미지 개수도 동일하면 중복 2차 렌더링 생략
       if (
         fastRendered &&
+        !fastRenderedIsPartial &&
         !note.locked &&
         (note.body || '') === fastRenderedBody &&
         (note.title || '') === fastRenderedTitle &&
-        (!note.images || note.images.length === 0)
+        (note.images?.length || 0) === fastRenderedImagesCount
       ) {
         appState.currentNote = note;
         return;
       }
-      await openDetail(note, from, reqToken);
+      await openDetail(note, from, reqToken, false);
     } catch {
       if (reqToken === detailRenderToken && !fastRendered) {
         showToast('메모를 불러오는 중 오류가 발생했어요');
       }
+    } finally {
+      if (inFlightNoteId === noteId) {
+        inFlightNoteId = null;
+      }
+      document.querySelectorAll('.note-list-item.opening').forEach(el => el.classList.remove('opening'));
     }
   }
 
@@ -524,10 +647,29 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
   const listContent = $('list-content');
   if (listContent) {
+    const releaseListPointerLock = () => {
+      if (!isPointerDownOnList) return;
+      isPointerDownOnList = false;
+      if (pendingListRender) {
+        pendingListRender = false;
+        setTimeout(() => renderList(), 0);
+      }
+    };
+    listContent.addEventListener('pointerdown', () => {
+      isPointerDownOnList = true;
+    }, { passive: true });
+    listContent.addEventListener('pointerup', releaseListPointerLock, { passive: true });
+    listContent.addEventListener('pointercancel', releaseListPointerLock, { passive: true });
+    window.addEventListener('pointerup', releaseListPointerLock, { passive: true });
+
     listContent.addEventListener('click', e => {
+      isPointerDownOnList = false;
       if (handleTagLink(e, openList)) return;
       const item = (e.target as HTMLElement).closest('.note-list-item') as HTMLElement | null;
-      if (item?.dataset.id) openNoteById(item.dataset.id, 'list');
+      if (item?.dataset.id) {
+        item.classList.add('opening');
+        openNoteById(item.dataset.id, 'list');
+      }
     });
     listContent.addEventListener('keydown', e => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -654,6 +796,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         await updateNoteWithIndex(note.id, updatePayload, oldNote);
         note.pinned = nextPinned;
         note.pinnedAt = nextPinnedAt;
+        if (!note.locked) rememberDetailCache(note);
         syncPinButtonUI(nextPinned);
         const detailBodyEl = document.querySelector('.detail-body') as HTMLElement | null;
         if (detailBodyEl) {
@@ -702,6 +845,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         } else {
           deps.onInvalidateEmbeddingPipeline(id);
           await deleteNoteWithIndex(id, target);
+          noteDetailCache.delete(id);
           deps.getAi().then(ai => ai.removeVectorNoteCache(id)).catch(() => {});
           deps.onCacheNoteDeleted(id, detailFrom);
           detailHistoryStack = detailHistoryStack.filter(item => item.noteId !== id);
@@ -766,5 +910,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     setSavedSearchScrollY: (y) => { savedSearchScrollY = y; },
     getSavedSearchScrollY: () => savedSearchScrollY,
     hasActiveListSubscription: () => Boolean(listUnsubscribe),
+    releaseDetailMemoryCache,
   };
 }
