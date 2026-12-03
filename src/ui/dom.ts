@@ -101,7 +101,11 @@ export function insertAtCursor(
   const len = ta.value.length;
   const start = selection ? Math.max(0, Math.min(selection.start, len)) : ta.selectionStart;
   const end = selection ? Math.max(start, Math.min(selection.end, len)) : ta.selectionEnd;
+  const prevScrollTop = ta.scrollTop;
   ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+  if (selection?.preventScroll) {
+    ta.scrollTop = prevScrollTop;
+  }
   const nextPos = start + text.length;
   ta.focus(selection?.preventScroll ? { preventScroll: true } : undefined);
   ta.setSelectionRange(nextPos, nextPos);
