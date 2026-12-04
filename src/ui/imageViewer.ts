@@ -109,11 +109,13 @@ function getImageMod() {
   return imageModPromise;
 }
 
-// 뷰어 열림 중 미리 받아둔 이미지 Blob 캐시 (버튼 클릭 시 네트워크 대기 0ms -> 모바일 User Activation 만료 방지)
+// 뷰어 열림 중 미리 받아둔 이미지 Blob 및 클립보드용 PNG 캐시 (버튼 클릭 시 네트워크 대기 0ms -> 모바일 User Activation 만료 방지)
 const viewerBlobCache = new Map<string, Blob>();
 const viewerBlobInflight = new Map<string, Promise<Blob>>();
+const viewerPngCache = new Map<string, Blob>();
 const attachmentReadyUrls = new Set<string>();
 let isDownloadBusy = false;
+let isCopyBusy = false;
 
 function isIosDevice(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -230,6 +232,161 @@ function triggerAnchorDownload(href: string, fileName: string, revokeObjectUrlAf
   }
 }
 
+function rememberViewerPng(url: string, pngBlob: Blob) {
+  if (!url || pngBlob.size === 0) return;
+  if (viewerPngCache.has(url)) viewerPngCache.delete(url);
+  viewerPngCache.set(url, pngBlob);
+  if (viewerPngCache.size > 3) {
+    const oldest = viewerPngCache.keys().next().value;
+    if (oldest) viewerPngCache.delete(oldest);
+  }
+}
+
+/**
+ * 클립보드 표준 이미지 MIME(image/png)으로 안전하게 변환합니다.
+ * - 이미 PNG이면 재인코딩 없이 그대로 반환합니다.
+ * - 초고화소 이미지는 모바일 클립보드 용량·메모리 보호를 위해 최대 2048px로 축소 후 캔버스를 즉시 해제합니다.
+ */
+async function convertBlobToPngBlob(blob: Blob): Promise<Blob> {
+  if (blob.type === 'image/png' && blob.size > 0) return blob;
+
+  const MAX_CLIPBOARD_DIM = 2048;
+  let source: CanvasImageSource | null = null;
+  let srcW = 0;
+  let srcH = 0;
+  let cleanup = () => {};
+
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob);
+      source = bmp;
+      srcW = bmp.width;
+      srcH = bmp.height;
+      cleanup = () => bmp.close();
+    } catch {
+      // 아래 <img> 폴백으로 진행
+    }
+  }
+
+  if (!source) {
+    const objUrl = URL.createObjectURL(blob);
+    try {
+      const img = await new Promise<HTMLImageElement>((res, rej) => {
+        const el = new Image();
+        el.onload = () => res(el);
+        el.onerror = () => rej(new Error('이미지 디코딩 실패'));
+        el.src = objUrl;
+      });
+      source = img;
+      srcW = img.naturalWidth;
+      srcH = img.naturalHeight;
+      cleanup = () => URL.revokeObjectURL(objUrl);
+    } catch (err) {
+      URL.revokeObjectURL(objUrl);
+      throw err;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  try {
+    const ratio = Math.min(1, MAX_CLIPBOARD_DIM / Math.max(1, srcW, srcH));
+    canvas.width = Math.max(1, Math.round(srcW * ratio));
+    canvas.height = Math.max(1, Math.round(srcH * ratio));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('캔버스 생성 실패');
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const png = await new Promise<Blob>((res, rej) => {
+      canvas.toBlob(b => (b && b.size > 0 ? res(b) : rej(new Error('PNG 변환 실패'))), 'image/png');
+    });
+    return png;
+  } finally {
+    cleanup();
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+async function getOrCreateViewerPngBlob(url: string): Promise<Blob> {
+  const cachedPng = viewerPngCache.get(url);
+  if (cachedPng) return cachedPng;
+  const rawBlob = viewerBlobCache.get(url) || await getOrFetchViewerBlob(url);
+  const pngBlob = await convertBlobToPngBlob(rawBlob);
+  rememberViewerPng(url, pngBlob);
+  return pngBlob;
+}
+
+/**
+ * 현재 이미지를 시스템 클립보드에 PNG 이미지로 복사하여 카카오톡·문자·이메일 등 다른 앱에 바로 붙여넣을 수 있게 합니다.
+ * - 모바일 User Activation 유지를 위해 ClipboardItem에 Promise를 동기적으로 즉시 전달합니다.
+ * - 이미지 클립보드 쓰기가 차단된 구형 환경에서는 이미지 HTML/링크 복사로 안전하게 폴백합니다.
+ */
+export async function copyImageToClipboard(url: string): Promise<boolean> {
+  if (!url || isCopyBusy) return false;
+  isCopyBusy = true;
+
+  const copyBtn = document.getElementById('img-viewer-copy') as HTMLButtonElement | null;
+  if (copyBtn) copyBtn.disabled = true;
+
+  try {
+    const hasClipboardWrite =
+      typeof navigator !== 'undefined' &&
+      Boolean(navigator.clipboard?.write) &&
+      typeof ClipboardItem !== 'undefined';
+
+    if (hasClipboardWrite) {
+      // 1차: Promise 기반 ClipboardItem (iOS Safari / 모바일 Chrome에서 비동기 대기 중 User Activation 만료 방지)
+      try {
+        const pngPromise = getOrCreateViewerPngBlob(url);
+        await navigator.clipboard.write([
+          new ClipboardItem({ 'image/png': pngPromise }),
+        ]);
+        showToast('이미지가 복사되었어요! 다른 앱에 붙여넣기 하세요 📋');
+        return true;
+      } catch {
+        // 2차: Promise 미지원 브라우저용 — 완성된 PNG Blob으로 직접 클립보드 기록
+        try {
+          const pngBlob = await getOrCreateViewerPngBlob(url);
+          await navigator.clipboard.write([
+            new ClipboardItem({ 'image/png': pngBlob }),
+          ]);
+          showToast('이미지가 복사되었어요! 다른 앱에 붙여넣기 하세요 📋');
+          return true;
+        } catch {
+          // 3차 폴백으로 진행
+        }
+      }
+    }
+
+    // 3차 폴백: 브라우저가 이미지 바이너리 클립보드를 지원/허용하지 않을 때 이미지 링크 복사
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(url);
+      showToast('이미지 링크가 복사되었어요 📋 (이 브라우저는 이미지 직접 복사를 제한합니다)');
+      return true;
+    }
+
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      showToast('이미지 링크가 복사되었어요 📋');
+      return true;
+    }
+    showToast('복사에 실패했어요. 이미지를 길게 눌러 복사해 보세요');
+    return false;
+  } catch {
+    showToast('복사에 실패했어요. 잠시 후 다시 시도해 주세요');
+    return false;
+  } finally {
+    isCopyBusy = false;
+    if (copyBtn) copyBtn.disabled = false;
+  }
+}
+
 export async function shareImageFile(url: string): Promise<boolean> {
   if (!url || typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
     return false;
@@ -239,16 +396,22 @@ export async function shareImageFile(url: string): Promise<boolean> {
     const fileName = makeDownloadFileName(url, blob.type);
     const mime = blob.type || mimeFromExt(inferImageExt(url));
     const file = new File([blob], fileName, { type: mime });
-    if (typeof navigator.canShare === 'function' && !navigator.canShare({ files: [file] })) {
-      return false;
+    if (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'MyNote 이미지' });
+      return true;
     }
-    await navigator.share({ files: [file], title: 'MyNote 이미지' });
-    return true;
   } catch (e: any) {
     if (e?.name === 'AbortError') {
       // 사용자가 공유/저장 시트를 스스로 닫은 경우 정상 종료로 간주
       return true;
     }
+  }
+  // 파일 직접 공유가 실패/미지원인 경우 URL 공유 시트로 폴백
+  try {
+    await navigator.share({ title: 'MyNote 이미지', url });
+    return true;
+  } catch (e: any) {
+    if (e?.name === 'AbortError') return true;
     return false;
   }
 }
@@ -357,6 +520,7 @@ export function initImageViewer() {
   const viewerZoomInBtn = document.getElementById('img-viewer-zoom-in');
   const viewerZoomOutBtn = document.getElementById('img-viewer-zoom-out');
   const viewerCloseBtn = document.getElementById('img-viewer-close');
+  const viewerCopyBtn = document.getElementById('img-viewer-copy') as HTMLButtonElement | null;
   const viewerDownloadBtn = document.getElementById('img-viewer-download') as HTMLButtonElement | null;
   const viewerShareBtn = document.getElementById('img-viewer-share') as HTMLButtonElement | null;
 
@@ -533,6 +697,7 @@ export function initImageViewer() {
     isSwipingGallery = false;
     swipeAxis = null;
     viewerBlobCache.clear();
+    viewerPngCache.clear();
     // 뷰어 닫힘 시 디코딩된 고해상도 이미지 비트맵 GPU/RAM 점유를 즉시 반환
     if (viewerImg) {
       viewerImg.removeAttribute('src');
@@ -610,6 +775,13 @@ export function initImageViewer() {
       viewerScale = Math.max(1, Math.round((viewerScale - 0.5) * 10) / 10);
       if (viewerScale === 1) { viewerPanX = 0; viewerPanY = 0; }
       updateViewerTransform(true);
+    };
+  }
+
+  if (viewerCopyBtn) {
+    viewerCopyBtn.onclick = () => {
+      const url = viewerDownloadBtn?.dataset.url;
+      if (url) copyImageToClipboard(url);
     };
   }
 
@@ -967,6 +1139,7 @@ export function initImageViewer() {
       isSwipingGallery = false;
       swipeAxis = null;
       viewerBlobCache.clear();
+      viewerPngCache.clear();
       if (viewerImg) {
         viewerImg.removeAttribute('src');
       }
@@ -1039,6 +1212,14 @@ export function initImageViewer() {
       } else if (ctxMenuUrl) {
         appState.openImageViewer?.(ctxMenuUrl, 1);
       }
+      hideImgCtxMenu();
+    };
+  }
+
+  const ctxCopy = document.getElementById('img-ctx-copy');
+  if (ctxCopy) {
+    ctxCopy.onclick = () => {
+      if (ctxMenuUrl) copyImageToClipboard(ctxMenuUrl);
       hideImgCtxMenu();
     };
   }

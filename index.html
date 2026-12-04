@@ -420,7 +420,8 @@
     <button type="button" class="img-viewer-nav next" id="img-viewer-next" title="다음 이미지 (→)" aria-label="다음 이미지" style="display:none">›</button>
   </div>
   <div class="img-viewer-bottombar">
-    <button type="button" class="img-viewer-download" id="img-viewer-download">⬇️ 이미지 저장</button>
+    <button type="button" class="img-viewer-copy" id="img-viewer-copy">📋 복사</button>
+    <button type="button" class="img-viewer-download" id="img-viewer-download">⬇️ 저장</button>
     <button type="button" class="img-viewer-share" id="img-viewer-share" style="display:none">📤 공유</button>
   </div>
 </dialog>
@@ -498,6 +499,7 @@
 <!-- Image Context Menu (Native Popover) -->
 <div class="img-ctx-menu" id="img-ctx-menu" popover="auto" role="menu">
   <button type="button" class="img-ctx-item" id="img-ctx-view" role="menuitem">🔍 크게 보기</button>
+  <button type="button" class="img-ctx-item" id="img-ctx-copy" role="menuitem">📋 이미지 복사</button>
   <button type="button" class="img-ctx-item" id="img-ctx-download" role="menuitem">⬇️ 이미지 저장</button>
 </div>
 
