@@ -177,6 +177,8 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
   );
 
   // ③ 수식 블록 및 인라인 치환
+  // 화폐 표기(예: "$100에서 $200")가 수식으로 오변환되어 KaTeX(287KB)를 강제 로드하지 않도록
+  // 여는 $ 직후·닫는 $ 직전 공백을 금지하고, 닫는 $ 뒤에 숫자가 바로 오거나 "$숫자 + 한글조사/공백" 통화 패턴은 제외합니다.
   const mathBlocks: { type: 'block' | 'inline'; expr: string }[] = [];
   processed = processed
     .replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => {
@@ -184,9 +186,14 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
       mathBlocks.push({ type: 'block', expr: expr.trim() });
       return `MYNOTEPHMATHB${idx}END`;
     })
-    .replace(/\$([^$\n]+?)\$/g, (_, expr) => {
+    .replace(/(?<!\$)\$(?!\$|\s)([^$\n]+?)(?<!\s)\$(?!\$|\d)/g, (full, expr) => {
+      const trimmedExpr = String(expr).trim();
+      // "$180에서 $210" 같이 숫자로 시작하고 뒤에 한글 조사/단어가 붙어 다음 화폐 $와 연결된 일반 문장은 수식에서 제외
+      if (/^\d[\d,.]*\s*[가-힣]/.test(trimmedExpr)) {
+        return full;
+      }
       const idx = mathBlocks.length;
-      mathBlocks.push({ type: 'inline', expr: expr.trim() });
+      mathBlocks.push({ type: 'inline', expr: trimmedExpr });
       return `MYNOTEPHMATHI${idx}END`;
     });
 
@@ -196,9 +203,19 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
   }
   const rawHtml: string = markedModule.parse(processed, { breaks: true });
 
-  // ⑤ DOMPurify 살균을 먼저 수행 (사용자 마크다운에서 악성 스크립트/style 속성 원천 제거)
+  // ⑤ 1차 DOMPurify 살균 (사용자 원본 마크다운의 악성 스크립트 제거)
   let parsedBody: string = purifyModule.sanitize(rawHtml, {
     ADD_ATTR: ['target', 'rel', 'loading', 'decoding']
+  });
+
+  // HTML 태그 속성(alt="...", href="...", title="...") 내부에 들어간 플레이스홀더는 태그 깨짐 방지를 위해 원문 텍스트로 복원
+  parsedBody = parsedBody.replace(/<[^>]+>/g, (tagHtml: string) => {
+    if (!tagHtml.includes('MYNOTEPH')) return tagHtml;
+    return tagHtml
+      .replace(/MYNOTEPHLINK(\d+)END/g, (_m, i) => escHtml(`[[${noteLinkRefs[parseInt(i, 10)] || ''}]]`))
+      .replace(/MYNOTEPHVIDEO(\d+)END/g, (_m, i) => escHtml(videoEmbeds[parseInt(i, 10)] || ''))
+      .replace(/MYNOTEPHMATHB(\d+)END/g, (_m, i) => escHtml(`$$${mathBlocks[parseInt(i, 10)]?.expr || ''}$$`))
+      .replace(/MYNOTEPHMATHI(\d+)END/g, (_m, i) => escHtml(`$${mathBlocks[parseInt(i, 10)]?.expr || ''}$`));
   });
 
   // 마크다운 본문 내 외부 링크(<a>) 클릭 시 PWA 단독 창이 이탈하지 않도록 새 탭 열기 속성 보장
@@ -241,15 +258,29 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
       typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
     const allCached = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
     parsedBody = parsedBody.replace(/MYNOTEPHLINK(\d+)END/g, (_: string, i: string) => {
-      const parsedRef = parseWikiLinkInner(noteLinkRefs[parseInt(i, 10)] || '');
-      const displayTitle = parsedRef.label;
-      const safeTitle = escHtml(displayTitle);
-      const normTitle = normalizeWikiLinkKey(displayTitle);
+      const rawRef = noteLinkRefs[parseInt(i, 10)] || '';
+      const parsedRef = parseWikiLinkInner(rawRef);
+      let displayTitle = parsedRef.label;
       let found: any = undefined;
 
       if (parsedRef.targetId) {
         found = allCached.find((n: any) => n?.id === parsedRef.targetId);
+        // 파이프(|)가 포함된 일반 메모 제목(예: "TypeScript_v6 | 정리")이 ID로 오인된 경우 전체 원문 제목으로 재매칭
+        if (!found && !rawRef.trim().startsWith('id:')) {
+          const fullTitleCandidate = rawRef.trim();
+          const fullNorm = normalizeWikiLinkKey(fullTitleCandidate);
+          const byFullTitle =
+            (titleMap && (titleMap.get(fullTitleCandidate) || titleMap.get(fullNorm))) ||
+            allCached.find((n: any) => normalizeWikiLinkKey(n.title || '') === fullNorm);
+          if (byFullTitle) {
+            found = byFullTitle;
+            displayTitle = fullTitleCandidate;
+          }
+        }
       }
+      const safeTitle = escHtml(displayTitle);
+      const normTitle = normalizeWikiLinkKey(displayTitle);
+
       if (!found && titleMap) {
         found = titleMap.get(displayTitle) || titleMap.get(normTitle);
       }
@@ -271,6 +302,17 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
     });
   }
 
+  // ⑨ 모든 치환 완료 후 최종 DOMPurify 살균 (mXSS 원천 차단, 검증된 동영상 iframe·위키링크 버튼·KaTeX 마크업 허용)
+  parsedBody = purifyModule.sanitize(parsedBody, {
+    ADD_TAGS: ['iframe', 'button', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd', 'mtext', 'mspace', 'mover', 'munder', 'munderover', 'annotation'],
+    ADD_ATTR: [
+      'target', 'rel', 'loading', 'decoding', 'type',
+      'data-note-id', 'data-note-title',
+      'allow', 'allowfullscreen', 'frameborder', 'scrolling',
+      'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
+    ]
+  });
+
   return parsedBody;
 }
 
@@ -286,10 +328,11 @@ export function parseWikiLinkInner(rawInner: string): { targetId?: string; label
   const trimmed = String(rawInner || '').trim();
   const pipeIdx = trimmed.indexOf('|');
   if (pipeIdx > 0) {
-    const left = trimmed.slice(0, pipeIdx).trim();
+    const leftRaw = trimmed.slice(0, pipeIdx).trim();
     const right = trimmed.slice(pipeIdx + 1).trim();
-    if (right && /^[A-Za-z0-9_-]{8,64}$/.test(left)) {
-      return { targetId: left, label: right };
+    const explicitId = leftRaw.startsWith('id:') ? leftRaw.slice(3).trim() : leftRaw;
+    if (right && /^[A-Za-z0-9_-]{8,64}$/.test(explicitId)) {
+      return { targetId: explicitId, label: right };
     }
   }
   return { label: trimmed };

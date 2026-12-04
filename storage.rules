@@ -5,13 +5,16 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     function isOwner(userId) {
-      return request.auth != null && request.auth.uid == userId;
+      return request.auth != null
+        && request.auth.uid == userId
+        && request.auth.token.email_verified == true
+        && request.auth.token.email in ['2gateless@gmail.com'];
     }
 
     function isValidImageUpload() {
       return request.resource != null
         && request.resource.size <= 15 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
+        && request.resource.contentType.matches('^image/(jpeg|png|webp|gif|heic|heif)$');
     }
 
     match /notes/{userId}/{allPaths=**} {

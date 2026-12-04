@@ -127,6 +127,23 @@ export function getNoteTags(data: any): string[] {
 export const MAX_NOTES_PER_INDEX_SHARD = 550;
 export const MAX_INDEX_SHARD_BYTES = 700 * 1024; // 약 700KB 단위로 자동 분할
 
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function estimateJsonUtf8Bytes(item: unknown): number {
+  try {
+    const str = JSON.stringify(item);
+    if (!str) return 128;
+    if (utf8Encoder) return utf8Encoder.encode(str).length;
+    let bytes = 0;
+    for (let i = 0; i < str.length; i++) {
+      bytes += str.charCodeAt(i) > 0x7f ? 3 : 1;
+    }
+    return bytes;
+  } catch {
+    return 512;
+  }
+}
+
 /**
  * 대량 메모 누적 시 Firestore 단일 문서 1MiB 한계를 넘지 않도록 인덱스 배열을 샤드 단위로 분할합니다.
  * - 일반적인 규모에서는 단일 샤드([notes])를 반환하므로 기존 문서 구조와 100% 호환되며 추가 읽기 비용이 없습니다.
@@ -143,10 +160,7 @@ export function splitNotesIntoIndexShards(
   let currentBytes = 0;
 
   for (const item of notes) {
-    let approxBytes = 256;
-    try {
-      approxBytes = JSON.stringify(item).length * 2;
-    } catch {}
+    const approxBytes = estimateJsonUtf8Bytes(item);
 
     const exceedsCount = currentShard.length >= maxItemsPerShard;
     const exceedsBytes = currentShard.length > 0 && currentBytes + approxBytes > maxBytesPerShard;
@@ -334,9 +348,9 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
   const noteRef = doc(collection(db, 'notes'));
   const nowTs = Timestamp.now();
   const fullData = {
+    ...noteData,
     uid,
     createdAt: nowTs,
-    ...noteData,
     category: primaryCat,
     categories: targetCats,
     tag: getNoteTags(noteData)[0] || null,
@@ -378,29 +392,44 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
 // 메모 수정: 메모 문서 + 샤드 인덱스(복수 카테고리 추가·유지·제거 반영) + 카운트를 하나의 트랜잭션으로 처리
 export async function updateNoteWithIndex(noteId: string, updateData: Partial<Note>, oldNote: Partial<Note>) {
   const uid = requireUid();
-  const oldCats = getNoteCategories(oldNote);
-  const newCatsRaw = getNoteCategories(updateData);
-  const newCats = newCatsRaw.length > 0 ? newCatsRaw : oldCats;
-  const primaryCat = newCats[0] || updateData.category || oldNote.category || '';
   const noteRef = doc(db, 'notes', noteId);
-  const newTags = updateData.tags !== undefined || updateData.tag !== undefined
-    ? getNoteTags({ ...oldNote, ...updateData, category: primaryCat, categories: newCats })
-    : getNoteTags({ ...oldNote, category: primaryCat, categories: newCats });
   const nowTs = Timestamp.now();
-  const data = {
-    ...updateData,
-    category: primaryCat,
-    categories: newCats,
-    tag: newTags[0] || null,
-    tags: newTags,
-    updatedAt: nowTs
-  };
-  const merged = { ...oldNote, ...data };
-  const allCats = Array.from(new Set([...oldCats, ...newCats]));
+  let finalMerged: Record<string, any> = {};
 
   await runTransaction(db, async (t) => {
+    // 1) 트랜잭션 내에서 실제 최신 메모 문서를 선행 조회하여 타 기기 카테고리 변경 등 동시성 정합성 보장
+    const noteSnap = await t.get(noteRef);
+    const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : oldNote;
+    const baseOld = { ...oldNote, ...serverOld };
+
+    const oldCats = getNoteCategories(baseOld);
+    const newCatsRaw = getNoteCategories(updateData);
+    const newCats = newCatsRaw.length > 0 ? newCatsRaw : oldCats;
+    const primaryCat = newCats[0] || updateData.category || baseOld.category || '';
+    const newTags = updateData.tags !== undefined || updateData.tag !== undefined
+      ? getNoteTags({ ...baseOld, ...updateData, category: primaryCat, categories: newCats })
+      : getNoteTags({ ...baseOld, category: primaryCat, categories: newCats });
+
+    const data = {
+      ...updateData,
+      category: primaryCat,
+      categories: newCats,
+      tag: newTags[0] || null,
+      tags: newTags,
+      updatedAt: nowTs
+    };
+    const merged = { ...baseOld, ...data };
+    finalMerged = merged;
+    const allCats = Array.from(new Set([...oldCats, ...newCats]));
+
+    // 2) 모든 관련 카테고리 샤드 선행 조회 (모든 읽기를 쓰기 이전에 완료)
     const shardStates = await readCategoryShardsInTx(t, uid, allCats);
-    t.update(noteRef, data);
+
+    if (noteSnap.exists()) {
+      t.update(noteRef, data);
+    } else {
+      t.set(noteRef, { ...merged, uid, createdAt: baseOld.createdAt || nowTs });
+    }
     const countUpdates: Record<string, any> = {};
 
     allCats.forEach((c) => {
@@ -427,12 +456,12 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
     }
   });
 
-  if (typeof merged.body === 'string' || merged.locked !== undefined) {
+  if (typeof finalMerged.body === 'string' || finalMerged.locked !== undefined) {
     upsertNoteBodiesToLocalDb(uid, [
       {
         id: noteId,
-        body: typeof merged.body === 'string' ? merged.body : undefined,
-        locked: !!merged.locked,
+        body: typeof finalMerged.body === 'string' ? finalMerged.body : undefined,
+        locked: !!finalMerged.locked,
         updatedMs: nowTs.toMillis(),
       },
     ]).catch(() => {});
@@ -473,18 +502,65 @@ export async function updateNoteIndexEmbeddingMeta(
   });
 }
 
+/**
+ * 일괄 임베딩 완료 후 notes 전체 컬렉션을 다시 읽지 않고(추가 읽기 0건),
+ * 변경된 카테고리 인덱스 샤드들의 임베딩 메타데이터만 한 번에 일괄 갱신합니다.
+ */
+export async function batchUpdateNoteIndexEmbeddingMeta(
+  updatesByNoteId: Map<string, { categories: string[]; embeddingModel: string | null; embeddingUpdatedAt: Timestamp | null }>
+) {
+  if (!appState.currentUser || updatesByNoteId.size === 0) return;
+  const uid = appState.currentUser.uid;
+  const touchedCatsSet = new Set<string>();
+  for (const info of updatesByNoteId.values()) {
+    for (const c of info.categories) {
+      if (c && c in CATEGORIES) touchedCatsSet.add(c);
+    }
+  }
+  const targetCats = Array.from(touchedCatsSet);
+  if (targetCats.length === 0) return;
+
+  await runTransaction(db, async (t) => {
+    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
+    for (const c of targetCats) {
+      const state = shardStates.get(c);
+      if (!state || !state.exists) continue;
+      let changed = false;
+      const updatedList = state.notes.map(item => {
+        const upd = updatesByNoteId.get(item.id);
+        if (!upd) return item;
+        changed = true;
+        return {
+          ...item,
+          embeddingModel: upd.embeddingModel,
+          embeddingUpdatedAt: upd.embeddingUpdatedAt
+        };
+      });
+      if (changed) {
+        writeCategoryShardsInTx(t, uid, c, updatedList, state.prevShardCount);
+      }
+    }
+  });
+}
+
 // 메모 삭제: 메모 문서 + 속해 있던 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리
 export async function deleteNoteWithIndex(noteId: string, oldNote: Partial<Note>) {
   const uid = requireUid();
-  const oldCats = getNoteCategories(oldNote);
+  const noteRef = doc(db, 'notes', noteId);
 
   await runTransaction(db, async (t) => {
-    const shardStates = await readCategoryShardsInTx(t, uid, oldCats);
-    t.delete(doc(db, 'notes', noteId));
+    const noteSnap = await t.get(noteRef);
+    const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : {};
+    const allOldCats = Array.from(new Set([...getNoteCategories(oldNote), ...getNoteCategories(serverOld)]));
+    const shardStates = await readCategoryShardsInTx(t, uid, allOldCats);
+
+    if (noteSnap.exists()) {
+      t.delete(noteRef);
+    }
     const countUpdates: Record<string, any> = {};
     let wasRemovedFromAny = false;
 
-    oldCats.forEach((c) => {
+    allOldCats.forEach((c) => {
       const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
       const filtered = state.notes.filter(n => n.id !== noteId);
       writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
@@ -498,7 +574,7 @@ export async function deleteNoteWithIndex(noteId: string, oldNote: Partial<Note>
     if (Object.keys(countUpdates).length > 0) {
       metaPayload.categoryCount = countUpdates;
     }
-    if (wasRemovedFromAny) {
+    if (wasRemovedFromAny || noteSnap.exists()) {
       metaPayload.totalNotesCount = increment(-1);
     }
     if (Object.keys(metaPayload).length > 0) {
@@ -800,7 +876,7 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
 }
 
 export function subscribeUserMeta(
-  onMetaChange: (categoryCount: Record<string, number>) => void,
+  onMetaChange: (categoryCount: Record<string, number>, rawData?: Record<string, any>) => void,
   onError?: (err: Error) => void
 ) {
   if (!appState.currentUser) return () => {};
@@ -808,7 +884,7 @@ export function subscribeUserMeta(
     metaRefOf(appState.currentUser.uid),
     snap => {
       if (!snap.exists()) {
-        onMetaChange({});
+        onMetaChange({}, {});
         return;
       }
       const data = snap.data();
@@ -816,7 +892,7 @@ export function subscribeUserMeta(
       if (typeof data.totalNotesCount === 'number' && data.totalNotesCount >= 0) {
         categoryCount._total = data.totalNotesCount;
       }
-      onMetaChange(categoryCount);
+      onMetaChange(categoryCount, data);
     },
     err => {
       console.warn('user_meta 구독 오류:', err);

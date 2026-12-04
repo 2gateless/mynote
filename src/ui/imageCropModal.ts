@@ -29,6 +29,7 @@ let cropRect: CropRect = { x: 0, y: 0, w: 1, h: 1 };
 let pendingResolve: ((blob: Blob | null) => void) | null = null;
 let isExporting = false;
 let dragRafId = 0;
+let resetActiveCropDrag: (() => void) | null = null;
 
 function releaseCanvas(canvas: HTMLCanvasElement | null) {
   if (!canvas) return;
@@ -437,6 +438,7 @@ async function exportCroppedBlob(): Promise<Blob> {
 }
 
 function cleanupSessionAndFinish(result: Blob | null) {
+  resetActiveCropDrag?.();
   if (dragRafId) {
     cancelAnimationFrame(dragRafId);
     dragRafId = 0;
@@ -655,8 +657,22 @@ function ensureCropModalBindings() {
       syncCropBoxStyle();
     };
 
+    resetActiveCropDrag = () => {
+      if (activePointerId !== null) {
+        try {
+          if (wrap.hasPointerCapture(activePointerId)) {
+            wrap.releasePointerCapture(activePointerId);
+          }
+        } catch {}
+      }
+      activePointerId = null;
+      dragMode = null;
+      wrapRect = null;
+    };
+
     wrap.addEventListener('pointerup', endDrag);
     wrap.addEventListener('pointercancel', endDrag);
+    wrap.addEventListener('lostpointercapture', endDrag);
   }
 }
 

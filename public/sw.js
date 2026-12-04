@@ -1,9 +1,30 @@
 // MyNote 오프라인 앱 셸 캐싱용 서비스 워커
-// - Vite 해시 에셋(/assets/*): Cache-First (불변 파일이므로 즉시 응답)
-// - HTML/기타 동일 출처 요청: Network-First + 오프라인 캐시 폴백
-const CACHE_NAME = 'mynote-shell-v3';
+// - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
+// - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
+const CACHE_NAME = 'mynote-shell-v4';
+const MAX_CACHE_ENTRIES = 65;
 
-self.addEventListener('install', (event) => {
+async function trimCache(cacheName, maxItems) {
+  try {
+    const cache = await caches.open(cacheName);
+    const keys = await cache.keys();
+    if (keys.length > maxItems) {
+      const toDelete = keys.slice(0, keys.length - maxItems);
+      await Promise.all(toDelete.map((k) => cache.delete(k)));
+    }
+  } catch {}
+}
+
+function fetchWithTimeout(req, options, timeoutMs) {
+  if (typeof AbortController === 'undefined') {
+    return fetch(req, options);
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  return fetch(req, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(timer));
+}
+
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
@@ -23,7 +44,7 @@ self.addEventListener('fetch', (event) => {
   // 동일 출처의 앱 셸/정적 에셋만 캐싱 (Firebase, Gemini API 등 외부 요청은 통과)
   if (url.origin !== self.location.origin) return;
 
-  // Vite 빌드 해시 에셋은 내용이 불변이므로 Cache-First로 즉시 로드
+  // Vite 빌드 해시 에셋은 내용이 불변이므로 Cache-First로 즉시 로드하되 상한 초과 시 오래된 항목 정리
   if (url.pathname.includes('/assets/')) {
     event.respondWith(
       caches.match(req).then((cached) => {
@@ -31,7 +52,10 @@ self.addEventListener('fetch', (event) => {
         return fetch(req).then((res) => {
           if (res && res.status === 200 && res.type === 'basic') {
             const clone = res.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+            caches.open(CACHE_NAME)
+              .then((cache) => cache.put(req, clone))
+              .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES))
+              .catch(() => {});
           }
           return res;
         });
@@ -40,8 +64,15 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // 문서 네비게이션 요청은 배포 직후 최신 index.html을 받도록 HTTP 캐시를 재검증(no-cache)하고,
+  // 약전계/오프라인에서는 4.5초 내 캐시된 앱 셸로 즉시 폴백
+  const isNav = req.mode === 'navigate';
+  const networkPromise = isNav
+    ? fetchWithTimeout(req, { cache: 'no-cache' }, 4500)
+    : fetch(req);
+
   event.respondWith(
-    fetch(req)
+    networkPromise
       .then((res) => {
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
@@ -49,6 +80,16 @@ self.addEventListener('fetch', (event) => {
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(async () => {
+        const exact = await caches.match(req, { ignoreSearch: isNav });
+        if (exact) return exact;
+        if (isNav) {
+          return (
+            (await caches.match(self.registration.scope, { ignoreSearch: true })) ||
+            (await caches.match(`${self.registration.scope}index.html`, { ignoreSearch: true }))
+          );
+        }
+        return Response.error();
+      })
   );
 });

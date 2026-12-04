@@ -99,4 +99,17 @@ describe('formatter 유틸리티', () => {
     expect(res.changed).toBe(true);
     expect(res.body).toBe('본문 [[새 제목]] 및 [[note_12345678|새 제목]] 그리고 `[[기존 제목]]` 유지');
   });
+
+  it('parseMarkdownBody는 일반 화폐 표기($180에서 $210)를 수식으로 오변환하지 않고 원문을 보존해야 한다', async () => {
+    const html = await parseMarkdownBody('주가가 $180에서 $210으로 상승했습니다.');
+    expect(html).toContain('$180에서 $210으로 상승했습니다.');
+    expect(html).not.toContain('katex');
+  });
+
+  it('parseMarkdownBody는 이미지 alt 속성 내부에 위키링크나 수식 기호가 있어도 태그 속성이 깨지지 않아야 한다', async () => {
+    const html = await parseMarkdownBody('![참고 [[메모]]](https://example.com/test.jpg)');
+    expect(html).toContain('<img');
+    expect(html).toContain('alt="참고 [[메모]]"');
+    expect(html).not.toContain('<button');
+  });
 });

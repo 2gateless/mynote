@@ -59,6 +59,8 @@ interface NoteFormSnapshot {
   locked: boolean;
   categories: string[];
   tags: string[];
+  savedAt?: number;
+  baseUpdatedMs?: number;
 }
 
 export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
@@ -108,8 +110,29 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
   let cropModalModulePromise: Promise<typeof import('./imageCropModal')> | null = null;
   function getCropModal() {
-    if (!cropModalModulePromise) cropModalModulePromise = import('./imageCropModal');
+    if (!cropModalModulePromise) {
+      cropModalModulePromise = import('./imageCropModal').catch(err => {
+        cropModalModulePromise = null;
+        throw err;
+      });
+    }
     return cropModalModulePromise;
+  }
+  let externalPickerResetTimer: ReturnType<typeof setTimeout> | null = null;
+  function markAwaitingExternalPicker() {
+    isAwaitingExternalPicker = true;
+    if (externalPickerResetTimer) clearTimeout(externalPickerResetTimer);
+    externalPickerResetTimer = setTimeout(() => {
+      externalPickerResetTimer = null;
+      isAwaitingExternalPicker = false;
+    }, 60000);
+  }
+  function clearAwaitingExternalPicker() {
+    isAwaitingExternalPicker = false;
+    if (externalPickerResetTimer) {
+      clearTimeout(externalPickerResetTimer);
+      externalPickerResetTimer = null;
+    }
   }
   const isAnySubDialogOpen = () =>
     isDialogOpen(noteLinkModal) || isDialogOpen(imgSourceModal) || isDialogOpen('img-crop-modal');
@@ -322,12 +345,20 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   function pruneOldEditDrafts(keepKey?: string) {
     try {
-      const editKeys = Object.keys(localStorage).filter(
-        k => k.startsWith(NOTE_EDIT_DRAFT_PREFIX) && k !== keepKey
-      );
-      if (editKeys.length > 4) {
-        for (const k of editKeys.slice(0, editKeys.length - 4)) {
-          localStorage.removeItem(k);
+      const editEntries = Object.keys(localStorage)
+        .filter(k => k.startsWith(NOTE_EDIT_DRAFT_PREFIX) && k !== keepKey)
+        .map(k => {
+          let savedAt = 0;
+          try {
+            const parsed = JSON.parse(localStorage.getItem(k) || '{}');
+            savedAt = typeof parsed?.savedAt === 'number' ? parsed.savedAt : 0;
+          } catch {}
+          return { key: k, savedAt };
+        })
+        .sort((a, b) => a.savedAt - b.savedAt);
+      if (editEntries.length > 4) {
+        for (const entry of editEntries.slice(0, editEntries.length - 4)) {
+          localStorage.removeItem(entry.key);
         }
       }
     } catch {}
@@ -361,13 +392,20 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       if (appState.editingNoteId) {
         if (isSnapshotDirty(snap)) {
           pruneOldEditDrafts(key);
-          localStorage.setItem(key, JSON.stringify(snap));
+          const baseUpdatedMs =
+            (appState.currentNote?.updatedAt && typeof (appState.currentNote.updatedAt as any).toMillis === 'function'
+              ? (appState.currentNote.updatedAt as any).toMillis()
+              : 0) || 0;
+          localStorage.setItem(
+            key,
+            JSON.stringify({ ...snap, savedAt: Date.now(), baseUpdatedMs })
+          );
         } else {
           localStorage.removeItem(key);
         }
       } else {
         if (snap.title || snap.body || snap.keywords) {
-          localStorage.setItem(key, JSON.stringify(snap));
+          localStorage.setItem(key, JSON.stringify({ ...snap, savedAt: Date.now() }));
         } else {
           localStorage.removeItem(key);
         }
@@ -444,6 +482,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   if (noteBodyEl) {
     noteBodyEl.addEventListener('blur', syncBodySelectionSnapshot, { passive: true });
     noteBodyEl.addEventListener('click', syncBodySelectionSnapshot, { passive: true });
+    noteBodyEl.addEventListener('pointerup', syncBodySelectionSnapshot, { passive: true });
+    noteBodyEl.addEventListener('select', syncBodySelectionSnapshot, { passive: true });
+    noteBodyEl.addEventListener('keyup', (e: KeyboardEvent) => {
+      if (!e.isComposing && e.keyCode !== 229) syncBodySelectionSnapshot();
+    }, { passive: true });
     noteBodyEl.addEventListener('contextmenu', syncBodySelectionSnapshot, { passive: true });
   }
 
@@ -686,6 +729,14 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   });
 
   window.addEventListener('focus', () => {
+    if (isAwaitingExternalPicker) {
+      // 외부 파일/카메라 피커를 취소하고 돌아왔을 때 onchange 미발생으로 플래그가 60초 남는 현상 해소
+      setTimeout(() => {
+        if (isAwaitingExternalPicker && activeImageUploadCount === 0 && !isDialogOpen('img-crop-modal')) {
+          clearAwaitingExternalPicker();
+        }
+      }, 700);
+    }
     if (savedEditCursor) {
       restoreModalEditPosition();
     }
@@ -722,7 +773,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function stopRecording() {
-    if (recognition) { try { recognition.stop(); } catch {} recognition = null; }
+    if (recognition) {
+      try {
+        recognition.onresult = null;
+        recognition.onerror = null;
+        recognition.onend = null;
+        if (typeof recognition.abort === 'function') {
+          recognition.abort();
+        } else {
+          recognition.stop();
+        }
+      } catch {}
+      recognition = null;
+    }
     isRecording = false;
     const vb = $('voice-btn');
     if (vb) {
@@ -819,26 +882,48 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     if (modalBox) modalBox.style.maxHeight = '';
   }
 
+  let vvRafId = 0;
   if (typeof window !== 'undefined' && window.visualViewport) {
-    const onViewportChange = () => syncNoteModalViewportHeight(false);
+    const onViewportChange = () => {
+      if (vvRafId) return;
+      vvRafId = requestAnimationFrame(() => {
+        vvRafId = 0;
+        syncNoteModalViewportHeight(false);
+      });
+    };
     window.visualViewport.addEventListener('resize', onViewportChange, { passive: true });
     window.visualViewport.addEventListener('scroll', onViewportChange, { passive: true });
   }
 
-  function showNoteModalOverlay() {
+  function showNoteModalOverlay(focusTitle = false) {
     // 편집 진입 즉시 검색용 전체 본문/벡터 인메모리 캐시를 해제하여 모바일 가용 RAM 최대 확보
     deps.onEditorOpened?.();
     hasKnownBodySelection = false;
     lastKnownBodySelection = { start: 0, end: 0, scrollTop: 0 };
+    const modalEl = $('note-modal');
+    const modalBox = modalEl?.querySelector('.modal') as HTMLElement | null;
+    if (!focusTitle && modalBox && !modalBox.hasAttribute('tabindex')) {
+      modalBox.setAttribute('tabindex', '-1');
+    }
     openDialog('note-modal');
     syncNoteModalViewportHeight(true);
     autoResizeKeywordInput();
-    const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
     if (modalBox) modalBox.scrollTop = 0;
+    if (focusTitle) {
+      const titleEl = $('note-title') as HTMLInputElement | null;
+      try { titleEl?.focus({ preventScroll: true }); } catch {}
+    } else if (modalBox) {
+      // 기존 메모 수정 진입 시 #note-title 자동 포커스로 소프트 키보드가 갑자기 튀어나오며 화면이 덜컥거리는 현상 방지
+      try { modalBox.focus({ preventScroll: true }); } catch {}
+    }
   }
 
   function closeModal(saved = false) {
     modalSessionToken++;
+    if (vvRafId) {
+      cancelAnimationFrame(vvRafId);
+      vvRafId = 0;
+    }
     clearFocusVisibilityTimers();
     if (restoreCursorTimer) {
       clearTimeout(restoreCursorTimer);
@@ -850,7 +935,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     pendingPickerInsertRange = null;
     hasKnownBodySelection = false;
     lastFocusedFieldId = null;
-    isAwaitingExternalPicker = false;
+    clearAwaitingExternalPicker();
     galleryPickNeedsCrop = false;
     closeImageSubModals();
     appState.sortedNotesByTitle = null;
@@ -870,6 +955,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function requestCloseModal(saved = false): boolean {
+    if (!saved && isSaving) {
+      showToast('메모를 저장하는 중입니다. 잠시만 기다려주세요 ⏳');
+      return false;
+    }
     if (!saved && isNoteFormDirty()) {
       const leave = confirm('작성 중인 내용이 저장되지 않았습니다. 닫으시겠습니까?');
       if (!leave) return false;
@@ -893,14 +982,21 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         const draft = JSON.parse(rawDraft);
         if (draft && (draft.title || draft.body || draft.keywords)) {
           if (confirm('이전에 작성 중이던 임시 저장 메모가 있습니다. 복구할까요?')) {
-            fillNoteForm(draft.title || '', draft.body || '', draft.keywords || '', '새 메모 (임시저장 복구)');
             const draftCats = Array.isArray(draft.categories) && draft.categories.length > 0 ? draft.categories : [catId];
+            // 복구 직후 실수로 닫기를 눌렀을 때 경고 없이 초안이 증발하지 않도록 빈 폼 상태를 기준 스냅샷으로 설정
+            fillNoteForm('', '', '', `새 메모 — ${CATEGORIES[catId]?.name || ''}`);
+            renderCategorySelect(catId);
+            renderTagOptions(catId, appState.currentTag || null);
+            setPinToggleUI(false);
+            setLockToggleUI(false);
+            initialNoteFormSnapshot = takeCurrentFormSnapshot();
+
+            fillNoteForm(draft.title || '', draft.body || '', draft.keywords || '', '새 메모 (임시저장 복구)');
             renderCategorySelect(draftCats);
             renderTagOptions(draftCats, draft.tags || []);
             setPinToggleUI(!!draft.pinned);
             setLockToggleUI(!!draft.locked);
-            initialNoteFormSnapshot = takeCurrentFormSnapshot();
-            showNoteModalOverlay();
+            showNoteModalOverlay(false);
             return;
           } else {
             clearDraft();
@@ -917,7 +1013,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     setPinToggleUI(false);
     setLockToggleUI(false);
     initialNoteFormSnapshot = takeCurrentFormSnapshot();
-    showNoteModalOverlay();
+    showNoteModalOverlay(true);
   }
 
   function openEditModal(note: Note) {
@@ -948,13 +1044,23 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     setLockToggleUI(!!note.locked);
     initialNoteFormSnapshot = takeCurrentFormSnapshot();
 
-    // 기존 메모 수정 중 비정상 종료된 임시저장본이 있다면 복구 제안
+    // 기존 메모 수정 중 비정상 종료된 임시저장본이 있다면 복구 제안 (단, 다른 기기에서 더 최신으로 수정된 경우는 폐기)
     if (note.id && !note.locked) {
       try {
         const rawEditDraft = localStorage.getItem(getActiveDraftKey(note.id));
         if (rawEditDraft) {
           const draft = JSON.parse(rawEditDraft);
-          if (draft && (draft.title !== undefined || draft.body !== undefined)) {
+          const cloudUpdatedMs =
+            (note.updatedAt && typeof (note.updatedAt as any).toMillis === 'function'
+              ? (note.updatedAt as any).toMillis()
+              : 0) || 0;
+          const isStaleAgainstCloud =
+            typeof draft?.baseUpdatedMs === 'number' &&
+            draft.baseUpdatedMs > 0 &&
+            cloudUpdatedMs > draft.baseUpdatedMs;
+          if (isStaleAgainstCloud) {
+            clearDraft(note.id);
+          } else if (draft && (draft.title !== undefined || draft.body !== undefined)) {
             if (confirm('이 메모의 저장되지 않은 수정 내용이 있습니다. 복구할까요?')) {
               fillNoteForm(draft.title || '', draft.body || '', draft.keywords || '', '메모 수정 (임시저장 복구)');
               const draftCats = Array.isArray(draft.categories) && draft.categories.length > 0 ? draft.categories : editCats;
@@ -975,7 +1081,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       }
     }
 
-    showNoteModalOverlay();
+    showNoteModalOverlay(false);
   }
 
   // ── 메모 링크 삽입 모달
@@ -1354,8 +1460,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     };
     isEdit: boolean;
     oldNote?: Note;
+    pendingEmbeddingPromise?: Promise<number[] | null> | null;
+    afterPrerequisitePromise?: Promise<unknown> | null;
   }) {
-    const { noteId, uid, candidate, isEdit, oldNote } = params;
+    const { noteId, uid, candidate, isEdit, oldNote, pendingEmbeddingPromise, afterPrerequisitePromise } = params;
     deletedNoteIds.delete(noteId);
     const seq = (embeddingPipelineSeqMap.get(noteId) || 0) + 1;
     embeddingPipelineSeqMap.set(noteId, seq);
@@ -1364,6 +1472,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     (async () => {
       try {
+        // 제목 일괄 변경 등 선행 인덱스 트랜잭션이 진행 중이면 완료 후 실행해 동일 샤드 트랜잭션 충돌 방지
+        if (afterPrerequisitePromise) {
+          await afterPrerequisitePromise.catch(() => {});
+        }
+        if (isStaleOrDeleted()) return;
         const ai = await deps.getAi();
         if (isStaleOrDeleted()) return;
         const currentInput = ai.buildNoteEmbeddingInput(candidate);
@@ -1385,7 +1498,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           return;
         }
 
-        const embedding = await ai.tryGenerateNoteEmbedding(candidate);
+        // 신규 저장 시 650ms 레이스에서 이미 시작된 임베딩 요청이 있다면 중복 API 호출 없이 그대로 재사용
+        const embedding = pendingEmbeddingPromise
+          ? await pendingEmbeddingPromise
+          : await ai.tryGenerateNoteEmbedding(candidate);
         if (isStaleOrDeleted()) return;
 
         if (embedding) {
@@ -1478,10 +1594,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       // 본문에 실제로 남아 있는 기존 첨부 이미지만 유지 (수정 시 본문에서 지운 이미지는 images 목록·스토리지에서도 정리되어
       // 다음 수정 시 본문 하단에 다시 자동 삽입되지 않도록 보장)
       const allImages = appState.existingImages.filter(img => img?.url && body.includes(img.url));
-      const isEdit = !!appState.editingNoteId;
-      const prevPinned = isEdit ? !!appState.currentNote?.pinned : false;
+      const saveSessionToken = modalSessionToken;
+      const editingIdSnapshot = appState.editingNoteId;
+      const currentNoteSnapshot = appState.currentNote ? { ...appState.currentNote } : null;
+      const isEdit = !!editingIdSnapshot;
+      const prevPinned = isEdit ? !!currentNoteSnapshot?.pinned : false;
       const pinnedAt = pinned
-        ? (prevPinned && appState.currentNote?.pinnedAt ? appState.currentNote.pinnedAt : Timestamp.now())
+        ? (prevPinned && currentNoteSnapshot?.pinnedAt ? currentNoteSnapshot.pinnedAt : Timestamp.now())
         : null;
 
       const unusedSessionInlinePaths = sessionUploadedInlineImages
@@ -1499,8 +1618,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         locked
       };
 
-      if (isEdit && appState.editingNoteId && appState.currentNote) {
-        const oldNote: Note = { ...appState.currentNote };
+      if (isEdit && editingIdSnapshot && currentNoteSnapshot) {
+        const oldNote: Note = currentNoteSnapshot;
         const updateData: Partial<Note> = {
           category,
           categories,
@@ -1518,7 +1637,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           embeddingUpdatedAt: oldNote.embeddingUpdatedAt || null
         };
 
-        await updateNoteWithIndex(appState.editingNoteId, updateData, oldNote);
+        await updateNoteWithIndex(editingIdSnapshot, updateData, oldNote);
 
         const oldPaths = collectImagePaths(oldNote);
         const newPathsSet = new Set(collectImagePaths({ images: allImages, body }));
@@ -1540,15 +1659,20 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
 
         showToast(pinned ? '메모가 수정되었어요 📌' : '메모가 수정되었어요 ✅');
-        appState.currentNote = { ...appState.currentNote, ...updateData };
-        deps.onCacheNoteUpdated(appState.editingNoteId, { ...updateData, body } as any, deps.getDetailFrom());
-        deps.openDetail(appState.currentNote, deps.getDetailFrom());
+        const nextCurrentNote: Note = { ...oldNote, ...updateData };
+        if (saveSessionToken === modalSessionToken || appState.currentNote?.id === editingIdSnapshot) {
+          appState.currentNote = nextCurrentNote;
+        }
+        deps.onCacheNoteUpdated(editingIdSnapshot, { ...updateData, body } as any, deps.getDetailFrom());
+        if (saveSessionToken === modalSessionToken) {
+          deps.openDetail(nextCurrentNote, deps.getDetailFrom());
+        }
 
         // 제목이 변경된 경우 이 메모를 [[이전 제목]]으로 참조하던 다른 메모들의 링크도 자동으로 갱신
+        let renamePromise: Promise<unknown> | null = null;
         if ((oldNote.title || '').trim() !== title) {
-          const editedId = appState.editingNoteId;
           const prevTitle = oldNote.title || '';
-          propagateNoteTitleRename(editedId, prevTitle, title)
+          renamePromise = propagateNoteTitleRename(editingIdSnapshot, prevTitle, title)
             .then(cnt => {
               if (cnt > 0) showToast(`연결된 메모 ${cnt}건의 위키 링크 제목도 함께 갱신했어요 🔗`);
             })
@@ -1556,31 +1680,35 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
 
         runBackgroundEmbeddingPipeline({
-          noteId: appState.editingNoteId,
+          noteId: editingIdSnapshot,
           uid: appState.currentUser?.uid || '',
           candidate: candidateForEmbedding,
           isEdit: true,
-          oldNote
+          oldNote,
+          afterPrerequisitePromise: renamePromise
         });
       } else {
-        // 빠른 단일 트랜잭션 최적화: 자격 증명이 있고 본문이 짧다면 650ms 이내에 임베딩을 선행 시도
+        // 빠른 단일 트랜잭션 최적화: 자격 증명이 있다면 650ms 이내에 임베딩을 선행 시도하고, 초과 시 진행 중인 Promise를 백그라운드에서 재사용
         let precomputedEmbedding: number[] | null = null;
         let precomputedModel: string | null = null;
         let precomputedUpdatedAt: Timestamp | null = null;
+        let inFlightEmbeddingPromise: Promise<number[] | null> | null = null;
 
         try {
           const ai = await deps.getAi();
           if (ai.hasAiCredentials()) {
-            const prePromise = ai.tryGenerateNoteEmbedding(candidateForEmbedding);
+            inFlightEmbeddingPromise = ai.tryGenerateNoteEmbedding(candidateForEmbedding);
             const timeoutPromise = new Promise<null>(resolve => setTimeout(() => resolve(null), 650));
-            const emb = await Promise.race([prePromise, timeoutPromise]);
+            const emb = await Promise.race([inFlightEmbeddingPromise, timeoutPromise]);
             if (emb) {
               precomputedEmbedding = emb;
               precomputedModel = ai.EMBEDDING_VERSION;
               precomputedUpdatedAt = Timestamp.now();
             }
           }
-        } catch {}
+        } catch {
+          inFlightEmbeddingPromise = null;
+        }
 
         const newNotePayload: Partial<Note> = {
           category,
@@ -1617,25 +1745,31 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         if (unusedSessionInlinePaths.length) {
           deps.getImage().then(m => m.deleteImagesFromStorage(unusedSessionInlinePaths)).catch(console.error);
         }
-        if (!appState.currentCat || !categories.includes(appState.currentCat)) {
-          deps.openList(category, tag);
-        } else if (appState.currentTag && !tags.includes(appState.currentTag)) {
-          deps.openList(appState.currentCat, tag);
+        if (saveSessionToken === modalSessionToken) {
+          if (!appState.currentCat || !categories.includes(appState.currentCat)) {
+            deps.openList(category, tag);
+          } else if (appState.currentTag && !tags.includes(appState.currentTag)) {
+            deps.openList(appState.currentCat, tag);
+          }
         }
         showToast(pinned ? '메모가 저장되었어요 📌' : '메모가 저장되었어요 ✅');
 
-        // 선행 임베딩이 성공했다면 중복 Firestore 트랜잭션을 생략
+        // 선행 임베딩이 성공했다면 중복 Firestore 트랜잭션을 생략하고, 타임아웃된 경우 진행 중이던 Promise를 재사용
         if (!precomputedEmbedding) {
           runBackgroundEmbeddingPipeline({
             noteId: newNoteId,
             uid: appState.currentUser?.uid || '',
             candidate: candidateForEmbedding,
-            isEdit: false
+            isEdit: false,
+            pendingEmbeddingPromise: inFlightEmbeddingPromise
           });
         }
       }
-      sessionUploadedInlineImages = [];
-      requestCloseModal(true);
+      if (saveSessionToken === modalSessionToken) {
+        sessionUploadedInlineImages = [];
+        clearDraft(editingIdSnapshot);
+        closeModal(true);
+      }
     } catch (e: any) {
       showToast('저장 실패: ' + e.message);
     } finally {
@@ -1675,6 +1809,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     noteLinkModal.addEventListener('cancel', e => {
       e.preventDefault();
       closeNoteLinkModal();
+    });
+    // closedby="any" 라이트 디스미스로 닫힌 경우에도 커서 복원 및 상태 정리가 누락되지 않도록 보강
+    noteLinkModal.addEventListener('close', () => {
+      activeNoteLinkIndex = -1;
+      resetNoteLinkModalViewportStyle();
+      syncNoteModalViewportHeight(true);
+      if (savedNoteLinkPosition) {
+        restoreNoteBodyPositionAfterLink();
+      }
     });
   }
 
@@ -1717,6 +1860,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
 
     noteLinkSearchInput.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'ArrowDown') {
         if (visibleNoteLinkTitles.length === 0) return;
         e.preventDefault();
@@ -1819,6 +1963,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     noteKeywordsEl.addEventListener('beforeinput', (e: Event) => {
       const ie = e as InputEvent;
+      if (ie.isComposing) return;
       if (ie.inputType === 'insertLineBreak' || ie.inputType === 'insertParagraph') {
         e.preventDefault();
         insertCommaSeparator();
@@ -1996,11 +2141,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const btnImgSourceGalleryCrop = $('btn-img-source-gallery-crop');
   const btnImgSourceCancel = $('btn-img-source-cancel');
 
+  let launchingExternalPicker = false;
   if (btnImgSourceCamera) {
     btnImgSourceCamera.onclick = () => {
+      launchingExternalPicker = true;
       closeDialog(imgSourceModal);
-      isAwaitingExternalPicker = true;
-      setTimeout(() => { isAwaitingExternalPicker = false; }, 60000);
+      launchingExternalPicker = false;
+      markAwaitingExternalPicker();
       if (cameraImgInput) {
         cameraImgInput.value = '';
         cameraImgInput.click();
@@ -2010,10 +2157,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   if (btnImgSourceGallery) {
     btnImgSourceGallery.onclick = () => {
+      launchingExternalPicker = true;
       closeDialog(imgSourceModal);
+      launchingExternalPicker = false;
       galleryPickNeedsCrop = false;
-      isAwaitingExternalPicker = true;
-      setTimeout(() => { isAwaitingExternalPicker = false; }, 60000);
+      markAwaitingExternalPicker();
       if (inlineImgInput) {
         inlineImgInput.value = '';
         inlineImgInput.click();
@@ -2023,10 +2171,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   if (btnImgSourceGalleryCrop) {
     btnImgSourceGalleryCrop.onclick = () => {
+      launchingExternalPicker = true;
       closeDialog(imgSourceModal);
+      launchingExternalPicker = false;
       galleryPickNeedsCrop = true;
-      isAwaitingExternalPicker = true;
-      setTimeout(() => { isAwaitingExternalPicker = false; }, 60000);
+      markAwaitingExternalPicker();
       if (inlineImgInput) {
         inlineImgInput.value = '';
         inlineImgInput.click();
@@ -2035,24 +2184,38 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   if (btnImgSourceCancel) {
-    btnImgSourceCancel.onclick = () => closeDialog(imgSourceModal);
+    btnImgSourceCancel.onclick = () => {
+      pendingPickerInsertRange = null;
+      closeDialog(imgSourceModal);
+    };
   }
 
   if (imgSourceModal) {
     imgSourceModal.addEventListener('click', e => {
       if ((e.target as HTMLElement).id === 'img-source-modal') {
+        pendingPickerInsertRange = null;
         closeDialog(imgSourceModal);
+      }
+    });
+    imgSourceModal.addEventListener('close', () => {
+      if (!launchingExternalPicker) {
+        pendingPickerInsertRange = null;
       }
     });
   }
 
   if (cameraImgInput) {
+    cameraImgInput.addEventListener('cancel', () => {
+      clearAwaitingExternalPicker();
+      pendingPickerInsertRange = null;
+    });
     cameraImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
       const file = files && files.length > 0 ? files[0] : null;
       cameraImgInput.value = '';
       if (!file) {
-        isAwaitingExternalPicker = false;
+        clearAwaitingExternalPicker();
+        pendingPickerInsertRange = null;
         return;
       }
       await handlePickedImageFile(file, 'camera', true);
@@ -2060,6 +2223,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   if (inlineImgInput) {
+    inlineImgInput.addEventListener('cancel', () => {
+      clearAwaitingExternalPicker();
+      galleryPickNeedsCrop = false;
+      pendingPickerInsertRange = null;
+    });
     inlineImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
       const file = files && files.length > 0 ? files[0] : null;
@@ -2067,7 +2235,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       galleryPickNeedsCrop = false;
       inlineImgInput.value = '';
       if (!file) {
-        isAwaitingExternalPicker = false;
+        clearAwaitingExternalPicker();
+        pendingPickerInsertRange = null;
         return;
       }
       await handlePickedImageFile(file, 'inline', shouldCrop);
@@ -2174,52 +2343,77 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
       if (!SR) { showToast('이 브라우저는 음성 입력을 지원하지 않아요'); return; }
       const bodyTa = $('note-body') as HTMLTextAreaElement | null;
-      const fullVal = bodyTa ? bodyTa.value : '';
-      const isBodyFocused = bodyTa && document.activeElement === bodyTa;
-      const rawStart = bodyTa
-        ? (isBodyFocused
-            ? (bodyTa.selectionStart ?? fullVal.length)
-            : (hasKnownBodySelection ? Math.min(lastKnownBodySelection.start, fullVal.length) : fullVal.length))
-        : 0;
-      const rawEnd = bodyTa
-        ? (isBodyFocused
-            ? (bodyTa.selectionEnd ?? rawStart)
-            : (hasKnownBodySelection ? Math.max(rawStart, Math.min(lastKnownBodySelection.end, fullVal.length)) : rawStart))
-        : 0;
+      if (!bodyTa) return;
+      const sessionTokenAtStart = modalSessionToken;
+      const targetRange = resolveBodyInsertRange();
 
-      const beforeCursor = fullVal.slice(0, rawStart);
-      const afterCursor = fullVal.slice(rawEnd);
-      const prefix = beforeCursor && !/\s$/.test(beforeCursor) ? beforeCursor + ' ' : beforeCursor;
-      const suffix = afterCursor && !/^\s/.test(afterCursor) ? ' ' + afterCursor : afterCursor;
+      // 음성 인식 구간(voiceSpanStart ~ voiceSpanEnd)만 부분 교체하여 녹음 중 키보드 편집이나 이미지 첨부 내용 보존
+      const initialBefore = bodyTa.value.slice(0, targetRange.start);
+      const initialAfter = bodyTa.value.slice(targetRange.end);
+      const leadPad = initialBefore && !/\s$/.test(initialBefore) ? ' ' : '';
+      const trailPad = initialAfter && !/^\s/.test(initialAfter) ? ' ' : '';
+      if (leadPad || trailPad || targetRange.start !== targetRange.end) {
+        bodyTa.value = initialBefore + leadPad + trailPad + initialAfter;
+      }
+      let voiceSpanStart = initialBefore.length + leadPad.length;
+      let voiceSpanEnd = voiceSpanStart;
+      let lastInjectedSpoken = '';
       let finalText = '';
 
-      recognition = new SR();
-      recognition.lang = 'ko-KR';
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.onresult = (e: any) => {
+      const rec = new SR();
+      recognition = rec;
+      rec.lang = 'ko-KR';
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.onresult = (e: any) => {
+        if (recognition !== rec || sessionTokenAtStart !== modalSessionToken) return;
         let interim = '';
         for (let i = e.resultIndex; i < e.results.length; i++) {
           if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
           else interim += e.results[i][0].transcript;
         }
-        if (bodyTa) {
-          const spoken = finalText + interim;
-          bodyTa.value = prefix + spoken + suffix;
-          const caret = prefix.length + spoken.length;
-          lastKnownBodySelection = { start: caret, end: caret, scrollTop: bodyTa.scrollTop };
-          hasKnownBodySelection = true;
-          try {
-            if (document.activeElement === bodyTa) {
-              bodyTa.setSelectionRange(caret, caret);
-            }
-          } catch {}
-          scheduleSaveDraft();
+        const spoken = finalText + interim;
+        const currentVal = bodyTa.value;
+        // 사용자가 녹음 중 앞쪽을 직접 수정해 인덱스가 밀렸다면 직전 음성 문자열 위치를 재탐색해 안전하게 치환
+        if (lastInjectedSpoken && currentVal.slice(voiceSpanStart, voiceSpanEnd) !== lastInjectedSpoken) {
+          const foundIdx = currentVal.indexOf(lastInjectedSpoken);
+          if (foundIdx !== -1) {
+            voiceSpanStart = foundIdx;
+            voiceSpanEnd = foundIdx + lastInjectedSpoken.length;
+          } else {
+            const cur = resolveBodyInsertRange();
+            voiceSpanStart = cur.start;
+            voiceSpanEnd = cur.end;
+          }
+        } else if (!lastInjectedSpoken) {
+          voiceSpanStart = Math.min(voiceSpanStart, currentVal.length);
+          voiceSpanEnd = Math.min(Math.max(voiceSpanStart, voiceSpanEnd), currentVal.length);
         }
+
+        bodyTa.value = currentVal.slice(0, voiceSpanStart) + spoken + currentVal.slice(voiceSpanEnd);
+        voiceSpanEnd = voiceSpanStart + spoken.length;
+        lastInjectedSpoken = spoken;
+        const caret = voiceSpanEnd;
+        lastKnownBodySelection = { start: caret, end: caret, scrollTop: bodyTa.scrollTop };
+        hasKnownBodySelection = true;
+        try {
+          if (document.activeElement === bodyTa) {
+            bodyTa.setSelectionRange(caret, caret);
+          }
+          const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
+          if (modalBox) scrollTextareaCaretIntoView(modalBox, bodyTa, caret);
+        } catch {}
+        scheduleSaveDraft();
       };
-      recognition.onerror = () => { stopRecording(); showToast('음성 인식 오류'); };
-      recognition.onend = () => { if (isRecording) stopRecording(); };
-      recognition.start();
+      rec.onerror = () => {
+        if (recognition !== rec) return;
+        stopRecording();
+        showToast('음성 인식 오류');
+      };
+      rec.onend = () => {
+        if (recognition === rec && isRecording) stopRecording();
+      };
+      rec.start();
       isRecording = true;
       voiceBtn.textContent = '녹음중';
       voiceBtn.classList.add('recording');
@@ -2230,6 +2424,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   if (noteLockedCb) {
     noteLockedCb.addEventListener('change', async () => {
       if (noteLockedCb.checked && !getStoredLockPin()) {
+        // PIN 확인/설정 완료 전까지는 체크박스를 먼저 false로 유지하여 미설정 상태로 저장되는 경합 차단
+        setLockToggleUI(false);
         await syncPinFromUserMeta();
         if (!getStoredLockPin()) {
           const ok = await openPinModal('setup', true);
@@ -2239,6 +2435,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
             return;
           }
         }
+        setLockToggleUI(true);
+        scheduleSaveDraft();
+        return;
       }
       setLockToggleUI(noteLockedCb.checked);
       scheduleSaveDraft();

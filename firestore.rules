@@ -74,9 +74,11 @@ service cloud.firestore {
     // 공통 헬퍼 함수 (Helper Functions)
     // ===============================================================
 
-    // 사용자 로그인(Firebase Auth Google OAuth) 여부 확인
+    // 사용자 로그인(Firebase Auth Google OAuth) 및 허용된 본인 이메일 여부 확인
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.email in ['2gateless@gmail.com'];
     }
 
     // 경로 파라미터 userId가 현재 인증된 사용자 본인인지 확인
@@ -131,7 +133,7 @@ service cloud.firestore {
     function isNoteIndexOwner(indexDocId) {
       return isAuthenticated() &&
              indexDocId.size() <= 256 &&
-             indexDocId.matches('^' + request.auth.uid + '_[a-zA-Z0-9_]+$');
+             indexDocId.matches('^' + request.auth.uid + '_(memory|ref_science|ref_art|nature|it_history|ref_others|finance_realty|office|family)(__s[1-9][0-9]{0,2})?$');
     }
 
     // ===============================================================
@@ -178,12 +180,14 @@ service cloud.firestore {
 
     // 2. note_index/{indexDocId} 문서 스키마 및 크기 검증
     function isValidNoteIndex(data) {
-      return data.keys().size() <= 10 &&
+      return hasOnlyAllowedFields(data, ['notes', 'shardCount', 'shardIndex', 'updatedAt']) &&
              (!('notes' in data) ||
                (data.notes is list && data.notes.size() <= 5000 &&
                 (data.notes.size() == 0 || data.notes[0] is map))) &&
              (!('shardCount' in data) ||
                (data.shardCount is int && data.shardCount >= 0 && data.shardCount <= 1000)) &&
+             (!('shardIndex' in data) ||
+               (data.shardIndex is int && data.shardIndex >= 1 && data.shardIndex <= 1000)) &&
              (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
     }
 
@@ -267,13 +271,32 @@ service cloud.firestore {
                                isValidNoteIndex(request.resource.data);
     }
 
+    // 24시간 PIN 잠금이 활성화된 동안 클라이언트가 임의로 잠금을 해제하거나 실패 횟수를 낮추지 못하도록 검증
+    function isPinLockoutRespected() {
+      return resource == null ||
+             !('pinLockoutUntil' in resource.data) ||
+             resource.data.pinLockoutUntil == null ||
+             resource.data.pinLockoutUntil <= request.time ||
+             (('pinLockoutUntil' in request.resource.data) &&
+              request.resource.data.pinLockoutUntil is timestamp &&
+              request.resource.data.pinLockoutUntil >= resource.data.pinLockoutUntil &&
+              (!('pinFailCount' in resource.data) ||
+               (('pinFailCount' in request.resource.data) &&
+                request.resource.data.pinFailCount >= resource.data.pinFailCount)));
+    }
+
     // 3. 사용자별 메타데이터(카운트, PIN 해시/잠금 상태, AI 설정) 컬렉션
     // 최초 로그인 시 미존재 문서 getDoc(user_meta/{uid})이 정상 동작하도록 문서 ID로 소유권 판별
     match /user_meta/{userId} {
-      allow read, delete: if isOwner(userId);
+      allow read: if isOwner(userId);
+      allow delete: if false;
 
-      allow create, update: if isOwner(userId) &&
-                               isValidUserMeta(request.resource.data);
+      allow create: if isOwner(userId) &&
+                       isValidUserMeta(request.resource.data);
+
+      allow update: if isOwner(userId) &&
+                       isPinLockoutRespected() &&
+                       isValidUserMeta(request.resource.data);
     }
 
     // 4. 보안 경고 로그 컬렉션 (PIN 5회 연속 실패 기록용 Append-only 감사 로그)

@@ -17,9 +17,11 @@ import {
   CATEGORIES,
   getNoteCategories,
   getNoteTags,
-   getSingleNote,
-  rebuildCategoryIndex
+  getSingleNote,
+  batchUpdateNoteIndexEmbeddingMeta
 } from './database';
+import { getCachedPlainBodyLower } from './notesCache';
+import { yieldToMain } from '../ui/dom';
 import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, matchesSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
 import { Note, NoteIndexItem, EncryptedAiConfigPayload } from '../types';
 
@@ -61,10 +63,8 @@ const STORAGE_KEY_FLASH_MODEL = 'mynote_ai_working_flash_model_v1';
 const SESSION_KEY_QUERY_EMBED = 'mynote_query_embed_cache_v1';
 const FLASH_MODELS = [
   'gemini-2.5-flash-lite',
-  'gemini-2.0-flash-lite',
   'gemini-2.5-flash',
-  'gemini-flash-latest',
-  'gemini-2.0-flash'
+  'gemini-flash-latest'
 ];
 
 // 성공한 생성 모델을 localStorage에 영속 캐시하여 재접속 시에도 폴백 지연 없이 즉시 사용
@@ -155,6 +155,8 @@ export function getCachedNoteBody(noteId: string): string | undefined {
 }
 let memoryVectorMap: Map<string, LocalVectorRecord> | null = null;
 let memoryVectorUid: string | null = null;
+// 레거시 인덱스(embeddingModel 누락) 문서를 1회 확인한 뒤 구버전임이 판명되면 세션 중 반복 getDocs를 방지하는 셋
+const checkedNonCurrentIds = new Set<string>();
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 let syncPromise: Promise<Map<string, LocalVectorRecord>> | null = null;
 
@@ -1022,6 +1024,7 @@ export function upsertVectorNoteCache(note: Note) {
   if (memoryVectorMap && memoryVectorUid === uid) {
     memoryVectorMap.set(note.id, rec);
   }
+  checkedNonCurrentIds.delete(note.id);
   putVectorsToIdb([rec]).catch(() => {});
 }
 
@@ -1116,9 +1119,12 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
   const indexItems = (appState.allNotesCache as NoteIndexItem[]) || [];
   const bootstrapKey = `${BOOTSTRAP_FLAG_PREFIX}${uid}`;
   const isBootstrapped = localStorage.getItem(bootstrapKey) === '1';
-  const hasAnyIndexedEmbedding = indexItems.some(item => Boolean(toMillis(item.embeddingUpdatedAt)));
+  // 구버전 모델 타임스탬프 때문에 전체 컬렉션 조회가 매번 반복되지 않도록 현재 모델 버전만 인정
+  const hasAnyIndexedEmbedding = indexItems.some(
+    item => item.embeddingModel === EMBEDDING_VERSION && Boolean(toMillis(item.embeddingUpdatedAt))
+  );
 
-  // 로컬 캐시가 비어 있고 최초 부트스트랩 전이거나 인덱스에 임베딩된 메모가 있는 경우에만 전체 1회 조회
+  // 로컬 캐시가 비어 있고 최초 부트스트랩 전이거나 인덱스에 현재 버전 임베딩 메모가 있는 경우에만 전체 1회 조회
   if (memoryVectorMap.size === 0 && (!isBootstrapped || hasAnyIndexedEmbedding)) {
     const q = query(collection(db, 'notes'), where('uid', '==', uid));
     const snap = await getDocs(q);
@@ -1142,7 +1148,7 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
   // 2) 증분 동기화(Delta Sync) 및 고아/잠금 레코드 정리:
   //    - 다른 기기에서 삭제된 메모의 로컬 벡터 캐시 제거 (단, 9개 카테고리 전체가 온전히 로드된 경우에만 고아 제거)
   //    - 다른 기기에서 잠금(locked) 처리된 메모의 로컬 평문 본문 즉시 파기
-  //    - embeddingUpdatedAt이 갱신되었거나 모델 버전이 다른 문서만 선별하여 조회
+  //    - 현재 모델 버전(EMBEDDING_VERSION)의 임베딩이 새로 갱신된 문서만 선별 조회 (구버전 모델 문서는 재조회 제외)
   const staleNoteIds: string[] = [];
   const lockedSanitizedRecords: LocalVectorRecord[] = [];
   const isIndexFullyLoaded = Boolean(appState.isAllNotesComplete);
@@ -1161,8 +1167,12 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
 
       const idxEmbMs = toMillis(item.embeddingUpdatedAt);
       if (!idxEmbMs) continue; // 인덱스에 임베딩 타임스탬프가 없으면 불필요한 조회 생략
+      // 인덱스에 구버전 모델이 명시되어 있으면(일괄 변환 전) 매 검색마다 반복 조회하지 않도록 스킵
+      if (item.embeddingModel && item.embeddingModel !== EMBEDDING_VERSION) continue;
       if (!localRec || localRec.embeddingUpdatedMs < idxEmbMs || localRec.model !== EMBEDDING_VERSION) {
-        staleNoteIds.push(item.id);
+        if (!checkedNonCurrentIds.has(item.id)) {
+          staleNoteIds.push(item.id);
+        }
       }
     }
 
@@ -1201,8 +1211,11 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
         snap.docs.forEach(d => {
           const rec = toVectorRecord(d.id, uid, d.data());
           if (rec) {
+            checkedNonCurrentIds.delete(d.id);
             memoryVectorMap!.set(d.id, rec);
             fetchedRecords.push(rec);
+          } else {
+            checkedNonCurrentIds.add(d.id);
           }
         });
       } catch (e) {
@@ -1211,11 +1224,17 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
           chunk.map(async (noteId) => {
             try {
               const s = await getDoc(doc(db, 'notes', noteId));
-              if (!s.exists()) return;
+              if (!s.exists()) {
+                checkedNonCurrentIds.add(noteId);
+                return;
+              }
               const r = toVectorRecord(s.id, uid, s.data());
               if (r) {
+                checkedNonCurrentIds.delete(s.id);
                 memoryVectorMap!.set(s.id, r);
                 fetchedRecords.push(r);
+              } else {
+                checkedNonCurrentIds.add(s.id);
               }
             } catch (singleErr) {
               console.warn(`벡터 단건 동기화 실패 (${noteId}):`, singleErr);
@@ -1506,7 +1525,31 @@ export async function semanticSearchNotes(
   const bodyDocFreqs = new Array<number>(queryTermGroups.length).fill(0);
 
   // 2) Pass 1: 서브인덱스 분리(① 제목·태그·키워드 vs ② 본문 청킹 Max-Sim) 및 DF 수집
-  const prepDocs = indexItems.map(idxItem => {
+  // 대량 메모에서도 메인 스레드가 멈추지 않도록 250건마다 yieldToMain() 양보 및 notesCache 정제 본문 재사용
+  const prepDocs: Array<{
+    idxItem: NoteIndexItem;
+    vecRec: LocalVectorRecord | undefined;
+    isLocked: boolean;
+    hasEmb: boolean;
+    denseScore: number;
+    titleLower: string;
+    metaLower: string;
+    metaDocLen: number;
+    metaTfs: number[];
+    bodyDocLen: number;
+    bodyTfs: number[];
+    bestChunkText: string;
+    matchedGroupCount: number;
+    titleExact: boolean;
+    latestMs: number;
+  }> = [];
+
+  for (let docIdx = 0; docIdx < indexItems.length; docIdx++) {
+    if (docIdx > 0 && docIdx % 250 === 0) {
+      await yieldToMain();
+      throwIfAborted(signal);
+    }
+    const idxItem = indexItems[docIdx];
     const vecRec = vectorMap.get(idxItem.id);
     const isLocked = !!idxItem.locked;
 
@@ -1540,25 +1583,30 @@ export async function semanticSearchNotes(
       }
     }
 
-    // ② 본문 서브인덱스: 빠른 1차 포함 필터링 후 검색어가 실제로 포함된 소수 문서만 정제·청킹 수행
+    // ② 본문 서브인덱스: notesCache의 정제 소문자 본문이 있으면 정규식/소문자 재할당 없이 즉시 활용
     let bestChunkText = '';
     let bestChunkTfs = new Array<number>(queryTermGroups.length).fill(0);
     let bestChunkLen = 20;
     const bodyMatchedSet = new Set<number>();
 
     if (!isLocked) {
-      const rawBody = vecRec?.body !== undefined ? vecRec.body : snippetLower;
+      const preCleanedLower = getCachedPlainBodyLower(idxItem.id);
+      const rawBody = preCleanedLower !== undefined
+        ? preCleanedLower
+        : (vecRec?.body !== undefined ? vecRec.body : snippetLower);
       if (rawBody) {
         bestChunkLen = Math.min(600, Math.max(20, rawBody.length));
-        const rawLowerQuick = rawBody === snippetLower ? snippetLower : rawBody.toLowerCase();
+        const rawLowerQuick =
+          rawBody === preCleanedLower || rawBody === snippetLower ? rawBody : rawBody.toLowerCase();
         const hasAnyCandidateTerm = queryTermGroups.some(variants =>
           variants.some(v => rawLowerQuick.includes(v))
         );
 
         if (hasAnyCandidateTerm) {
-          const hayBody = rawBody === snippetLower
-            ? snippetLower
-            : stripMarkupForSearch(rawBody).toLowerCase();
+          const hayBody =
+            rawBody === preCleanedLower || rawBody === snippetLower
+              ? rawBody
+              : stripMarkupForSearch(rawBody).toLowerCase();
           const chunks = hayBody ? splitTextIntoSearchChunks(hayBody) : [];
           let bestChunkScore = -1;
 
@@ -1601,7 +1649,7 @@ export async function semanticSearchNotes(
       toMillis(idxItem.createdAt)
     );
 
-    return {
+    prepDocs.push({
       idxItem,
       vecRec,
       isLocked,
@@ -1620,8 +1668,8 @@ export async function semanticSearchNotes(
       ]).size || (metaMatchedGroups > 0 ? metaMatchedGroups : 0),
       titleExact: titleLower.trim() === cleanQueryLower,
       latestMs
-    };
-  });
+    });
+  }
 
   if (sanitizedLockedForIdb.length > 0) {
     putVectorsToIdb(sanitizedLockedForIdb).catch(() => {});
@@ -1894,12 +1942,11 @@ function buildRagGenerationConfig(cleanModel: string, disableThinking = true): R
 }
 
 function extractVisibleTextFromParts(parts: any[]): string {
-  const visibleText = parts
+  // 내부 추론(thought: true) 토큰은 절대 화면 답변에 노출하지 않고 실제 출력 텍스트만 추출
+  return parts
     .filter((p: any) => !p?.thought && typeof p?.text === 'string')
     .map((p: any) => p.text)
     .join('');
-  if (visibleText) return visibleText;
-  return parts.map((p: any) => p?.text || '').join('');
 }
 
 export async function generateRagAnswerStream(
@@ -1994,6 +2041,24 @@ export async function generateRagAnswerStream(
       let buffer = '';
       let accumulated = '';
 
+      const consumeSseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const jsonStr = trimmed.slice(5).trim();
+        if (!jsonStr || jsonStr === '[DONE]') return;
+        try {
+          const chunkJson = JSON.parse(jsonStr);
+          const parts = chunkJson?.candidates?.[0]?.content?.parts || [];
+          const delta = extractVisibleTextFromParts(parts);
+          if (delta) {
+            accumulated += delta;
+            onChunk?.(accumulated);
+          }
+        } catch {
+          // 불완전 청크는 무시
+        }
+      };
+
       try {
         while (true) {
           if (signal?.aborted) {
@@ -2001,7 +2066,15 @@ export async function generateRagAnswerStream(
             throw createAbortError();
           }
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const tailLine of buffer.split(/\r?\n/)) {
+                consumeSseLine(tailLine);
+              }
+            }
+            break;
+          }
           if (signal?.aborted) {
             await reader.cancel().catch(() => {});
             throw createAbortError();
@@ -2011,21 +2084,7 @@ export async function generateRagAnswerStream(
           buffer = lines.pop() ?? '';
 
           for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data:')) continue;
-            const jsonStr = trimmed.slice(5).trim();
-            if (!jsonStr || jsonStr === '[DONE]') continue;
-            try {
-              const chunkJson = JSON.parse(jsonStr);
-              const parts = chunkJson?.candidates?.[0]?.content?.parts || [];
-              const delta = extractVisibleTextFromParts(parts);
-              if (delta) {
-                accumulated += delta;
-                onChunk?.(accumulated);
-              }
-            } catch {
-              // 불완전 청크는 무시
-            }
+            consumeSseLine(line);
           }
         }
       } catch (readErr) {
@@ -2074,15 +2133,16 @@ export async function generateRagAnswerStream(
     }
   }
 
-  // 정적 후보 모델들이 모두 실패한 경우 동적 모델 탐색 후 비스트리밍 폴백 호출
+  // 정적 후보 모델들이 모두 실패한 경우 이미 실패한 정적 모델은 건너뛰고 동적 Flash 모델만 탐색하여 폴백
   throwIfAborted(signal);
-  return generateRagAnswer(userQuery, topResults, signal);
+  return generateRagAnswer(userQuery, topResults, signal, new Set(candidateModels));
 }
 
 export async function generateRagAnswer(
   userQuery: string,
   topResults: SemanticSearchResult[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  skipModels?: Set<string>
 ): Promise<string> {
   throwIfAborted(signal);
   const payload = buildRagPromptPayload(userQuery, topResults);
@@ -2200,6 +2260,7 @@ export async function generateRagAnswer(
   const errors: string[] = [];
 
   for (const model of candidateModels) {
+    if (skipModels?.has(model)) continue;
     throwIfAborted(signal);
     try {
       const result = await tryGenerateWithModel(model);
@@ -2231,11 +2292,13 @@ export async function generateRagAnswer(
     });
     if (listRes.ok) {
       const listJson = await listRes.json();
+      // 고단가 Pro 모델을 배제하고 경량·저비용 Flash 계열 모델만 동적 폴백 허용
       const availableModels: string[] = (listJson?.models || [])
         .filter((m: any) =>
           Array.isArray(m?.supportedGenerationMethods) &&
           m.supportedGenerationMethods.includes('generateContent') &&
           typeof m?.name === 'string' &&
+          m.name.toLowerCase().includes('flash') &&
           !m.name.includes('embedding') &&
           !m.name.includes('imagen') &&
           !m.name.includes('veo') &&
@@ -2360,7 +2423,10 @@ export async function backfillMissingEmbeddings(
   let updated = 0;
   let failed = 0;
   const skipped = Math.max(0, totalCount - targets.length);
-  const touchedCategories = new Set<string>();
+  const indexMetaUpdates = new Map<
+    string,
+    { categories: string[]; embeddingModel: string | null; embeddingUpdatedAt: Timestamp | null }
+  >();
 
   // 배치 단위로 묶어서 일괄 임베딩 (API 왕복 횟수 및 소요 시간 1/10 절감)
   for (let i = 0; i < targets.length; i += EMBED_BATCH_SIZE) {
@@ -2399,7 +2465,11 @@ export async function backfillMissingEmbeddings(
         note.embedding = embedding;
         note.embeddingModel = EMBEDDING_VERSION;
         note.embeddingUpdatedAt = now;
-        getNoteCategories(note).forEach(c => touchedCategories.add(c));
+        indexMetaUpdates.set(note.id, {
+          categories: getNoteCategories(note),
+          embeddingModel: EMBEDDING_VERSION,
+          embeddingUpdatedAt: now
+        });
       }
 
       await firestoreBatch.commit();
@@ -2414,7 +2484,14 @@ export async function backfillMissingEmbeddings(
 
       // 할당량(TPM/RPM) 초과 방지를 위한 짧은 휴식
       await sleep(350);
-    } catch (e) {
+    } catch (e: any) {
+      const errMsg = String(e?.message || e || '');
+      // API 키 오류(401/403)나 재시도 소진 후 할당량 초과(429)는 단건 폴백 폭주 없이 즉시 루프 중단
+      if (/\b(401|403|429)\b|API key|quota|RESOURCE_EXHAUSTED/i.test(errMsg)) {
+        failed += targets.length - i;
+        console.warn('치명적 API 오류 또는 할당량 소진으로 일괄 임베딩을 조기 중단합니다:', e);
+        break;
+      }
       console.warn('배치 임베딩 실패, 단건으로 폴백 시도:', e);
       // 배치가 실패하면 각 메모별로 단건 재시도
       for (const { note, text } of prepared) {
@@ -2431,7 +2508,11 @@ export async function backfillMissingEmbeddings(
           note.embeddingModel = EMBEDDING_VERSION;
           note.embeddingUpdatedAt = now;
           upsertVectorNoteCache(note);
-          getNoteCategories(note).forEach(c => touchedCategories.add(c));
+          indexMetaUpdates.set(note.id, {
+            categories: getNoteCategories(note),
+            embeddingModel: EMBEDDING_VERSION,
+            embeddingUpdatedAt: now
+          });
           updated++;
           await sleep(250);
         } catch (singleErr) {
@@ -2442,12 +2523,12 @@ export async function backfillMissingEmbeddings(
     }
   }
 
-  // 변경된 카테고리의 인덱스를 갱신하여 embeddingModel 및 embeddingUpdatedAt을 인덱스에 반영
-  for (const catId of touchedCategories) {
+  // notes 컬렉션 전체 재읽기(rebuildCategoryIndex) 없이 note_index 샤드만 일괄 갱신 (추가 notes 읽기 0건)
+  if (indexMetaUpdates.size > 0) {
     try {
-      await rebuildCategoryIndex(catId);
+      await batchUpdateNoteIndexEmbeddingMeta(indexMetaUpdates);
     } catch (e) {
-      console.warn(`카테고리 인덱스 갱신 실패 (${catId}):`, e);
+      console.warn('카테고리 인덱스 임베딩 메타 일괄 갱신 실패:', e);
     }
   }
 

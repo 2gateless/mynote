@@ -222,10 +222,60 @@ export function getStoredLockPin(): string | null {
   return hasStoredLockPin() ? '****' : null;
 }
 
-export function clearPinMetaSyncState() {
+export function clearPinMetaSyncState(clearLocalStorageKeys = false) {
   pinMetaSyncedUid = null;
   pinMetaSyncPromise = null;
   hasTriggeredInitialSetup = false;
+  if (clearLocalStorageKeys) {
+    try {
+      localStorage.removeItem(LEGACY_LOCK_PIN_STORAGE_KEY);
+      localStorage.removeItem(LOCK_PIN_HASH_KEY);
+      localStorage.removeItem(LOCK_PIN_HASH_VER_KEY);
+      localStorage.removeItem(LOCK_PIN_SALT_KEY);
+      localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
+      localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
+    } catch {}
+  }
+}
+
+/**
+ * subscribeUserMeta(onSnapshot)로 이미 수신한 user_meta 문서를 재사용하여
+ * 추가 getDoc 네트워크 호출 없이 PIN 해시·솔트·24시간 잠금 상태를 동기화합니다.
+ */
+export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>) {
+  if (!uid || !data) return;
+  if (typeof data.pinHash === 'string' && data.pinHash && typeof data.pinSalt === 'string' && data.pinSalt) {
+    try {
+      localStorage.setItem(LOCK_PIN_HASH_KEY, data.pinHash);
+      localStorage.setItem(LOCK_PIN_SALT_KEY, data.pinSalt);
+      if (String(data.pinHashVer || '') === PIN_HASH_VER_PBKDF2) {
+        localStorage.setItem(LOCK_PIN_HASH_VER_KEY, PIN_HASH_VER_PBKDF2);
+      } else {
+        localStorage.removeItem(LOCK_PIN_HASH_VER_KEY);
+      }
+      localStorage.removeItem(LEGACY_LOCK_PIN_STORAGE_KEY);
+    } catch {}
+  }
+
+  const remoteUntil = data.pinLockoutUntil
+    ? (typeof data.pinLockoutUntil.toMillis === 'function' ? data.pinLockoutUntil.toMillis() : Number(data.pinLockoutUntil) || 0)
+    : 0;
+  const localUntil = Number(localStorage.getItem(LOCK_PIN_LOCKOUT_UNTIL_KEY) || 0);
+  if (remoteUntil > Date.now() && remoteUntil > localUntil) {
+    try {
+      localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(remoteUntil));
+    } catch {}
+  }
+
+  const remoteFails = Number(data.pinFailCount || 0);
+  const localFails = Number(localStorage.getItem(LOCK_PIN_FAIL_COUNT_KEY) || 0);
+  if (remoteFails > localFails && (remoteUntil > Date.now() || localUntil === 0)) {
+    try {
+      localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
+    } catch {}
+  }
+
+  pinMetaSyncedUid = uid;
 }
 
 /**

@@ -1,4 +1,11 @@
-import { GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged, User } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  signInWithPopup,
+  browserPopupRedirectResolver,
+  signOut,
+  onAuthStateChanged,
+  User
+} from 'firebase/auth';
 import { auth } from './firebase';
 import { appState } from '../state';
 
@@ -38,7 +45,7 @@ export function initAuthListener(onAuthSuccess: (user: User) => void, onAuthFail
 
 export async function loginWithGoogle() {
   const provider = new GoogleAuthProvider();
-  return signInWithPopup(auth, provider);
+  return signInWithPopup(auth, provider, browserPopupRedirectResolver);
 }
 
 export async function logout() {

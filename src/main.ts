@@ -16,6 +16,7 @@ import {
   initPinModal,
   scheduleInitialPinSetupCheck,
   clearPinMetaSyncState,
+  applyPinDataFromUserMeta,
   closePinModalByBack,
   closePinModalSilently
 } from './ui/pinModal';
@@ -34,16 +35,26 @@ import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
 import { initNoteModalModule, NoteModalApi, NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX } from './ui/noteModal';
 
-// 동적 임포트 지연 로더
+// 동적 임포트 지연 로더 (네트워크 일시 오류나 새 배포 직후 청크 미스 시 실패 상태가 고착되지 않도록 catch에서 캐시 해제)
 let aiModulePromise: Promise<typeof import('./services/ai')> | null = null;
 function getAi() {
-  if (!aiModulePromise) aiModulePromise = import('./services/ai');
+  if (!aiModulePromise) {
+    aiModulePromise = import('./services/ai').catch(err => {
+      aiModulePromise = null;
+      throw err;
+    });
+  }
   return aiModulePromise;
 }
 
 let imageModulePromise: Promise<typeof import('./utils/image')> | null = null;
 function getImage() {
-  if (!imageModulePromise) imageModulePromise = import('./utils/image');
+  if (!imageModulePromise) {
+    imageModulePromise = import('./utils/image').catch(err => {
+      imageModulePromise = null;
+      throw err;
+    });
+  }
   return imageModulePromise;
 }
 
@@ -202,6 +213,7 @@ function updateNotesCache(notes: NoteIndexItem[], persist = true) {
   }
 
   noteModalApi?.refreshNoteLinkListIfOpen();
+  listDetailApi?.syncListFromAllNotesCache(notes);
 
   const queryToSync = searchApi?.shouldSyncSearchOnCacheUpdate();
   if (queryToSync) {
@@ -322,8 +334,29 @@ function ensureAllNotesCache() {
 
 function loadAllCounts() {
   if (metaUnsubscribe) metaUnsubscribe();
-  metaUnsubscribe = subscribeUserMeta((categoryCount) => {
+  metaUnsubscribe = subscribeUserMeta((categoryCount, rawMeta) => {
     lastMetaCounts = { ...categoryCount };
+
+    // 단일 user_meta 구독 데이터로 PIN 상태 및 클라우드 AI 설정 유무를 동기화 (별도 getDoc 2회 및 ai.ts 초기 강제 로드 제거)
+    if (rawMeta && appState.currentUser?.uid) {
+      applyPinDataFromUserMeta(appState.currentUser.uid, rawMeta);
+      try {
+        if (rawMeta.encryptedAiConfig && typeof rawMeta.encryptedAiConfig.cipherText === 'string') {
+          localStorage.setItem('mynote_has_cloud_encrypted_ai_cfg', '1');
+          localStorage.setItem('mynote_ai_cloud_sync_enabled', '1');
+        } else {
+          if (typeof rawMeta.geminiApiKey === 'string' && rawMeta.geminiApiKey.trim() && !localStorage.getItem('mynote_gemini_api_key')) {
+            localStorage.setItem('mynote_gemini_api_key', rawMeta.geminiApiKey.trim());
+            localStorage.setItem('mynote_ai_cloud_sync_enabled', '1');
+          }
+          if (typeof rawMeta.aiProxyUrl === 'string' && rawMeta.aiProxyUrl.trim() && !localStorage.getItem('mynote_ai_proxy_url')) {
+            localStorage.setItem('mynote_ai_proxy_url', rawMeta.aiProxyUrl.trim());
+            localStorage.setItem('mynote_ai_cloud_sync_enabled', '1');
+          }
+        }
+      } catch {}
+    }
+    scheduleInitialPinSetupCheck().catch(() => {});
 
     if (appState.isAllNotesComplete && Array.isArray(appState.allNotesCache) && !hasReconciledMetaOnce) {
       reconcileUserMetaIfNeeded(lastCounts, appState.allNotesCache.length);
@@ -356,11 +389,16 @@ function clearAuthCache() {
     persistCacheTimer = null;
   }
   noteModalApi?.clearDraftTimer();
-  clearPinMetaSyncState();
+  clearPinMetaSyncState(true);
   try {
     localStorage.removeItem('mynote_user_cache');
     localStorage.removeItem('mynote_counts_cache');
     localStorage.removeItem('mynote_search_cache');
+    localStorage.removeItem('mynote_gemini_api_key');
+    localStorage.removeItem('mynote_ai_proxy_url');
+    localStorage.removeItem('mynote_ai_cloud_sync_enabled');
+    localStorage.removeItem('mynote_has_cloud_encrypted_ai_cfg');
+    sessionStorage.removeItem('mynote_query_embed_cache_v1');
     localStorage.removeItem(NOTE_DRAFT_KEY);
     Object.keys(localStorage).forEach(k => {
       if (k.startsWith(NOTE_EDIT_DRAFT_PREFIX)) localStorage.removeItem(k);
@@ -368,7 +406,11 @@ function clearAuthCache() {
   } catch {}
   document.documentElement.classList.remove('has-cached-auth');
   clearNotesLocalDb().catch(() => {});
-  getAi().then(ai => ai.clearAiLocalCache()).catch(() => {});
+  if (aiModulePromise) {
+    aiModulePromise.then(ai => ai.clearAiLocalCache(true)).catch(() => {});
+  } else if (typeof indexedDB !== 'undefined') {
+    try { indexedDB.deleteDatabase('mynote_ai_vector_cache_db'); } catch {}
+  }
 }
 
 function stopAllSubscriptions() {
@@ -563,16 +605,6 @@ initAuthListener(
     renderUserBar(user);
     showRootScreen('app');
     loadAllCounts();
-    scheduleInitialPinSetupCheck().catch(() => {});
-
-    const syncAiDeferred = () => {
-      getAi().then(ai => ai.syncAiConfigFromUserMeta()).catch(() => {});
-    };
-    if ('requestIdleCallback' in window) {
-      (window as any).requestIdleCallback(syncAiDeferred, { timeout: 3000 });
-    } else {
-      setTimeout(syncAiDeferred, 1500);
-    }
 
     const targetCat = listDetailApi.getPendingListCat() || (currentScreen() === 'list' ? appState.currentCat : null);
     if (targetCat) {

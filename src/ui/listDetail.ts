@@ -55,6 +55,7 @@ export interface ListDetailApi {
   getSavedSearchScrollY: () => number;
   hasActiveListSubscription: () => boolean;
   releaseDetailMemoryCache: () => void;
+  syncListFromAllNotesCache: (notes: NoteIndexItem[]) => void;
 }
 
 export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
@@ -74,9 +75,35 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   let detailHistoryStack: { noteId: string; from: string }[] = [];
   let detailRenderToken = 0;
   let inFlightNoteId: string | null = null;
+  let isCurrentNotePartial = false;
   let lastRenderedListSignature = '';
   let isPointerDownOnList = false;
   let pendingListRender = false;
+
+  function setDetailActionButtonsDisabled(disabled: boolean) {
+    (['btn-edit-detail', 'btn-copy-detail', 'btn-pin-detail'] as const).forEach(id => {
+      const btn = $(id) as HTMLButtonElement | null;
+      if (btn) btn.disabled = disabled;
+    });
+  }
+
+  async function ensureFullCurrentNote(): Promise<Note | null> {
+    const cur = appState.currentNote;
+    if (!cur?.id) return null;
+    if (!isCurrentNotePartial) return cur;
+    try {
+      const full = await getSingleNote(cur.id);
+      if (!full) return null;
+      isCurrentNotePartial = false;
+      setDetailActionButtonsDisabled(false);
+      appState.currentNote = full;
+      if (!full.locked) rememberDetailCache(full);
+      return full;
+    } catch {
+      showToast('전체 메모 내용을 아직 불러오지 못했어요. 네트워크를 확인해주세요');
+      return null;
+    }
+  }
 
   // 최근 열어본 비잠금 메모의 경량 LRU 상세 캐시 (최대 12건 · 백그라운드/편집/로그아웃 시 즉시 반납)
   const MAX_DETAIL_CACHE = 12;
@@ -286,6 +313,14 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       }
     }, 4500);
 
+    // 전역 subscribeAllNotes가 이미 9개 카테고리를 모두 실시간 구독 중이면 중복 subscribeCategoryIndex 생성을 생략해 RAM·CPU 절감
+    if (!force && appState.isAllNotesComplete && Array.isArray(appState.allNotesCache)) {
+      if (listLoadTimer) { clearTimeout(listLoadTimer); listLoadTimer = null; }
+      listNotesCache = cachedForCat;
+      renderList();
+      return;
+    }
+
     listUnsubscribe = subscribeCategoryIndex(catId, (notes) => {
       if (listLoadTimer) { clearTimeout(listLoadTimer); listLoadTimer = null; }
       listNotesCache = notes;
@@ -345,6 +380,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     deps.ensureAllNotesCache();
     const token = existingToken !== undefined ? existingToken : ++detailRenderToken;
     appState.currentNote = note;
+    isCurrentNotePartial = isPartialPreview;
+    setDetailActionButtonsDisabled(isPartialPreview);
     if (!isPartialPreview) {
       rememberDetailCache(note);
     }
@@ -578,12 +615,18 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         (note.images?.length || 0) === fastRenderedImagesCount
       ) {
         appState.currentNote = note;
+        isCurrentNotePartial = false;
+        setDetailActionButtonsDisabled(false);
         return;
       }
       await openDetail(note, from, reqToken, false);
     } catch {
-      if (reqToken === detailRenderToken && !fastRendered) {
-        showToast('메모를 불러오는 중 오류가 발생했어요');
+      if (reqToken === detailRenderToken) {
+        if (!fastRendered) {
+          showToast('메모를 불러오는 중 오류가 발생했어요');
+        } else if (fastRenderedIsPartial) {
+          showToast('전체 내용을 불러오지 못했어요. 네트워크를 확인 후 다시 열어주세요');
+        }
       }
     } finally {
       if (inFlightNoteId === noteId) {
@@ -714,7 +757,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const btnCopyDetail = $('btn-copy-detail');
   if (btnCopyDetail) {
     btnCopyDetail.onclick = async () => {
-      const note = appState.currentNote;
+      const note = await ensureFullCurrentNote();
       if (!note) return;
 
       const title = (note.title || '').trim();
@@ -782,7 +825,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const btnPinDetail = $('btn-pin-detail');
   if (btnPinDetail) {
     btnPinDetail.onclick = async () => {
-      const note = appState.currentNote;
+      const note = await ensureFullCurrentNote();
       if (!note?.id) return;
       const oldNote = { ...note };
       const nextPinned = !note.pinned;
@@ -814,8 +857,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
   const btnEditDetail = $('btn-edit-detail');
   if (btnEditDetail) {
-    btnEditDetail.onclick = () => {
-      if (appState.currentNote) deps.openEditModal(appState.currentNote);
+    btnEditDetail.onclick = async () => {
+      const note = await ensureFullCurrentNote();
+      if (note) deps.openEditModal(note);
     };
   }
 
@@ -839,7 +883,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (!id || delConfirm.disabled) return;
       delConfirm.disabled = true;
       try {
-        const target = appState.currentNote?.id === id ? appState.currentNote : await getSingleNote(id);
+        const target =
+          !isCurrentNotePartial && appState.currentNote?.id === id
+            ? appState.currentNote
+            : await getSingleNote(id);
         if (!target) {
           showToast('이미 삭제된 메모예요');
         } else {
@@ -909,7 +956,16 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     clearDetailHistory: () => { detailHistoryStack = []; },
     setSavedSearchScrollY: (y) => { savedSearchScrollY = y; },
     getSavedSearchScrollY: () => savedSearchScrollY,
-    hasActiveListSubscription: () => Boolean(listUnsubscribe),
+    hasActiveListSubscription: () => Boolean(listUnsubscribe || appState.isAllNotesComplete),
     releaseDetailMemoryCache,
+    syncListFromAllNotesCache: (notes: NoteIndexItem[]) => {
+      if (!listCatId || listUnsubscribe) return;
+      listNotesCache = notes.filter(n => getNoteCategories(n).includes(listCatId!));
+      if (currentScreen() === 'list') {
+        renderList();
+      } else {
+        lastRenderedListSignature = '';
+      }
+    },
   };
 }
