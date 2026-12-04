@@ -204,7 +204,7 @@ export async function fetchImageBlobSafe(url: string): Promise<Blob> {
       mode: 'cors',
       cache: 'no-store',
       credentials: 'omit',
-      signal: makeSignal(15000)
+      signal: makeSignal(8000)
     });
     if (res.ok) {
       const b = await res.blob();
@@ -214,10 +214,10 @@ export async function fetchImageBlobSafe(url: string): Promise<Blob> {
     // 아래 폴백으로 진행
   }
 
-  // 2차: Firebase Storage URL인 경우 공식 SDK의 getBlob으로 조회
+  // 2차: Firebase Storage URL인 경우 공식 SDK의 getBlob으로 조회 (CORS 미설정 시 15초 멈춤 방지를 위해 4초 제한)
   if (isFirebaseStorageUrl(url)) {
     try {
-      const b = await withTimeout(getBlob(ref(storage, url)), 15000, 'Storage 이미지 다운로드 시간 초과');
+      const b = await withTimeout(getBlob(ref(storage, url)), 4000, 'Storage 이미지 다운로드 시간 초과');
       if (b.size > 0) return b;
     } catch {
       // 아래 폴백으로 진행
@@ -225,7 +225,7 @@ export async function fetchImageBlobSafe(url: string): Promise<Blob> {
   }
 
   // 3차: 오프라인 캐시 등 일반 fetch 시도
-  const fallbackRes = await fetch(url, { signal: makeSignal(12000) });
+  const fallbackRes = await fetch(url, { signal: makeSignal(5000) });
   if (!fallbackRes.ok) {
     throw new Error(`HTTP ${fallbackRes.status}`);
   }

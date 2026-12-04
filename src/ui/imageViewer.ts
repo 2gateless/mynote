@@ -113,6 +113,7 @@ function getImageMod() {
 const viewerBlobCache = new Map<string, Blob>();
 const viewerBlobInflight = new Map<string, Promise<Blob>>();
 const viewerPngCache = new Map<string, Blob>();
+const blobFetchFailedUrls = new Set<string>();
 const attachmentReadyUrls = new Set<string>();
 let isDownloadBusy = false;
 let isCopyBusy = false;
@@ -185,9 +186,15 @@ async function getOrFetchViewerBlob(url: string): Promise<Blob> {
 
   const p = (async () => {
     const imgMod = await getImageMod();
-    const blob = await imgMod.fetchImageBlobSafe(url);
-    rememberViewerBlob(url, blob);
-    return blob;
+    try {
+      const blob = await imgMod.fetchImageBlobSafe(url);
+      blobFetchFailedUrls.delete(url);
+      rememberViewerBlob(url, blob);
+      return blob;
+    } catch (err) {
+      blobFetchFailedUrls.add(url);
+      throw err;
+    }
   })();
 
   viewerBlobInflight.set(url, p);
@@ -200,8 +207,17 @@ async function getOrFetchViewerBlob(url: string): Promise<Blob> {
 
 function prefetchViewerAssetForSave(url: string) {
   if (!url) return;
-  if (!viewerBlobCache.has(url) && !viewerBlobInflight.has(url)) {
-    getOrFetchViewerBlob(url).catch(() => {});
+  if (!viewerBlobCache.has(url) && !viewerBlobInflight.has(url) && !blobFetchFailedUrls.has(url)) {
+    getOrFetchViewerBlob(url)
+      .then(blob => {
+        // 클립보드 복사 클릭 시 0ms 즉시 실행되도록 PNG 변환도 백그라운드에서 선행 준비
+        if (!viewerPngCache.has(url)) {
+          convertBlobToPngBlob(blob)
+            .then(png => rememberViewerPng(url, png))
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
   }
   // 모바일 Android PWA에서 직접 다운로드 시에도 인라인 열림 없이 즉시 파일로 저장되도록 메타데이터 선행 준비
   if (isAndroidDevice() && !attachmentReadyUrls.has(url)) {
@@ -316,9 +332,65 @@ async function getOrCreateViewerPngBlob(url: string): Promise<Blob> {
 }
 
 /**
+ * 이미지 바이너리(PNG)를 직접 가져올 수 없는 환경(예: Storage CORS 미설정)에서
+ * User Activation이 살아있는 상태로 즉시 HTML 이미지 + 링크를 클립보드에 복사합니다.
+ */
+async function copyFallbackHtmlOrUrl(url: string): Promise<boolean> {
+  const safeUrl = url.replace(/"/g, '&quot;');
+  if (
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.clipboard?.write) &&
+    typeof ClipboardItem !== 'undefined'
+  ) {
+    try {
+      const htmlBlob = new Blob([`<img src="${safeUrl}" alt="MyNote 이미지">`], { type: 'text/html' });
+      const textBlob = new Blob([url], { type: 'text/plain' });
+      await navigator.clipboard.write([
+        new ClipboardItem({ 'text/html': htmlBlob, 'text/plain': textBlob }),
+      ]);
+      showToast('이미지 링크가 복사되었어요 📋 (붙여넣기 가능)');
+      return true;
+    } catch {
+      // 아래 writeText 폴백으로 진행
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('이미지 링크가 복사되었어요 📋 (붙여넣기 가능)');
+      return true;
+    } catch {
+      // 아래 execCommand 폴백으로 진행
+    }
+  }
+
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = url;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, url.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (ok) {
+      showToast('이미지 링크가 복사되었어요 📋');
+      return true;
+    }
+  } catch {
+    // 최종 실패
+  }
+  return false;
+}
+
+/**
  * 현재 이미지를 시스템 클립보드에 PNG 이미지로 복사하여 카카오톡·문자·이메일 등 다른 앱에 바로 붙여넣을 수 있게 합니다.
- * - 모바일 User Activation 유지를 위해 ClipboardItem에 Promise를 동기적으로 즉시 전달합니다.
- * - 이미지 클립보드 쓰기가 차단된 구형 환경에서는 이미지 HTML/링크 복사로 안전하게 폴백합니다.
+ * - 선행 준비된 PNG 캐시가 있으면 0ms 즉시 복사하고, 없으면 Promise-in-ClipboardItem으로 User Activation을 유지합니다.
+ * - CORS 미설정 등으로 바이너리 조회가 이미 차단된 경우 대기 없이 즉시 HTML/링크 복사로 폴백합니다.
  */
 export async function copyImageToClipboard(url: string): Promise<boolean> {
   if (!url || isCopyBusy) return false;
@@ -333,49 +405,52 @@ export async function copyImageToClipboard(url: string): Promise<boolean> {
       Boolean(navigator.clipboard?.write) &&
       typeof ClipboardItem !== 'undefined';
 
-    if (hasClipboardWrite) {
-      // 1차: Promise 기반 ClipboardItem (iOS Safari / 모바일 Chrome에서 비동기 대기 중 User Activation 만료 방지)
-      try {
-        const pngPromise = getOrCreateViewerPngBlob(url);
-        await navigator.clipboard.write([
-          new ClipboardItem({ 'image/png': pngPromise }),
-        ]);
-        showToast('이미지가 복사되었어요! 다른 앱에 붙여넣기 하세요 📋');
-        return true;
-      } catch {
-        // 2차: Promise 미지원 브라우저용 — 완성된 PNG Blob으로 직접 클립보드 기록
+    // 프리페치에서 이미 CORS 등으로 바이너리 읽기가 실패한 URL이면 15초 빙빙 돌지 않고 즉시 폴백 실행
+    if (hasClipboardWrite && !blobFetchFailedUrls.has(url)) {
+      const readyPng = viewerPngCache.get(url);
+      if (readyPng) {
         try {
-          const pngBlob = await getOrCreateViewerPngBlob(url);
           await navigator.clipboard.write([
-            new ClipboardItem({ 'image/png': pngBlob }),
+            new ClipboardItem({ 'image/png': readyPng }),
           ]);
           showToast('이미지가 복사되었어요! 다른 앱에 붙여넣기 하세요 📋');
           return true;
         } catch {
-          // 3차 폴백으로 진행
+          // 아래 폴백으로 진행
+        }
+      } else {
+        // 1차: Promise 기반 ClipboardItem (iOS Safari / 모바일 Chrome User Activation 유지)
+        let pngBlobResult: Blob | null = null;
+        const pngPromise = getOrCreateViewerPngBlob(url).then(b => {
+          pngBlobResult = b;
+          return b;
+        });
+        try {
+          await navigator.clipboard.write([
+            new ClipboardItem({ 'image/png': pngPromise }),
+          ]);
+          showToast('이미지가 복사되었어요! 다른 앱에 붙여넣기 하세요 📋');
+          return true;
+        } catch {
+          // pngPromise 자체가 성공했는데 브라우저가 Promise-in-ClipboardItem만 미지원한 경우에만 완성 Blob 재시도
+          if (pngBlobResult) {
+            try {
+              await navigator.clipboard.write([
+                new ClipboardItem({ 'image/png': pngBlobResult }),
+              ]);
+              showToast('이미지가 복사되었어요! 다른 앱에 붙여넣기 하세요 📋');
+              return true;
+            } catch {
+              // 아래 링크 폴백으로 진행
+            }
+          }
         }
       }
     }
 
-    // 3차 폴백: 브라우저가 이미지 바이너리 클립보드를 지원/허용하지 않을 때 이미지 링크 복사
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(url);
-      showToast('이미지 링크가 복사되었어요 📋 (이 브라우저는 이미지 직접 복사를 제한합니다)');
-      return true;
-    }
+    const fallbackOk = await copyFallbackHtmlOrUrl(url);
+    if (fallbackOk) return true;
 
-    const ta = document.createElement('textarea');
-    ta.value = url;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    if (ok) {
-      showToast('이미지 링크가 복사되었어요 📋');
-      return true;
-    }
     showToast('복사에 실패했어요. 이미지를 길게 눌러 복사해 보세요');
     return false;
   } catch {
