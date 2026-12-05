@@ -8,13 +8,15 @@ service firebase.storage {
       return request.auth != null
         && request.auth.uid == userId
         && request.auth.token.email_verified == true
-        && request.auth.token.email in ['2gateless@gmail.com'];
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() in ['2gateless@gmail.com'];
     }
 
     function isValidImageUpload() {
       return request.resource != null
         && request.resource.size <= 15 * 1024 * 1024
-        && request.resource.contentType.matches('^image/(jpeg|png|webp|gif|heic|heif)$');
+        && request.resource.contentType.matches('image/.*')
+        && !request.resource.contentType.matches('.*svg.*');
     }
 
     match /notes/{userId}/{allPaths=**} {

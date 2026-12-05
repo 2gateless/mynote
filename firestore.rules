@@ -78,7 +78,8 @@ service cloud.firestore {
     function isAuthenticated() {
       return request.auth != null &&
              request.auth.token.email_verified == true &&
-             request.auth.token.email in ['2gateless@gmail.com'];
+             request.auth.token.email is string &&
+             request.auth.token.email.lower() in ['2gateless@gmail.com'];
     }
 
     // 경로 파라미터 userId가 현재 인증된 사용자 본인인지 확인
@@ -140,9 +141,14 @@ service cloud.firestore {
     // 도메인 데이터 검증 함수 (Domain Validators - create 및 update 공통 호출)
     // ===============================================================
 
+    // timestamp 또는 구버전 숫자(ms) 타임스탬프 호환 허용
+    function isValidTimeOrNull(val) {
+      return val == null || val is timestamp || val is number;
+    }
+
     // 1. notes/{noteId} 문서 스키마 및 크기 검증 (기존/레거시 부분 필드 호환 유지)
     function isValidNote(data) {
-      return data.keys().size() <= 30 &&
+      return data.keys().size() <= 40 &&
              hasRequiredFields(data, ['uid', 'title', 'category']) &&
              data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
              data.title is string && data.title.size() <= 200 &&
@@ -166,21 +172,21 @@ service cloud.firestore {
                (data.links is list && data.links.size() <= 500 &&
                 (data.links.size() == 0 || (data.links[0] is string && data.links[0].size() <= 250)))) &&
              (!('pinned' in data) || data.pinned == null || data.pinned is bool) &&
-             (!('pinnedAt' in data) || data.pinnedAt == null || data.pinnedAt is timestamp) &&
+             (!('pinnedAt' in data) || isValidTimeOrNull(data.pinnedAt)) &&
              (!('locked' in data) || data.locked == null || data.locked is bool) &&
              (!('embedding' in data) || data.embedding == null ||
-               (data.embedding is list && data.embedding.size() <= 768 &&
+               (data.embedding is list && data.embedding.size() <= 4096 &&
                 (data.embedding.size() == 0 || data.embedding[0] is number))) &&
-             (!('embeddingUpdatedAt' in data) || data.embeddingUpdatedAt == null || data.embeddingUpdatedAt is timestamp) &&
+             (!('embeddingUpdatedAt' in data) || isValidTimeOrNull(data.embeddingUpdatedAt)) &&
              (!('embeddingModel' in data) || data.embeddingModel == null ||
                (data.embeddingModel is string && data.embeddingModel.size() <= 100)) &&
-             (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp) &&
-             (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+             (!('createdAt' in data) || isValidTimeOrNull(data.createdAt)) &&
+             (!('updatedAt' in data) || isValidTimeOrNull(data.updatedAt));
     }
 
-    // 2. note_index/{indexDocId} 문서 스키마 및 크기 검증
+    // 2. note_index/{indexDocId} 문서 스키마 및 크기 검증 (구버전 잔여 필드 호환을 위해 keys().size() 상한 사용)
     function isValidNoteIndex(data) {
-      return hasOnlyAllowedFields(data, ['notes', 'shardCount', 'shardIndex', 'updatedAt']) &&
+      return data.keys().size() <= 10 &&
              (!('notes' in data) ||
                (data.notes is list && data.notes.size() <= 5000 &&
                 (data.notes.size() == 0 || data.notes[0] is map))) &&
@@ -188,7 +194,7 @@ service cloud.firestore {
                (data.shardCount is int && data.shardCount >= 0 && data.shardCount <= 1000)) &&
              (!('shardIndex' in data) ||
                (data.shardIndex is int && data.shardIndex >= 1 && data.shardIndex <= 1000)) &&
-             (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+             (!('updatedAt' in data) || isValidTimeOrNull(data.updatedAt));
     }
 
     // user_meta 내 암호화된 AI 설정 맵 구조 검증
@@ -216,8 +222,8 @@ service cloud.firestore {
                (data.pinHashVer is string && data.pinHashVer.size() <= 16)) &&
              (!('pinFailCount' in data) ||
                (data.pinFailCount is number && data.pinFailCount >= 0 && data.pinFailCount <= 1000)) &&
-             (!('pinLockoutUntil' in data) || data.pinLockoutUntil == null || data.pinLockoutUntil is timestamp) &&
-             (!('lastSecurityAlertAt' in data) || data.lastSecurityAlertAt == null || data.lastSecurityAlertAt is timestamp) &&
+             (!('pinLockoutUntil' in data) || isValidTimeOrNull(data.pinLockoutUntil)) &&
+             (!('lastSecurityAlertAt' in data) || isValidTimeOrNull(data.lastSecurityAlertAt)) &&
              (!('geminiApiKey' in data) || data.geminiApiKey == null ||
                (data.geminiApiKey is string && data.geminiApiKey.size() <= 512)) &&
              (!('aiProxyUrl' in data) || data.aiProxyUrl == null ||
@@ -272,16 +278,21 @@ service cloud.firestore {
     }
 
     // 24시간 PIN 잠금이 활성화된 동안 클라이언트가 임의로 잠금을 해제하거나 실패 횟수를 낮추지 못하도록 검증
+    // (일반 메모 저장 시 categoryCount/totalNotesCount만 업데이트하는 경우에는 PIN 규칙 평가 없이 즉시 통과)
     function isPinLockoutRespected() {
       return resource == null ||
+             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pinLockoutUntil', 'pinFailCount']) ||
              !('pinLockoutUntil' in resource.data) ||
              resource.data.pinLockoutUntil == null ||
+             !(resource.data.pinLockoutUntil is timestamp) ||
              resource.data.pinLockoutUntil <= request.time ||
              (('pinLockoutUntil' in request.resource.data) &&
               request.resource.data.pinLockoutUntil is timestamp &&
               request.resource.data.pinLockoutUntil >= resource.data.pinLockoutUntil &&
               (!('pinFailCount' in resource.data) ||
+               !(resource.data.pinFailCount is number) ||
                (('pinFailCount' in request.resource.data) &&
+                request.resource.data.pinFailCount is number &&
                 request.resource.data.pinFailCount >= resource.data.pinFailCount)));
     }
 

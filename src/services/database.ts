@@ -212,7 +212,7 @@ async function readCategoryShardsInTx(
   uid: string,
   categories: string[]
 ): Promise<Map<string, CategoryShardState>> {
-  const uniqueCats = Array.from(new Set(categories.filter(Boolean)));
+  const uniqueCats = Array.from(new Set(categories.filter(c => Boolean(c) && c in CATEGORIES)));
   const primarySnaps = await Promise.all(uniqueCats.map(c => t.get(catIndexRef(uid, c, 0))));
 
   const overflowTasks: Array<{ cat: string; shardIdx: number; promise: Promise<any> }> = [];
@@ -275,8 +275,7 @@ function writeCategoryShardsInTx(
 
   t.set(
     catIndexRef(uid, category, 0),
-    { notes: shards[0], shardCount: nextShardCount },
-    { merge: true }
+    { notes: shards[0], shardCount: nextShardCount }
   );
 
   for (let s = 1; s < nextShardCount; s++) {
@@ -344,7 +343,8 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
   const uid = requireUid();
   const cats = getNoteCategories(noteData);
   const primaryCat = cats[0] || noteData.category || '';
-  const targetCats = cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []);
+  const targetCats = (cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []))
+    .filter(c => c in CATEGORIES);
   const noteRef = doc(collection(db, 'notes'));
   const nowTs = Timestamp.now();
   const fullData = {
@@ -420,7 +420,7 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
     };
     const merged = { ...baseOld, ...data };
     finalMerged = merged;
-    const allCats = Array.from(new Set([...oldCats, ...newCats]));
+    const allCats = Array.from(new Set([...oldCats, ...newCats])).filter(c => c in CATEGORIES);
 
     // 2) 모든 관련 카테고리 샤드 선행 조회 (모든 읽기를 쓰기 이전에 완료)
     const shardStates = await readCategoryShardsInTx(t, uid, allCats);
@@ -551,7 +551,8 @@ export async function deleteNoteWithIndex(noteId: string, oldNote: Partial<Note>
   await runTransaction(db, async (t) => {
     const noteSnap = await t.get(noteRef);
     const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : {};
-    const allOldCats = Array.from(new Set([...getNoteCategories(oldNote), ...getNoteCategories(serverOld)]));
+    const allOldCats = Array.from(new Set([...getNoteCategories(oldNote), ...getNoteCategories(serverOld)]))
+      .filter(c => c in CATEGORIES);
     const shardStates = await readCategoryShardsInTx(t, uid, allOldCats);
 
     if (noteSnap.exists()) {

@@ -1771,7 +1771,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         closeModal(true);
       }
     } catch (e: any) {
-      showToast('저장 실패: ' + e.message);
+      console.error('메모 저장 실패:', e);
+      const msg = String(e?.message || '알 수 없는 오류');
+      if (e?.code === 'permission-denied' || /Missing or insufficient permissions/i.test(msg)) {
+        showToast('저장 실패: 권한/보안 규칙 오류 — 규칙 배포 또는 재로그인을 확인해주세요');
+      } else {
+        showToast('저장 실패: ' + msg);
+      }
     } finally {
       isSaving = false;
       if (btn) {
