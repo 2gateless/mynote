@@ -17,6 +17,7 @@ import { showToast } from '../utils/toast';
 import { openPinModal, syncPinFromUserMeta, getStoredLockPin } from './pinModal';
 import { Note, NoteIndexItem } from '../types';
 import { $, insertAtCursor, openDialog, closeDialog, isDialogOpen } from './dom';
+import { createBodyInsertStateController, LiveBodySelectionInput } from './bodyInsertState';
 
 export const NOTE_DRAFT_KEY = 'mynote_new_note_draft_v1';
 export const NOTE_EDIT_DRAFT_PREFIX = 'mynote_edit_draft_v1_';
@@ -87,8 +88,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   let activeNoteLinkIndex = -1;
   let visibleNoteLinkTitles: string[] = [];
   let suppressFocusRestoreUntil = 0;
-  let lastKnownBodySelection = { start: 0, end: 0, scrollTop: 0 };
-  let hasKnownBodySelection = false;
+  const bodyInsertState = createBodyInsertStateController();
   let savedNoteLinkPosition: {
     modalScrollTop: number;
     textareaScrollTop: number;
@@ -101,7 +101,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   let sessionUploadedInlineImages: { url: string; path: string }[] = [];
   let activeImageUploadCount = 0; // 연속 붙여넣기/업로드 시 버튼 상태 경합 방지 카운터
   let imagePastePlaceholderSeq = 0;
-  let pendingPickerInsertRange: { start: number; end: number } | null = null;
   let galleryPickNeedsCrop = false;
   let isAwaitingExternalPicker = false;
   const IMG_UPLOAD_PLACEHOLDER_RE = /\n?!\[이미지 업로드 중\.\.\. #\d+\]\(\)\n?/g;
@@ -468,27 +467,82 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
   });
 
-  // 본문(#note-body) 커서/스크롤 위치는 타이핑·터치 스크롤 핫패스(input/keyup/touchmove)에서는 조회하지 않고,
-  // 명시적 클릭·컨텍스트 메뉴·포커스 이탈(blur) 시점에만 정수 인덱스를 가볍게 기록합니다.
-  const syncBodySelectionSnapshot = () => {
-    if (!noteBodyEl) return;
-    lastKnownBodySelection = {
-      start: noteBodyEl.selectionStart ?? 0,
-      end: noteBodyEl.selectionEnd ?? 0,
-      scrollTop: noteBodyEl.scrollTop
+  // 본문(#note-body) 커서 위치는 실제 본문에 포커스가 있고 서브 모달이 닫혀 있을 때만 기록합니다.
+  // 주의: blur 이벤트에서는 모바일 키보드 닫힘·하위 <dialog> inert 전환 시 selectionStart가 0으로 리셋되어
+  // 기존 커서 위치를 최상단(0)으로 오염시키므로 절대 blur에서 스냅샷을 덮어쓰지 않습니다.
+  const getLiveBodySelection = (includeScrollTop = false): LiveBodySelectionInput | null => {
+    if (!noteBodyEl) return null;
+    return {
+      start: noteBodyEl.selectionStart,
+      end: noteBodyEl.selectionEnd,
+      scrollTop: includeScrollTop ? noteBodyEl.scrollTop : undefined,
+      isBodyFocused: document.activeElement === noteBodyEl,
+      isSubDialogOpen: isAnySubDialogOpen(),
     };
-    hasKnownBodySelection = true;
   };
+
+  const syncBodySelectionSnapshot = (includeScrollTop = false) => {
+    if (!noteBodyEl) return;
+    bodyInsertState.recordLiveSelection({
+      start: noteBodyEl.selectionStart,
+      end: noteBodyEl.selectionEnd,
+      scrollTop: includeScrollTop ? noteBodyEl.scrollTop : undefined,
+      isBodyFocused: document.activeElement === noteBodyEl,
+      isSubDialogOpen: isAnySubDialogOpen(),
+    });
+  };
+
+  let bodyPointerUpRafId = 0;
   if (noteBodyEl) {
-    noteBodyEl.addEventListener('blur', syncBodySelectionSnapshot, { passive: true });
-    noteBodyEl.addEventListener('click', syncBodySelectionSnapshot, { passive: true });
-    noteBodyEl.addEventListener('pointerup', syncBodySelectionSnapshot, { passive: true });
-    noteBodyEl.addEventListener('select', syncBodySelectionSnapshot, { passive: true });
-    noteBodyEl.addEventListener('keyup', (e: KeyboardEvent) => {
-      if (!e.isComposing && e.keyCode !== 229) syncBodySelectionSnapshot();
-    }, { passive: true });
-    noteBodyEl.addEventListener('contextmenu', syncBodySelectionSnapshot, { passive: true });
+    noteBodyEl.addEventListener(
+      'pointerdown',
+      () => {
+        bodyInsertState.onBodyUserInteractionStart();
+      },
+      { passive: true }
+    );
+    noteBodyEl.addEventListener(
+      'keydown',
+      () => {
+        bodyInsertState.onBodyUserInteractionStart();
+      },
+      { passive: true }
+    );
+    noteBodyEl.addEventListener('click', () => syncBodySelectionSnapshot(true), { passive: true });
+    noteBodyEl.addEventListener(
+      'pointerup',
+      () => {
+        syncBodySelectionSnapshot(true);
+        // 모바일 터치 직후 브라우저가 다음 프레임에 커서 배치를 확정하는 경우까지 누락 없이 반영
+        if (bodyPointerUpRafId) cancelAnimationFrame(bodyPointerUpRafId);
+        bodyPointerUpRafId = requestAnimationFrame(() => {
+          bodyPointerUpRafId = 0;
+          syncBodySelectionSnapshot(true);
+        });
+      },
+      { passive: true }
+    );
+    noteBodyEl.addEventListener('select', () => syncBodySelectionSnapshot(false), { passive: true });
+    noteBodyEl.addEventListener('input', () => syncBodySelectionSnapshot(false), { passive: true });
+    noteBodyEl.addEventListener(
+      'keyup',
+      (e: KeyboardEvent) => {
+        if (!e.isComposing && e.keyCode !== 229) syncBodySelectionSnapshot(false);
+      },
+      { passive: true }
+    );
+    noteBodyEl.addEventListener('contextmenu', () => syncBodySelectionSnapshot(true), { passive: true });
   }
+
+  // 모바일 물방울 커서 핸들 드래그 및 터치 커서 이동 시 레이아웃 리플로우 없이 정수 인덱스만 동기화
+  document.addEventListener(
+    'selectionchange',
+    () => {
+      if (!noteBodyEl || document.activeElement !== noteBodyEl || isAnySubDialogOpen()) return;
+      syncBodySelectionSnapshot(false);
+    },
+    { passive: true }
+  );
 
   // 미러 엘리먼트를 사용해 textarea 내 특정 문자 인덱스의 정확한 픽셀 Y좌표·줄 높이를 측정
   let caretMirrorEl: HTMLDivElement | null = null;
@@ -591,15 +645,17 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       ? activeId
       : lastFocusedFieldId;
     const isBodyActive = document.activeElement === noteBodyEl;
+    const knownSnap = bodyInsertState.getSnapshot();
+    const hasKnown = bodyInsertState.hasSelection();
     const selStart = noteBodyEl
       ? (isBodyActive
           ? (noteBodyEl.selectionStart ?? 0)
-          : (hasKnownBodySelection ? lastKnownBodySelection.start : (noteBodyEl.selectionStart ?? 0)))
+          : (hasKnown ? knownSnap.start : (noteBodyEl.selectionStart ?? 0)))
       : 0;
     const selEnd = noteBodyEl
       ? (isBodyActive
           ? (noteBodyEl.selectionEnd ?? selStart)
-          : (hasKnownBodySelection ? lastKnownBodySelection.end : (noteBodyEl.selectionEnd ?? selStart)))
+          : (hasKnown ? knownSnap.end : (noteBodyEl.selectionEnd ?? selStart)))
       : 0;
     savedEditCursor = {
       modalScrollTop: modalBox ? modalBox.scrollTop : 0,
@@ -703,6 +759,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           const s = Math.min(snapshot.selectionStart, len);
           const e = Math.min(snapshot.selectionEnd, len);
           noteBodyEl.setSelectionRange(s, e);
+          bodyInsertState.setExplicitSelection({
+            start: s,
+            end: e,
+            scrollTop: noteBodyEl.scrollTop,
+          });
           if (modalBox) {
             scrollTextareaCaretIntoView(modalBox, noteBodyEl, e, {
               modalScrollTop: snapshot.modalScrollTop,
@@ -730,12 +791,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   window.addEventListener('focus', () => {
     if (isAwaitingExternalPicker) {
-      // 외부 파일/카메라 피커를 취소하고 돌아왔을 때 onchange 미발생으로 플래그가 60초 남는 현상 해소
+      // 외부 파일/카메라 피커를 취소하고 돌아왔을 때 onchange 미발생으로 포커스 복원 억제 플래그가 남는 현상 해소
       setTimeout(() => {
         if (isAwaitingExternalPicker && activeImageUploadCount === 0 && !isDialogOpen('img-crop-modal')) {
           clearAwaitingExternalPicker();
         }
-      }, 700);
+      }, 1500);
     }
     if (savedEditCursor) {
       restoreModalEditPosition();
@@ -898,8 +959,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   function showNoteModalOverlay(focusTitle = false) {
     // 편집 진입 즉시 검색용 전체 본문/벡터 인메모리 캐시를 해제하여 모바일 가용 RAM 최대 확보
     deps.onEditorOpened?.();
-    hasKnownBodySelection = false;
-    lastKnownBodySelection = { start: 0, end: 0, scrollTop: 0 };
+    bodyInsertState.resetSession();
     const modalEl = $('note-modal');
     const modalBox = modalEl?.querySelector('.modal') as HTMLElement | null;
     if (!focusTitle && modalBox && !modalBox.hasAttribute('tabindex')) {
@@ -924,6 +984,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       cancelAnimationFrame(vvRafId);
       vvRafId = 0;
     }
+    if (bodyPointerUpRafId) {
+      cancelAnimationFrame(bodyPointerUpRafId);
+      bodyPointerUpRafId = 0;
+    }
     clearFocusVisibilityTimers();
     if (restoreCursorTimer) {
       clearTimeout(restoreCursorTimer);
@@ -932,8 +996,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     initialNoteFormSnapshot = null;
     savedEditCursor = null;
     savedNoteLinkPosition = null;
-    pendingPickerInsertRange = null;
-    hasKnownBodySelection = false;
+    bodyInsertState.resetSession();
     lastFocusedFieldId = null;
     clearAwaitingExternalPicker();
     galleryPickNeedsCrop = false;
@@ -1178,12 +1241,17 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const modalBox = overlay?.querySelector('.modal') as HTMLElement | null;
     if (!noteBodyEl) return;
     const isBodyActive = document.activeElement === noteBodyEl;
+    if (isBodyActive) {
+      syncBodySelectionSnapshot(true);
+    }
+    const knownSnap = bodyInsertState.getSnapshot();
+    const hasKnown = bodyInsertState.hasSelection();
     const selStart = isBodyActive
       ? (noteBodyEl.selectionStart ?? noteBodyEl.value.length)
-      : (hasKnownBodySelection ? lastKnownBodySelection.start : (noteBodyEl.selectionStart ?? noteBodyEl.value.length));
+      : (hasKnown ? knownSnap.start : noteBodyEl.value.length);
     const selEnd = isBodyActive
       ? (noteBodyEl.selectionEnd ?? noteBodyEl.value.length)
-      : (hasKnownBodySelection ? lastKnownBodySelection.end : (noteBodyEl.selectionEnd ?? noteBodyEl.value.length));
+      : (hasKnown ? knownSnap.end : noteBodyEl.value.length);
     savedNoteLinkPosition = {
       modalScrollTop: modalBox ? modalBox.scrollTop : 0,
       textareaScrollTop: noteBodyEl.scrollTop,
@@ -1221,12 +1289,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           pos ? { modalScrollTop: pos.modalScrollTop, textareaScrollTop: pos.textareaScrollTop } : null
         );
       }
-      lastKnownBodySelection = {
+      bodyInsertState.setExplicitSelection({
         start: targetStart,
         end: targetEnd,
         scrollTop: noteBodyEl.scrollTop
-      };
-      hasKnownBodySelection = true;
+      });
     } catch {}
 
     // 모바일 가상 키보드 레이아웃 전환이 뒤늦게 완료될 때 커서가 가려진 경우에만 조용히 보정 (이미 보이면 0px 이동)
@@ -1299,23 +1366,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     explicitRange?: { start: number; end: number } | null
   ): { start: number; end: number } {
     if (!noteBodyEl) return { start: 0, end: 0 };
-    const len = noteBodyEl.value.length;
-    if (explicitRange) {
-      const s = Math.max(0, Math.min(explicitRange.start, len));
-      const e = Math.max(s, Math.min(explicitRange.end, len));
-      return { start: s, end: e };
-    }
-    if (document.activeElement === noteBodyEl) {
-      const s = Math.max(0, Math.min(noteBodyEl.selectionStart ?? len, len));
-      const e = Math.max(s, Math.min(noteBodyEl.selectionEnd ?? s, len));
-      return { start: s, end: e };
-    }
-    if (hasKnownBodySelection) {
-      const s = Math.max(0, Math.min(lastKnownBodySelection.start, len));
-      const e = Math.max(s, Math.min(lastKnownBodySelection.end, len));
-      return { start: s, end: e };
-    }
-    return { start: len, end: len };
+    return bodyInsertState.resolveInsertRange({
+      bodyLength: noteBodyEl.value.length,
+      explicitRange,
+      liveSelection: getLiveBodySelection(false),
+    });
   }
 
   function insertImageUploadPlaceholder(
@@ -1330,12 +1385,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       preventScroll: true
     });
     const nextCaret = target.start + placeholder.length;
-    lastKnownBodySelection = {
+    bodyInsertState.setExplicitSelection({
       start: nextCaret,
       end: nextCaret,
       scrollTop: noteBodyEl.scrollTop
-    };
-    hasKnownBodySelection = true;
+    });
     const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
     if (modalBox) {
       scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextCaret);
@@ -1351,12 +1405,14 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     const tokenEnd = idx + tokenText.length;
     const isFocused = document.activeElement === noteBodyEl;
+    const knownSnap = bodyInsertState.getSnapshot();
+    const hasKnown = bodyInsertState.hasSelection();
     const prevStart = isFocused
       ? (noteBodyEl.selectionStart ?? tokenEnd)
-      : (hasKnownBodySelection ? lastKnownBodySelection.start : tokenEnd);
+      : (hasKnown ? knownSnap.start : tokenEnd);
     const prevEnd = isFocused
       ? (noteBodyEl.selectionEnd ?? prevStart)
-      : (hasKnownBodySelection ? lastKnownBodySelection.end : prevStart);
+      : (hasKnown ? knownSnap.end : prevStart);
     const prevScrollTop = noteBodyEl.scrollTop;
 
     noteBodyEl.value = val.slice(0, idx) + replacement + val.slice(tokenEnd);
@@ -1375,12 +1431,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         noteBodyEl.setSelectionRange(nextStart, nextEnd);
       } catch {}
     }
-    lastKnownBodySelection = {
+    bodyInsertState.setExplicitSelection({
       start: nextStart,
       end: nextEnd,
       scrollTop: noteBodyEl.scrollTop
-    };
-    hasKnownBodySelection = true;
+    });
     return true;
   }
 
@@ -1410,8 +1465,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         const target = resolveBodyInsertRange(explicitRange);
         insertAtCursor(noteBodyEl, md, { start: target.start, end: target.end, preventScroll: true });
         const nextCaret = target.start + md.length;
-        lastKnownBodySelection = { start: nextCaret, end: nextCaret, scrollTop: noteBodyEl.scrollTop };
-        hasKnownBodySelection = true;
+        bodyInsertState.setExplicitSelection({
+          start: nextCaret,
+          end: nextCaret,
+          scrollTop: noteBodyEl.scrollTop
+        });
         const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
         if (modalBox) {
           scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextCaret);
@@ -1799,7 +1857,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   const noteLinkBtn = $('note-link-btn');
   if (noteLinkBtn) {
-    // 버튼 클릭으로 #note-body 포커스가 풀리기 전에 커서/스크롤 위치를 선캡처하고 키보드 깜빡임 방지
+    // 버튼 터치/클릭으로 #note-body 포커스가 풀리기 전에 커서/스크롤 위치를 선캡처하고 키보드 깜빡임 방지
+    noteLinkBtn.addEventListener('touchstart', () => captureNoteBodyPositionForLink(), { passive: true });
     noteLinkBtn.addEventListener('pointerdown', () => captureNoteBodyPositionForLink(), { passive: true });
     noteLinkBtn.addEventListener('mousedown', e => e.preventDefault());
     noteLinkBtn.onclick = () => openNoteLinkModal();
@@ -2050,9 +2109,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   async function handlePickedImageFile(file: File, prefix: string, openCropEditor: boolean) {
     const token = modalSessionToken;
-    const targetRange = pendingPickerInsertRange;
-    pendingPickerInsertRange = null;
-    isAwaitingExternalPicker = false;
+    const targetRange = bodyInsertState.consumeRangeForPickedFile(
+      noteBodyEl ? noteBodyEl.value.length : 0
+    );
+    clearAwaitingExternalPicker();
     suppressFocusRestoreUntil = Date.now() + 500;
     savedEditCursor = null;
 
@@ -2068,13 +2128,18 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
         return;
       }
-      // 취소 시 업로드하지 않고 즉시 메모 편집 화면으로 복귀
+      // 취소 시 업로드하지 않고 즉시 메모 편집 화면의 원래 커서 위치로 복귀
       if (!editedBlob || token !== modalSessionToken) {
-        if (noteBodyEl && (targetRange || hasKnownBodySelection)) {
+        if (noteBodyEl) {
           try {
             noteBodyEl.focus({ preventScroll: true });
             const resolved = resolveBodyInsertRange(targetRange);
             noteBodyEl.setSelectionRange(resolved.start, resolved.end);
+            bodyInsertState.setExplicitSelection({
+              start: resolved.start,
+              end: resolved.end,
+              scrollTop: noteBodyEl.scrollTop,
+            });
           } catch {}
         }
         return;
@@ -2120,23 +2185,29 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   if (inlineImgBtn) {
-    inlineImgBtn.addEventListener('pointerdown', () => {
-      if (noteBodyEl && document.activeElement === noteBodyEl) {
-        syncBodySelectionSnapshot();
-      }
-      pendingPickerInsertRange = resolveBodyInsertRange();
-    }, { passive: true });
+    const armBodyRangeBeforeBlur = () => {
+      bodyInsertState.armImageInsertTrigger({
+        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+        liveSelection: getLiveBodySelection(true),
+      });
+    };
+    inlineImgBtn.addEventListener('touchstart', armBodyRangeBeforeBlur, { passive: true });
+    inlineImgBtn.addEventListener('pointerdown', armBodyRangeBeforeBlur, { passive: true });
     inlineImgBtn.addEventListener('mousedown', e => e.preventDefault());
     inlineImgBtn.onclick = () => {
-      if (!pendingPickerInsertRange) {
-        pendingPickerInsertRange = resolveBodyInsertRange();
-      }
+      const fallbackParams = {
+        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+        liveSelection: getLiveBodySelection(false),
+      };
       if (imgSourceModal) {
+        bodyInsertState.openSourceSheet(fallbackParams);
         suppressFocusRestoreUntil = Date.now() + 450;
         savedEditCursor = null;
         openDialog(imgSourceModal);
       } else {
+        bodyInsertState.chooseExternalPicker(fallbackParams);
         galleryPickNeedsCrop = false;
+        markAwaitingExternalPicker();
         inlineImgInput?.click();
       }
     };
@@ -2147,12 +2218,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const btnImgSourceGalleryCrop = $('btn-img-source-gallery-crop');
   const btnImgSourceCancel = $('btn-img-source-cancel');
 
-  let launchingExternalPicker = false;
   if (btnImgSourceCamera) {
     btnImgSourceCamera.onclick = () => {
-      launchingExternalPicker = true;
+      // <dialog>.close()의 비동기 close 이벤트가 예약 범위를 지우지 않도록 반드시 closeDialog 전에 상태 전이
+      bodyInsertState.chooseExternalPicker({
+        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+      });
       closeDialog(imgSourceModal);
-      launchingExternalPicker = false;
       markAwaitingExternalPicker();
       if (cameraImgInput) {
         cameraImgInput.value = '';
@@ -2163,9 +2235,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   if (btnImgSourceGallery) {
     btnImgSourceGallery.onclick = () => {
-      launchingExternalPicker = true;
+      bodyInsertState.chooseExternalPicker({
+        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+      });
       closeDialog(imgSourceModal);
-      launchingExternalPicker = false;
       galleryPickNeedsCrop = false;
       markAwaitingExternalPicker();
       if (inlineImgInput) {
@@ -2177,9 +2250,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   if (btnImgSourceGalleryCrop) {
     btnImgSourceGalleryCrop.onclick = () => {
-      launchingExternalPicker = true;
+      bodyInsertState.chooseExternalPicker({
+        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+      });
       closeDialog(imgSourceModal);
-      launchingExternalPicker = false;
       galleryPickNeedsCrop = true;
       markAwaitingExternalPicker();
       if (inlineImgInput) {
@@ -2191,7 +2265,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   if (btnImgSourceCancel) {
     btnImgSourceCancel.onclick = () => {
-      pendingPickerInsertRange = null;
+      bodyInsertState.onSourceSheetClosed();
       closeDialog(imgSourceModal);
     };
   }
@@ -2199,21 +2273,21 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   if (imgSourceModal) {
     imgSourceModal.addEventListener('click', e => {
       if ((e.target as HTMLElement).id === 'img-source-modal') {
-        pendingPickerInsertRange = null;
+        bodyInsertState.onSourceSheetClosed();
         closeDialog(imgSourceModal);
       }
     });
     imgSourceModal.addEventListener('close', () => {
-      if (!launchingExternalPicker) {
-        pendingPickerInsertRange = null;
-      }
+      // chooseExternalPicker()가 먼저 호출된 경우('awaiting-os-picker')에는 예약된 커서 위치를 그대로 보존하고,
+      // 취소·배경 클릭·Esc 등으로 시트만 닫힌 경우('sheet-open')에만 예약 범위를 정리합니다.
+      bodyInsertState.onSourceSheetClosed();
     });
   }
 
   if (cameraImgInput) {
     cameraImgInput.addEventListener('cancel', () => {
       clearAwaitingExternalPicker();
-      pendingPickerInsertRange = null;
+      bodyInsertState.cancelExternalPicker();
     });
     cameraImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
@@ -2221,7 +2295,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       cameraImgInput.value = '';
       if (!file) {
         clearAwaitingExternalPicker();
-        pendingPickerInsertRange = null;
+        bodyInsertState.cancelExternalPicker();
         return;
       }
       await handlePickedImageFile(file, 'camera', true);
@@ -2232,7 +2306,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     inlineImgInput.addEventListener('cancel', () => {
       clearAwaitingExternalPicker();
       galleryPickNeedsCrop = false;
-      pendingPickerInsertRange = null;
+      bodyInsertState.cancelExternalPicker();
     });
     inlineImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
@@ -2242,7 +2316,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       inlineImgInput.value = '';
       if (!file) {
         clearAwaitingExternalPicker();
-        pendingPickerInsertRange = null;
+        bodyInsertState.cancelExternalPicker();
         return;
       }
       await handlePickedImageFile(file, 'inline', shouldCrop);
@@ -2332,17 +2406,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   const voiceBtn = $('voice-btn');
   if (voiceBtn) {
-    // 음성 버튼 클릭 시 본문(#note-body) 포커스 해제 전 커서 위치를 보존
-    voiceBtn.addEventListener('pointerdown', () => {
+    // 음성 버튼 터치/클릭 시 본문(#note-body) 포커스 해제 전 커서 위치를 보존
+    const syncBodyBeforeVoice = () => {
       if (noteBodyEl && document.activeElement === noteBodyEl) {
-        lastKnownBodySelection = {
-          start: noteBodyEl.selectionStart ?? noteBodyEl.value.length,
-          end: noteBodyEl.selectionEnd ?? noteBodyEl.value.length,
-          scrollTop: noteBodyEl.scrollTop
-        };
-        hasKnownBodySelection = true;
+        syncBodySelectionSnapshot(true);
       }
-    }, { passive: true });
+    };
+    voiceBtn.addEventListener('touchstart', syncBodyBeforeVoice, { passive: true });
+    voiceBtn.addEventListener('pointerdown', syncBodyBeforeVoice, { passive: true });
+    voiceBtn.addEventListener('mousedown', e => e.preventDefault());
 
     voiceBtn.onclick = () => {
       if (isRecording) { stopRecording(); return; }
@@ -2400,8 +2472,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         voiceSpanEnd = voiceSpanStart + spoken.length;
         lastInjectedSpoken = spoken;
         const caret = voiceSpanEnd;
-        lastKnownBodySelection = { start: caret, end: caret, scrollTop: bodyTa.scrollTop };
-        hasKnownBodySelection = true;
+        bodyInsertState.setExplicitSelection({
+          start: caret,
+          end: caret,
+          scrollTop: bodyTa.scrollTop
+        });
         try {
           if (document.activeElement === bodyTa) {
             bodyTa.setSelectionRange(caret, caret);
