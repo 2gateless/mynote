@@ -7,6 +7,7 @@
 
 import { $, openDialog, closeDialog, isDialogOpen } from './dom';
 import { showToast } from '../utils/toast';
+import { snapshotImageInputToBlob } from '../utils/imageFileReader';
 
 const MAX_WORK_DIM = 2400;
 const MAX_PREVIEW_DIM = 960;
@@ -49,9 +50,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Prom
   });
 }
 
-async function decodeToWorkingCanvas(file: File): Promise<HTMLCanvasElement> {
-  const rawBuffer = await withTimeout(file.arrayBuffer(), 10000, '사진을 읽는 중 시간이 초과되었습니다.');
-  const blob = new Blob([rawBuffer], { type: file.type || 'image/jpeg' });
+async function decodeToWorkingCanvas(input: File | Blob): Promise<HTMLCanvasElement> {
+  // 이미 스냅샷된 인메모리 Blob이면 중복 arrayBuffer 복사 없이 즉시 사용하고, File이면 안전하게 스냅샷 획득
+  const blob = await snapshotImageInputToBlob(input);
 
   let source: CanvasImageSource | null = null;
   let srcW = 0;
@@ -714,7 +715,7 @@ export function closeImageCropModalCancel() {
   }
 }
 
-export async function openImageCropModal(file: File): Promise<Blob | null> {
+export async function openImageCropModal(file: File | Blob): Promise<Blob | null> {
   ensureCropModalBindings();
   // 혹시 이전 세션 캔버스가 남아 있다면 먼저 안전하게 정리
   if (workCanvas || pendingResolve) {

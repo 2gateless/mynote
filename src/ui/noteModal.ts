@@ -13,6 +13,7 @@ import {
 } from '../services/database';
 import { escHtml, scoreKoreanTitleMatch, highlightKoreanTitleMatch } from '../utils/formatter';
 import { collectImagePaths } from '../utils/imagePaths';
+import { formatImageUploadError, snapshotImageInputToBlob } from '../utils/imageFileReader';
 import { showToast } from '../utils/toast';
 import { openPinModal, syncPinFromUserMeta, getStoredLockPin, requestVerifiedPin } from './pinModal';
 import { Note, NoteIndexItem } from '../types';
@@ -1491,14 +1492,14 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   async function uploadAndInsertImage(
-    file: File,
+    source: File | Blob,
     prefix: string,
     token: number,
     placeholderToken?: string | null,
     explicitRange?: { start: number; end: number } | null
   ): Promise<boolean> {
     const imgMod = await deps.getImage();
-    const blob = await imgMod.compressImage(file, 2560, 2560, 0.88);
+    const blob = await imgMod.compressImage(source, 2560, 2560, 0.88);
     return uploadBlobAndInsertImage(blob, prefix, token, placeholderToken, explicitRange);
   }
 
@@ -2120,7 +2121,16 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
   }
 
-  async function handlePickedImageFile(file: File, prefix: string, openCropEditor: boolean) {
+  async function processPickedFileFromInput(
+    inputEl: HTMLInputElement,
+    file: File,
+    prefix: string,
+    openCropEditor: boolean
+  ) {
+    // 핵심: input.value = '' 초기화나 동적 import 대기 전에 onchange의 동기 틱에서 즉시 파일 스트림 읽기를 시작하여
+    // Android content:// 임시 파일 권한 해제(NotReadableError)를 원천 방지합니다.
+    const safeBlobPromise = snapshotImageInputToBlob(file);
+
     const token = modalSessionToken;
     const targetRange = bodyInsertState.consumeRangeForPickedFile(
       noteBodyEl ? noteBodyEl.value.length : 0
@@ -2129,23 +2139,50 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     suppressFocusRestoreUntil = Date.now() + 500;
     savedEditCursor = null;
 
+    const placeholder = !openCropEditor ? insertImageUploadPlaceholder(targetRange) : null;
+    activeImageUploadCount++;
+    setInlineImgBtnUploading();
+
+    let safeBlob: Blob;
+    try {
+      safeBlob = await safeBlobPromise;
+    } catch (err: any) {
+      if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
+      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
+      if (token === modalSessionToken) {
+        resetInlineImgBtn();
+        showToast('업로드 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
+      }
+      return;
+    } finally {
+      // 파일 바이트가 인메모리 Blob으로 완전히 확보(또는 실패 확정)된 뒤에 input 값을 비워 동일 파일 재선택을 허용합니다.
+      inputEl.value = '';
+    }
+
     if (openCropEditor) {
+      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
+      if (token === modalSessionToken) {
+        resetInlineImgBtn();
+      } else {
+        return;
+      }
+
       let editedBlob: Blob | null = null;
       let wantOcrWithImage = false;
       try {
         const cropMod = await getCropModal();
         if (token !== modalSessionToken) return;
-        editedBlob = await cropMod.openImageCropModal(file);
+        editedBlob = await cropMod.openImageCropModal(safeBlob);
         wantOcrWithImage = cropMod.consumeLastCropOcrRequested();
       } catch (err: any) {
         if (token === modalSessionToken) {
-          showToast('사진 편집기 열기 실패: ' + (err?.message || '오류'));
+          showToast('사진 편집기 열기 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
         }
         return;
       }
       // 취소 시 업로드하지 않고 즉시 메모 편집 화면의 원래 커서 위치로 복귀
       if (!editedBlob || token !== modalSessionToken) {
-        if (noteBodyEl) {
+        if (noteBodyEl && token === modalSessionToken) {
           try {
             noteBodyEl.focus({ preventScroll: true });
             const resolved = resolveBodyInsertRange(targetRange);
@@ -2160,22 +2197,22 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         return;
       }
 
-      const placeholder = insertImageUploadPlaceholder(targetRange);
+      const cropPlaceholder = insertImageUploadPlaceholder(targetRange);
       activeImageUploadCount++;
       setInlineImgBtnUploading();
       try {
-        const inserted = await uploadBlobAndInsertImage(editedBlob, prefix, token, placeholder, targetRange);
+        const inserted = await uploadBlobAndInsertImage(editedBlob, prefix, token, cropPlaceholder, targetRange);
         if (inserted) {
           if (wantOcrWithImage) {
-            await runOcrAndInsertText(editedBlob, token);
+            await runOcrAndInsertText(editedBlob, token, undefined, true);
           } else {
             showToast('다듬은 사진이 본문에 삽입되었어요 📷');
           }
         }
       } catch (e: any) {
-        if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
+        if (cropPlaceholder) replaceTextTokenPreservingSelection(cropPlaceholder, '');
         if (token === modalSessionToken) {
-          showToast('업로드 실패: ' + (e?.message || '알 수 없는 오류'));
+          showToast('업로드 실패: ' + formatImageUploadError(e), { durationMs: 4200 });
         }
       } finally {
         activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
@@ -2186,16 +2223,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       return;
     }
 
-    const placeholder = insertImageUploadPlaceholder(targetRange);
-    activeImageUploadCount++;
-    setInlineImgBtnUploading();
     try {
-      const inserted = await uploadAndInsertImage(file, prefix, token, placeholder, targetRange);
+      const inserted = await uploadAndInsertImage(safeBlob, prefix, token, placeholder, targetRange);
       if (inserted) showToast('이미지가 본문에 삽입되었어요 🖼️');
     } catch (e: any) {
       if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
       if (token === modalSessionToken) {
-        showToast('업로드 실패: ' + (e?.message || '알 수 없는 오류'));
+        showToast('업로드 실패: ' + formatImageUploadError(e), { durationMs: 4200 });
       }
     } finally {
       activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
@@ -2283,7 +2317,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   async function runOcrAndInsertText(
     source: File | Blob,
     token: number,
-    explicitRange?: { start: number; end: number } | null
+    explicitRange?: { start: number; end: number } | null,
+    alreadyCompressed = false
   ) {
     const ai = await ensureAiReadyForAuthoring();
     if (!ai || token !== modalSessionToken) return;
@@ -2293,7 +2328,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     showToast('사진 속 글자를 AI로 추출하는 중... 📝');
     try {
       let blobToRead: Blob = source;
-      if (source instanceof File) {
+      if (!alreadyCompressed) {
         const imgMod = await deps.getImage();
         blobToRead = await imgMod.compressImage(source, 2200, 2200, 0.88);
       }
@@ -2312,7 +2347,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     } catch (e: any) {
       if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
       if (token === modalSessionToken) {
-        showToast('글자 추출 실패: ' + (e?.message || '오류'));
+        showToast('글자 추출 실패: ' + formatImageUploadError(e), { durationMs: 4200 });
       }
     } finally {
       activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
@@ -2416,13 +2451,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     cameraImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
       const file = files && files.length > 0 ? files[0] : null;
-      cameraImgInput.value = '';
       if (!file) {
+        cameraImgInput.value = '';
         clearAwaitingExternalPicker();
         bodyInsertState.cancelExternalPicker();
         return;
       }
-      await handlePickedImageFile(file, 'camera', true);
+      await processPickedFileFromInput(cameraImgInput, file, 'camera', true);
     };
   }
 
@@ -2437,13 +2472,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const file = files && files.length > 0 ? files[0] : null;
       const shouldCrop = galleryPickNeedsCrop;
       galleryPickNeedsCrop = false;
-      inlineImgInput.value = '';
       if (!file) {
+        inlineImgInput.value = '';
         clearAwaitingExternalPicker();
         bodyInsertState.cancelExternalPicker();
         return;
       }
-      await handlePickedImageFile(file, 'inline', shouldCrop);
+      await processPickedFileFromInput(inlineImgInput, file, 'inline', shouldCrop);
     };
   }
 
@@ -2455,12 +2490,14 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     ocrImgInput.onchange = async e => {
       const files = (e.target as HTMLInputElement).files;
       const file = files && files.length > 0 ? files[0] : null;
-      ocrImgInput.value = '';
       if (!file) {
+        ocrImgInput.value = '';
         clearAwaitingExternalPicker();
         bodyInsertState.cancelExternalPicker();
         return;
       }
+      // PIN 복호화 모달 등 비동기 대기 전에 동기 틱에서 먼저 파일 바이트를 스냅샷하고 완료 후 input.value 초기화
+      const safeBlobPromise = snapshotImageInputToBlob(file);
       const token = modalSessionToken;
       const targetRange = bodyInsertState.consumeRangeForPickedFile(
         noteBodyEl ? noteBodyEl.value.length : 0
@@ -2468,7 +2505,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       clearAwaitingExternalPicker();
       suppressFocusRestoreUntil = Date.now() + 500;
       savedEditCursor = null;
-      await runOcrAndInsertText(file, token, targetRange);
+
+      let safeBlob: Blob;
+      try {
+        safeBlob = await safeBlobPromise;
+      } catch (err: any) {
+        if (token === modalSessionToken) {
+          showToast('글자 추출 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
+        }
+        return;
+      } finally {
+        ocrImgInput.value = '';
+      }
+      await runOcrAndInsertText(safeBlob, token, targetRange, false);
     };
   }
 
@@ -2648,12 +2697,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     e.preventDefault();
     const token = modalSessionToken;
 
-    // 비동기 압축·업로드 대기 전에 붙여넣기 순간의 정확한 커서 위치에 표시자를 즉시 선삽입
+    // 비동기 압축·업로드 대기 전에 붙여넣기 순간의 정확한 커서 위치에 표시자를 선삽입하고,
+    // 첫 번째 이미지 업로드 동안 나머지 클립보드 File 핸들이 만료되지 않도록 동기 틱에서 모든 파일 읽기를 즉시 개시
     let currentRange = resolveBodyInsertRange();
-    const entries: { file: File; placeholder: string | null }[] = [];
+    const entries: { blobPromise: Promise<Blob>; placeholder: string | null }[] = [];
     for (const file of imageFiles) {
+      const blobPromise = snapshotImageInputToBlob(file);
+      blobPromise.catch(() => {});
       const placeholder = insertImageUploadPlaceholder(currentRange);
-      entries.push({ file, placeholder });
+      entries.push({ blobPromise, placeholder });
       if (noteBodyEl) {
         const nextPos = noteBodyEl.selectionEnd ?? noteBodyEl.value.length;
         currentRange = { start: nextPos, end: nextPos };
@@ -2665,14 +2717,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     showToast('붙여넣은 이미지 업로드 중... ⏳');
 
     let uploadedCount = 0;
-    for (const { file, placeholder } of entries) {
+    for (const { blobPromise, placeholder } of entries) {
       try {
-        const inserted = await uploadAndInsertImage(file, 'pasted', token, placeholder);
+        const safeBlob = await blobPromise;
+        const inserted = await uploadAndInsertImage(safeBlob, 'pasted', token, placeholder);
         if (inserted) uploadedCount++;
       } catch (err: any) {
         if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
         if (token === modalSessionToken) {
-          showToast('이미지 붙여넣기 실패: ' + (err?.message || '알 수 없는 오류'));
+          showToast('이미지 붙여넣기 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
         }
       } finally {
         activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);

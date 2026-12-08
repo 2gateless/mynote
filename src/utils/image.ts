@@ -1,6 +1,7 @@
 import { getStorage, ref, uploadString, uploadBytes, getDownloadURL, deleteObject, getBlob, updateMetadata } from 'firebase/storage';
 import { app, auth } from '../services/firebase';
 import { appState } from '../state';
+import { inferImageMimeType, snapshotImageInputToBlob } from './imageFileReader';
 
 const storage = getStorage(app);
 // 기본 재시도 제한 시간(2분)으로 인해 업로드 실패 시 UI가 멈추는 현상을 막기 위해 15초로 단축
@@ -62,29 +63,19 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number)
 }
 
 // 이미지 압축 (문서/텍스트 가독성을 위해 고해상도 2560px, 품질 0.88 기본 적용)
-export async function compressImage(file: File, maxW = 2560, maxH = 2560, quality = 0.88): Promise<Blob> {
-  const mimeType = file.type || 'image/jpeg';
-
-  const toSafeMemoryBlob = async (): Promise<Blob> => {
-    const rawBuffer = await withTimeout(file.arrayBuffer(), 10000, '이미지 파일을 읽는 중 시간이 초과되었습니다.');
-    return new Blob([rawBuffer], { type: mimeType });
-  };
+export async function compressImage(input: File | Blob, maxW = 2560, maxH = 2560, quality = 0.88): Promise<Blob> {
+  const mimeType = inferImageMimeType(input);
+  // OS 파일 핸들(Android content:// 등)이 비동기 디코딩·캔버스 인코딩 도중 만료되어
+  // 2차 읽기 시 NotReadableError가 발생하지 않도록 단일 인메모리 Blob만 사용합니다.
+  // (이미 스냅샷된 순수 Blob이 전달된 경우 추가 복사 없이 그대로 재사용됩니다.)
+  const safeBlob = await snapshotImageInputToBlob(input);
 
   // GIF는 애니메이션 보존을 위해 메모리 복사본을 그대로 업로드
   if (mimeType === 'image/gif') {
-    return toSafeMemoryBlob();
+    return safeBlob;
   }
 
-  // 고화소(12~50MP) 원본 전체를 무조건 ArrayBuffer로 선복사하지 않고 바로 디코딩을 우선 시도하여 피크 RAM 절반 절감
-  let fallbackSafeBlob: Blob | null = null;
-  let decoded: { source: CanvasImageSource; width: number; height: number; close: () => void };
-  try {
-    decoded = await decodeImage(file);
-  } catch {
-    fallbackSafeBlob = await toSafeMemoryBlob();
-    decoded = await decodeImage(fallbackSafeBlob);
-  }
-
+  const decoded = await decodeImage(safeBlob);
   let canvas: HTMLCanvasElement | null = null;
   try {
     let w = decoded.width;
@@ -93,8 +84,8 @@ export async function compressImage(file: File, maxW = 2560, maxH = 2560, qualit
 
     // 이미 충분히 작고(1.5MB 이하) 웹 친화적인 포맷이면 재인코딩 생략
     const webFriendly = mimeType === 'image/jpeg' || mimeType === 'image/png' || mimeType === 'image/webp';
-    if (!needsResize && webFriendly && file.size <= PASSTHROUGH_MAX_BYTES) {
-      return fallbackSafeBlob || (await toSafeMemoryBlob());
+    if (!needsResize && webFriendly && safeBlob.size <= PASSTHROUGH_MAX_BYTES) {
+      return safeBlob;
     }
 
     if (needsResize) {
@@ -107,7 +98,7 @@ export async function compressImage(file: File, maxW = 2560, maxH = 2560, qualit
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return fallbackSafeBlob || (await toSafeMemoryBlob());
+    if (!ctx) return safeBlob;
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(decoded.source, 0, 0, w, h);
@@ -124,9 +115,9 @@ export async function compressImage(file: File, maxW = 2560, maxH = 2560, qualit
       blob = await canvasToBlob(canvas, 'image/jpeg', quality);
     }
 
-    // 재인코딩 결과가 원본보다 크고 리사이즈도 필요 없었다면 메모리 복사본 사용
-    if (!needsResize && webFriendly && blob.size >= file.size) {
-      return fallbackSafeBlob || (await toSafeMemoryBlob());
+    // 재인코딩 결과가 원본보다 크고 리사이즈도 필요 없었다면 확보된 메모리 복사본 사용
+    if (!needsResize && webFriendly && blob.size >= safeBlob.size) {
+      return safeBlob;
     }
     return blob;
   } finally {
@@ -176,10 +167,11 @@ export async function uploadImageToStorage(data: Blob | string, fileName: string
     if (typeof data === 'string') {
       await uploadString(sRef, data, 'data_url', { contentDisposition });
     } else {
-      // Blob 대신 순수 메모리 바이트(Uint8Array)로 전달하여 XHR multipart Blob 스트림 멈춤 방지
-      const bytes = new Uint8Array(await data.arrayBuffer());
+      // 혹시 File이 직접 전달된 경우에도 안전하게 인메모리 Blob으로 확보 후 Uint8Array 전송
+      const safeData = await snapshotImageInputToBlob(data);
+      const bytes = new Uint8Array(await safeData.arrayBuffer());
       await uploadBytes(sRef, bytes, {
-        contentType: data.type || 'image/jpeg',
+        contentType: safeData.type || 'image/jpeg',
         contentDisposition
       });
     }
