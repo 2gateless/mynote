@@ -22,7 +22,8 @@ import {
   scoreKoreanTitleMatch,
   highlightKoreanTitleMatch,
   extractWikiLinks,
-  replaceRenamedWikiLinks
+  replaceRenamedWikiLinks,
+  toggleMarkdownTaskAtIndex
 } from '../src/utils/formatter';
 
 describe('formatter 유틸리티', () => {
@@ -111,5 +112,33 @@ describe('formatter 유틸리티', () => {
     expect(html).toContain('<img');
     expect(html).toContain('alt="참고 [[메모]]"');
     expect(html).not.toContain('<button');
+  });
+
+  it('toggleMarkdownTaskAtIndex 및 interactiveTasks는 코드 블록 내 체크박스를 건너뛰고 정확한 항목만 토글해야 한다', async () => {
+    const md = [
+      '```md',
+      '- [ ] 코드 블록 내부 예시',
+      '```',
+      '- [ ] 첫 번째 할 일',
+      '- [x] 두 번째 완료된 일',
+      '1. [ ] 번호형 할 일',
+    ].join('\n');
+
+    const html = await parseMarkdownBody(md, { interactiveTasks: true });
+    expect(html).toContain('data-task-idx="0"');
+    expect(html).toContain('data-task-idx="1"');
+    expect(html).toContain('data-task-idx="2"');
+    expect(html).not.toContain('data-task-idx="3"');
+
+    const firstToggled = toggleMarkdownTaskAtIndex(md, 0);
+    expect(firstToggled.changed).toBe(true);
+    expect(firstToggled.checked).toBe(true);
+    expect(firstToggled.body).toContain('- [ ] 코드 블록 내부 예시');
+    expect(firstToggled.body).toContain('- [x] 첫 번째 할 일');
+
+    const secondUnchecked = toggleMarkdownTaskAtIndex(firstToggled.body, 1, false);
+    expect(secondUnchecked.changed).toBe(true);
+    expect(secondUnchecked.checked).toBe(false);
+    expect(secondUnchecked.body).toContain('- [ ] 두 번째 완료된 일');
   });
 });

@@ -1,8 +1,35 @@
-// Toast 메시지 유틸리티 (Popover API Top Layer 지원 + 연속 호출 시 깜빡임 방지)
+// Toast 메시지 유틸리티 (Popover API Top Layer 지원 + 연속 호출 시 깜빡임 방지 + 실행 취소 액션 버튼 지원)
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let toastHideTimer: ReturnType<typeof setTimeout> | null = null;
 
-export function showToast(msg: string) {
+export interface ToastOptions {
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
+}
+
+export function hideToastImmediate() {
+  const t = document.getElementById('toast') as (HTMLElement & {
+    hidePopover?: () => void;
+  }) | null;
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (toastHideTimer) {
+    clearTimeout(toastHideTimer);
+    toastHideTimer = null;
+  }
+  if (!t) return;
+  t.classList.remove('show', 'has-action');
+  if (typeof t.hidePopover === 'function') {
+    try {
+      if (t.matches(':popover-open')) t.hidePopover();
+    } catch {}
+  }
+}
+
+export function showToast(msg: string, options?: ToastOptions) {
   const t = document.getElementById('toast') as (HTMLElement & {
     showPopover?: () => void;
     hidePopover?: () => void;
@@ -12,11 +39,34 @@ export function showToast(msg: string) {
     clearTimeout(toastHideTimer);
     toastHideTimer = null;
   }
-  t.textContent = msg;
+
+  const hasAction = Boolean(options?.actionLabel && typeof options?.onAction === 'function');
+  t.textContent = '';
+  if (hasAction) {
+    t.classList.add('has-action');
+    const msgSpan = document.createElement('span');
+    msgSpan.className = 'toast-msg-text';
+    msgSpan.textContent = msg;
+    const actionBtn = document.createElement('button');
+    actionBtn.type = 'button';
+    actionBtn.className = 'toast-action-btn';
+    actionBtn.textContent = options!.actionLabel!;
+    actionBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      hideToastImmediate();
+      options!.onAction?.();
+    };
+    t.appendChild(msgSpan);
+    t.appendChild(actionBtn);
+  } else {
+    t.classList.remove('has-action');
+    t.textContent = msg;
+  }
+
   // Popover API 지원 브라우저에서는 <dialog> Top Layer 위에서도 가려지지 않도록 showPopover 호출
   if (typeof t.showPopover === 'function') {
     try {
-      // 이미 열려 있으면 닫았다가 다시 열어 최상위 Top Layer로 끌어올림
       if (t.matches(':popover-open')) {
         t.hidePopover?.();
       }
@@ -25,8 +75,9 @@ export function showToast(msg: string) {
   }
   t.classList.add('show');
   if (toastTimer) clearTimeout(toastTimer);
+  const duration = options?.durationMs ?? (hasAction ? 5200 : 2500);
   toastTimer = setTimeout(() => {
-    t.classList.remove('show');
+    t.classList.remove('show', 'has-action');
     if (typeof t.hidePopover === 'function') {
       toastHideTimer = setTimeout(() => {
         toastHideTimer = null;
@@ -35,5 +86,5 @@ export function showToast(msg: string) {
         } catch {}
       }, 320);
     }
-  }, 2500);
+  }, duration);
 }

@@ -634,17 +634,27 @@ export function initImageViewer() {
     return { urls, index: idx };
   }
 
+  let preloadNextImg: HTMLImageElement | null = null;
+  let preloadPrevImg: HTMLImageElement | null = null;
+
   function preloadAdjacentImages() {
     const total = galleryUrls.length;
     if (total <= 1) return;
     const nextUrl = galleryUrls[computeWrappedGalleryIndex(galleryIndex, 1, total)];
     const prevUrl = galleryUrls[computeWrappedGalleryIndex(galleryIndex, -1, total)];
-    for (const u of [nextUrl, prevUrl]) {
-      if (u) {
-        const pre = new Image();
-        pre.decoding = 'async';
-        pre.src = u;
+    if (nextUrl) {
+      if (!preloadNextImg) {
+        preloadNextImg = new Image();
+        preloadNextImg.decoding = 'async';
       }
+      if (preloadNextImg.src !== nextUrl) preloadNextImg.src = nextUrl;
+    }
+    if (prevUrl && prevUrl !== nextUrl) {
+      if (!preloadPrevImg) {
+        preloadPrevImg = new Image();
+        preloadPrevImg.decoding = 'async';
+      }
+      if (preloadPrevImg.src !== prevUrl) preloadPrevImg.src = prevUrl;
     }
   }
 
@@ -773,10 +783,14 @@ export function initImageViewer() {
     swipeAxis = null;
     viewerBlobCache.clear();
     viewerPngCache.clear();
+    blobFetchFailedUrls.clear();
+    attachmentReadyUrls.clear();
     // 뷰어 닫힘 시 디코딩된 고해상도 이미지 비트맵 GPU/RAM 점유를 즉시 반환
     if (viewerImg) {
       viewerImg.removeAttribute('src');
     }
+    if (preloadNextImg) preloadNextImg.removeAttribute('src');
+    if (preloadPrevImg) preloadPrevImg.removeAttribute('src');
     resetViewerZoom(false);
   }
 

@@ -129,29 +129,55 @@ interface LocalVectorRecord {
   embedding: number[];
   embeddingUpdatedMs: number;
   model?: string; // EMBEDDING_VERSION (구버전 레코드에는 없음 → 로드 시 폐기)
-  body?: string; // 상위 매칭된 메모의 본문 캐시 (반복 조회 시 읽기 비용 0, 잠금 메모는 저장하지 않음)
   normVec?: Float32Array; // 런타임 코사인 유사도 고속 계산용 단위 벡터 (IndexedDB 미저장)
 }
 
-// Firestore 메모 데이터 → 로컬 벡터 레코드 (현재 버전 임베딩이 아니면 null, 잠금 메모는 본문 미보관)
+// 상위 매칭된 메모의 RAG 원문 컨텍스트용 경량 LRU 캐시 (최대 12건 · 전체 본문을 벡터 DB에 중복 저장하지 않음)
+const RAG_TOP_BODY_CACHE_MAX = 12;
+const ragTopBodyCache = new Map<string, string>();
+
+function rememberRagTopBody(noteId: string, body: string) {
+  if (!noteId || !body) return;
+  if (ragTopBodyCache.has(noteId)) ragTopBodyCache.delete(noteId);
+  ragTopBodyCache.set(noteId, body);
+  if (ragTopBodyCache.size > RAG_TOP_BODY_CACHE_MAX) {
+    const oldest = ragTopBodyCache.keys().next().value;
+    if (oldest) ragTopBodyCache.delete(oldest);
+  }
+}
+
+// Firestore 메모 데이터 → 로컬 벡터 레코드 (현재 버전 임베딩이 아니면 null, 본문은 중복 보관하지 않음)
 function toVectorRecord(id: string, uid: string, data: any): LocalVectorRecord | null {
   if (!isCurrentEmbedding(data?.embeddingModel, data?.embedding)) return null;
+  if (!data.locked && typeof data.body === 'string' && data.body) {
+    rememberRagTopBody(id, data.body);
+  }
   return {
     id,
     uid,
     embedding: data.embedding,
     embeddingUpdatedMs: toMillis(data.embeddingUpdatedAt) || toMillis(data.updatedAt) || Date.now(),
     model: EMBEDDING_VERSION,
-    body: !data.locked && typeof data.body === 'string' ? data.body : undefined
   };
 }
 
+function setInMemoryVectorRecord(map: Map<string, LocalVectorRecord>, rec: LocalVectorRecord) {
+  const norm =
+    rec.normVec && rec.normVec.length === EMBEDDING_DIM
+      ? rec.normVec
+      : toNormalizedFloat32(rec.embedding);
+  map.set(rec.id, {
+    id: rec.id,
+    uid: rec.uid,
+    embedding: [],
+    embeddingUpdatedMs: rec.embeddingUpdatedMs,
+    model: rec.model,
+    normVec: norm,
+  });
+}
+
 export function getCachedNoteBody(noteId: string): string | undefined {
-  if (memoryVectorMap) {
-    const rec = memoryVectorMap.get(noteId);
-    if (rec && typeof rec.body === 'string') return rec.body;
-  }
-  return undefined;
+  return ragTopBodyCache.get(noteId);
 }
 let memoryVectorMap: Map<string, LocalVectorRecord> | null = null;
 let memoryVectorUid: string | null = null;
@@ -166,6 +192,8 @@ let syncPromise: Promise<Map<string, LocalVectorRecord>> | null = null;
 export async function clearAiLocalCache(clearCredentials = false): Promise<void> {
   memoryVectorMap = null;
   memoryVectorUid = null;
+  ragTopBodyCache.clear();
+  checkedNonCurrentIds.clear();
   queryEmbeddingCache.clear();
   cachedWorkingFlashModel = null;
   syncPromise = null;
@@ -242,15 +270,22 @@ async function loadVectorsFromIdb(uid: string): Promise<Map<string, LocalVectorR
       const store = tx.objectStore(IDB_STORE);
       const req = store.getAll();
       req.onsuccess = () => {
-        const rows = (req.result || []) as LocalVectorRecord[];
+        const rows = (req.result || []) as (LocalVectorRecord & { body?: string })[];
         const staleIds: string[] = [];
+        const legacyBodyScrubRecords: LocalVectorRecord[] = [];
         for (const r of rows) {
           if (!r) continue;
           if (r.uid === uid && isCurrentEmbedding(r.model, r.embedding)) {
-            // 메모리 절감: 64비트 number[] 원본 대신 L2 정규화된 Float32Array 단일 포맷만 힙에 보관
-            r.normVec = toNormalizedFloat32(r.embedding);
-            r.embedding = [];
-            map.set(r.id, r);
+            if (r.body !== undefined) {
+              legacyBodyScrubRecords.push({
+                id: r.id,
+                uid: r.uid,
+                embedding: r.embedding,
+                embeddingUpdatedMs: r.embeddingUpdatedMs,
+                model: r.model,
+              });
+            }
+            setInMemoryVectorRecord(map, r);
           } else if (r.uid === uid) {
             // 구버전 모델(text-embedding-004 등) 벡터는 현재 질문 벡터와 비교할 수 없으므로 폐기
             staleIds.push(r.id);
@@ -258,6 +293,9 @@ async function loadVectorsFromIdb(uid: string): Promise<Map<string, LocalVectorR
         }
         if (staleIds.length > 0) {
           deleteVectorsFromIdb(staleIds).catch(() => {});
+        }
+        if (legacyBodyScrubRecords.length > 0) {
+          putVectorsToIdb(legacyBodyScrubRecords).catch(() => {});
         }
         resolve(map);
       };
@@ -283,14 +321,13 @@ async function putVectorsToIdb(records: LocalVectorRecord[]): Promise<void> {
             ? r.embedding
             : (r.normVec && r.normVec.length === EMBEDDING_DIM ? Array.from(r.normVec) : []);
         if (embToStore.length !== EMBEDDING_DIM) continue;
-        // 런타임 전용 캐시(normVec)는 제외하고 직렬화 가능한 필드만 IndexedDB에 저장
+        // 런타임 전용 캐시(normVec) 및 중복 본문(body)은 제외하고 순수 벡터·메타만 IndexedDB에 저장
         store.put({
           id: r.id,
           uid: r.uid,
           embedding: embToStore,
           embeddingUpdatedMs: r.embeddingUpdatedMs,
-          ...(r.model !== undefined ? { model: r.model } : {}),
-          ...(r.body !== undefined ? { body: r.body } : {})
+          ...(r.model !== undefined ? { model: r.model } : {})
         });
       }
       tx.oncomplete = () => resolve();
@@ -1011,18 +1048,22 @@ export function upsertVectorNoteCache(note: Note) {
   const modelVer = note.embeddingModel || EMBEDDING_VERSION;
   if (!isCurrentEmbedding(modelVer, note.embedding)) return;
 
+  if (note.locked) {
+    ragTopBodyCache.delete(note.id);
+  } else if (typeof note.body === 'string' && note.body) {
+    rememberRagTopBody(note.id, note.body);
+  }
+
   const rec: LocalVectorRecord = {
     id: note.id,
     uid,
     embedding: note.embedding,
     embeddingUpdatedMs: toMillis(note.embeddingUpdatedAt) || Date.now(),
     model: EMBEDDING_VERSION,
-    // 잠금 메모는 평문 본문이 IndexedDB에 남지 않도록 보관하지 않음
-    body: !note.locked && typeof note.body === 'string' ? note.body : undefined
   };
 
   if (memoryVectorMap && memoryVectorUid === uid) {
-    memoryVectorMap.set(note.id, rec);
+    setInMemoryVectorRecord(memoryVectorMap, rec);
   }
   checkedNonCurrentIds.delete(note.id);
   putVectorsToIdb([rec]).catch(() => {});
@@ -1032,6 +1073,7 @@ export function upsertVectorNoteCache(note: Note) {
  * 메모 삭제 시 로컬 메모리 + IndexedDB 캐시에서 제거합니다.
  */
 export function removeVectorNoteCache(noteId: string) {
+  ragTopBodyCache.delete(noteId);
   if (memoryVectorMap) {
     memoryVectorMap.delete(noteId);
   }
@@ -1061,6 +1103,7 @@ export function releaseVectorMemoryCache() {
   }
   memoryVectorMap = null;
   memoryVectorUid = null;
+  ragTopBodyCache.clear();
 }
 
 /**
@@ -1132,8 +1175,8 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
     snap.docs.forEach(d => {
       const rec = toVectorRecord(d.id, uid, d.data());
       if (rec) {
-        memoryVectorMap!.set(d.id, rec);
         toSave.push(rec);
+        setInMemoryVectorRecord(memoryVectorMap!, rec);
       }
     });
     if (toSave.length > 0) {
@@ -1150,7 +1193,6 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
   //    - 다른 기기에서 잠금(locked) 처리된 메모의 로컬 평문 본문 즉시 파기
   //    - 현재 모델 버전(EMBEDDING_VERSION)의 임베딩이 새로 갱신된 문서만 선별 조회 (구버전 모델 문서는 재조회 제외)
   const staleNoteIds: string[] = [];
-  const lockedSanitizedRecords: LocalVectorRecord[] = [];
   const isIndexFullyLoaded = Boolean(appState.isAllNotesComplete);
 
   if (indexItems.length > 0) {
@@ -1159,10 +1201,8 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
       validIds.add(item.id);
       const localRec = memoryVectorMap.get(item.id);
 
-      // 잠금 메모에 평문 본문이 남아 있으면 즉시 제거 (보안 강화)
-      if (localRec && item.locked && localRec.body !== undefined) {
-        localRec.body = undefined;
-        lockedSanitizedRecords.push(localRec);
+      if (item.locked) {
+        ragTopBodyCache.delete(item.id);
       }
 
       const idxEmbMs = toMillis(item.embeddingUpdatedAt);
@@ -1191,10 +1231,6 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
     }
   }
 
-  if (lockedSanitizedRecords.length > 0) {
-    putVectorsToIdb(lockedSanitizedRecords).catch(() => {});
-  }
-
   if (staleNoteIds.length > 0) {
     const fetchedRecords: LocalVectorRecord[] = [];
     // Firestore where(documentId(), 'in', chunk)로 최대 30개 단위 일괄 배치 조회하여 RTT 대폭 절감
@@ -1212,8 +1248,8 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
           const rec = toVectorRecord(d.id, uid, d.data());
           if (rec) {
             checkedNonCurrentIds.delete(d.id);
-            memoryVectorMap!.set(d.id, rec);
             fetchedRecords.push(rec);
+            setInMemoryVectorRecord(memoryVectorMap!, rec);
           } else {
             checkedNonCurrentIds.add(d.id);
           }
@@ -1231,8 +1267,8 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
               const r = toVectorRecord(s.id, uid, s.data());
               if (r) {
                 checkedNonCurrentIds.delete(s.id);
-                memoryVectorMap!.set(s.id, r);
                 fetchedRecords.push(r);
+                setInMemoryVectorRecord(memoryVectorMap!, r);
               } else {
                 checkedNonCurrentIds.add(s.id);
               }
@@ -1278,17 +1314,14 @@ export async function hydrateTopSearchResults(
       if (signal?.aborted) return;
       const n = resItem.note;
       if (!n.id || n.locked) return;
-      const vecRec = vectorMap.get(n.id);
-      if (vecRec?.body !== undefined) {
-        n.body = vecRec.body;
+      const cachedRagBody = ragTopBodyCache.get(n.id);
+      if (cachedRagBody !== undefined) {
+        n.body = cachedRagBody;
         return;
       }
       // 인덱스 스니펫이 200자 미만이면 잘린 부분이 없으므로 Firestore 조회 불필요
       if ((n.body || '').length < 200) {
-        if (vecRec) {
-          vecRec.body = n.body;
-          updatedForIdb.push(vecRec);
-        }
+        if (n.body) rememberRagTopBody(n.id, n.body);
         return;
       }
       // 상위 매칭된 긴 메모만 단건 조회 (getSingleNote는 Firestore persistentLocalCache도 활용)
@@ -1299,27 +1332,21 @@ export async function hydrateTopSearchResults(
           if (fullNote.locked) {
             n.locked = true;
             n.body = '';
-            if (vecRec) {
-              vecRec.body = undefined;
-              updatedForIdb.push(vecRec);
-            }
+            ragTopBodyCache.delete(n.id);
             return;
           }
           n.body = fullNote.body;
-          if (vecRec) {
-            vecRec.body = fullNote.body;
-            updatedForIdb.push(vecRec);
-          } else if (isCurrentEmbedding(fullNote.embeddingModel, fullNote.embedding)) {
+          rememberRagTopBody(n.id, fullNote.body);
+          if (!vectorMap.has(n.id) && isCurrentEmbedding(fullNote.embeddingModel, fullNote.embedding)) {
             const newRec: LocalVectorRecord = {
               id: n.id,
               uid: fullNote.uid || appState.currentUser?.uid || '',
               embedding: fullNote.embedding,
               embeddingUpdatedMs: toMillis(fullNote.embeddingUpdatedAt) || Date.now(),
               model: EMBEDDING_VERSION,
-              body: fullNote.body
             };
-            vectorMap.set(n.id, newRec);
             updatedForIdb.push(newRec);
+            setInMemoryVectorRecord(vectorMap, newRec);
           }
         }
       } catch (e) {
@@ -1520,7 +1547,6 @@ export async function semanticSearchNotes(
   const { denseWeight, sparseWeight } = computeHybridWeights(cleanQuery, queryTermGroups.length, isAlnumQuery);
 
   let embeddedNotesCount = 0;
-  const sanitizedLockedForIdb: LocalVectorRecord[] = [];
   const metaDocFreqs = new Array<number>(queryTermGroups.length).fill(0);
   const bodyDocFreqs = new Array<number>(queryTermGroups.length).fill(0);
 
@@ -1552,11 +1578,8 @@ export async function semanticSearchNotes(
     const idxItem = indexItems[docIdx];
     const vecRec = vectorMap.get(idxItem.id);
     const isLocked = !!idxItem.locked;
-
-    // 보안: 잠금 메모에 혹시라도 로컬 본문 캐시가 남아 있다면 즉시 삭제
-    if (isLocked && vecRec && vecRec.body !== undefined) {
-      vecRec.body = undefined;
-      sanitizedLockedForIdb.push(vecRec);
+    if (isLocked) {
+      ragTopBodyCache.delete(idxItem.id);
     }
 
     const hasEmb = Boolean(
@@ -1591,9 +1614,10 @@ export async function semanticSearchNotes(
 
     if (!isLocked) {
       const preCleanedLower = getCachedPlainBodyLower(idxItem.id);
+      const cachedRag = ragTopBodyCache.get(idxItem.id);
       const rawBody = preCleanedLower !== undefined
         ? preCleanedLower
-        : (vecRec?.body !== undefined ? vecRec.body : snippetLower);
+        : (cachedRag !== undefined ? cachedRag : snippetLower);
       if (rawBody) {
         bestChunkLen = Math.min(600, Math.max(20, rawBody.length));
         const rawLowerQuick =
@@ -1669,10 +1693,6 @@ export async function semanticSearchNotes(
       titleExact: titleLower.trim() === cleanQueryLower,
       latestMs
     });
-  }
-
-  if (sanitizedLockedForIdb.length > 0) {
-    putVectorsToIdb(sanitizedLockedForIdb).catch(() => {});
   }
 
   // Pass 2: 제목·태그 서브인덱스 BM25 + 본문 Max-Sim 청크 BM25 독립 산출 후 가중 결합
@@ -1782,7 +1802,7 @@ export async function semanticSearchNotes(
   for (const item of filteredCandidates) {
     if (topResults.length >= maxTotalResults) break;
     if (topResults.length >= topK && unlockedCount >= topK) break;
-    const { idxItem, vecRec, isLocked } = item;
+    const { idxItem, isLocked } = item;
     const candidateNote: Note = {
       id: idxItem.id,
       uid: currentUid,
@@ -1791,8 +1811,8 @@ export async function semanticSearchNotes(
       categories: getNoteCategories(idxItem),
       tag: idxItem.tag || '',
       tags: getNoteTags(idxItem),
-      // 잠금 메모는 본문을 비워 두고, 일반 메모는 로컬 캐시 본문 우선 → 없으면 인덱스 snippet(200자) 사용
-      body: isLocked ? '' : (vecRec?.body ?? (idxItem.snippet || '')),
+      // 잠금 메모는 본문을 비워 두고, 일반 메모는 로컬 RAG 캐시 본문 우선 → 없으면 인덱스 snippet(200자) 사용
+      body: isLocked ? '' : (ragTopBodyCache.get(idxItem.id) ?? (idxItem.snippet || '')),
       keywords: idxItem.keywords || '',
       locked: isLocked,
       pinned: !!idxItem.pinned,
@@ -2390,8 +2410,8 @@ export async function backfillMissingEmbeddings(
         } else if (n.id && !vectorMap.has(n.id)) {
           const rec = toVectorRecord(n.id, uid, n);
           if (rec) {
-            vectorMap.set(n.id, rec);
             await putVectorsToIdb([rec]);
+            setInMemoryVectorRecord(vectorMap, rec);
           }
         }
       }
@@ -2410,8 +2430,8 @@ export async function backfillMissingEmbeddings(
       if (n.id && isCurrentEmbedding(n.embeddingModel, n.embedding) && !vectorMap.has(n.id)) {
         const rec = toVectorRecord(n.id, uid, n);
         if (rec) {
-          vectorMap.set(n.id, rec);
           existingVecRecords.push(rec);
+          setInMemoryVectorRecord(vectorMap, rec);
         }
       }
     }
@@ -2537,4 +2557,223 @@ export async function backfillMissingEmbeddings(
   } catch {}
 
   return { updated, skipped, failed };
+}
+
+// ─────────────────────────────────────────────
+// 6. AI 작성 보조: 자동 하위 태그·검색용 키워드 추천 & 문서 사진 OCR 텍스트 추출
+// ─────────────────────────────────────────────
+
+/**
+ * Gemini JSON 응답에서 허용된 하위 태그 목록과 정제된 검색 키워드 배열을 안전하게 파싱합니다.
+ */
+export function parseSuggestedMetaJson(
+  rawText: string,
+  allowedTags: string[]
+): { tags: string[]; keywords: string[] } {
+  if (!rawText) return { tags: [], keywords: [] };
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  const jsonCandidate = match ? match[0] : cleaned;
+  try {
+    const parsed = JSON.parse(jsonCandidate);
+    const allowedSet = new Set(allowedTags);
+    const rawTags: unknown[] = Array.isArray(parsed?.tags) ? parsed.tags : [];
+    const tags = Array.from(
+      new Set(
+        rawTags
+          .filter((t): t is string => typeof t === 'string')
+          .map(t => t.trim())
+          .filter(t => t && allowedSet.has(t))
+      )
+    ).slice(0, 3);
+
+    const rawKws: unknown[] = Array.isArray(parsed?.keywords) ? parsed.keywords : [];
+    const keywords = Array.from(
+      new Set(
+        rawKws
+          .filter((k): k is string => typeof k === 'string')
+          .flatMap(k => k.split(','))
+          .map(k => k.replace(/^#/, '').trim())
+          .filter(k => k.length >= 1 && k.length <= 24)
+      )
+    ).slice(0, 6);
+
+    return { tags, keywords };
+  } catch {
+    return { tags: [], keywords: [] };
+  }
+}
+
+async function callFastFlashText(
+  systemInstruction: string,
+  userParts: any[],
+  wantJson = false,
+  signal?: AbortSignal
+): Promise<string> {
+  throwIfAborted(signal);
+  const proxyUrl = getAiProxyUrl();
+  if (proxyUrl && userParts.every(p => typeof p?.text === 'string' && !p?.inline_data)) {
+    const idToken = await auth.currentUser?.getIdToken();
+    throwIfAborted(signal);
+    const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
+      body: JSON.stringify({
+        systemInstruction,
+        prompt: userParts.map(p => p.text).join('\n'),
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`AI 프록시 오류 (${res.status}): ${errText}`);
+    }
+    const data = await res.json();
+    return String(data?.text || data?.answer || '').trim();
+  }
+
+  const apiKey = requireApiKey();
+  const candidateModels = cachedWorkingFlashModel
+    ? [cachedWorkingFlashModel, ...FLASH_MODELS.filter(m => m !== cachedWorkingFlashModel)]
+    : [...FLASH_MODELS];
+
+  const errors: string[] = [];
+  for (const modelName of candidateModels) {
+    throwIfAborted(signal);
+    const cleanModel = modelName.replace(/^models\//, '');
+    const url = `${GEMINI_API_BASE}/models/${cleanModel}:generateContent`;
+    let useThinkingDisabled = true;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      throwIfAborted(signal);
+      const genCfg: Record<string, any> = {
+        ...buildRagGenerationConfig(cleanModel, useThinkingDisabled),
+        temperature: 0.2,
+        maxOutputTokens: 2048,
+      };
+      if (wantJson) {
+        genCfg.responseMimeType = 'application/json';
+      }
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: [{ role: 'user', parts: userParts }],
+          generationConfig: genCfg,
+        }),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
+        if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
+          useThinkingDisabled = false;
+          continue;
+        }
+        if ((res.status === 429 || res.status === 503) && attempt === 0) {
+          await sleep(1200, signal);
+          continue;
+        }
+        if (res.status === 401 || res.status === 403) {
+          throw new Error(`Gemini API 인증 오류: ${errorMsg}`);
+        }
+        errors.push(`${cleanModel}: ${errorMsg}`);
+        break;
+      }
+
+      const json = await res.json();
+      const parts = json?.candidates?.[0]?.content?.parts || [];
+      const text = extractVisibleTextFromParts(parts).trim();
+      if (text) {
+        saveCachedFlashModel(cleanModel);
+        return text;
+      }
+      errors.push(`${cleanModel}: 빈 응답`);
+      break;
+    }
+  }
+
+  throw new Error(errors[0] || 'AI 응답을 생성하지 못했습니다.');
+}
+
+/**
+ * 현재 작성 중인 메모의 제목·본문을 분석하여 선택된 카테고리의 하위 태그(1~2개)와 검색용 핵심 키워드(4~6개)를 추천합니다.
+ */
+export async function suggestNoteTagsAndKeywords(params: {
+  title: string;
+  body: string;
+  allowedTags: string[];
+  signal?: AbortSignal;
+}): Promise<{ tags: string[]; keywords: string[] }> {
+  const cleanTitle = (params.title || '').trim();
+  const cleanBody = cleanTextForEmbedding(params.body || '', 2200);
+  if (!cleanTitle && !cleanBody) {
+    throw new Error('추천을 받으려면 먼저 제목이나 내용을 입력해주세요.');
+  }
+
+  const systemInstruction = [
+    '당신은 개인 메모장(MyNote)의 분류 및 검색 키워드 추출 도우미입니다.',
+    '반드시 아래 JSON 스키마만 출력하세요: {"tags": ["태그1"], "keywords": ["키워드1", "키워드2"]}',
+    '규칙:',
+    '1. tags: 제공된 [허용 하위 태그 목록] 중에서만 가장 적합한 것을 최대 2개 고르세요. 목록이 비어 있거나 적합한 것이 없으면 빈 배열 []을 반환하세요.',
+    '2. keywords: 나중에 이 메모를 검색할 때 유용한 핵심 명사·주제어·동의어를 한국어(또는 고유 영문 약어)로 4~6개 추출하세요.',
+  ].join('\n');
+
+  const prompt = [
+    `[허용 하위 태그 목록]\n${params.allowedTags.length > 0 ? params.allowedTags.join(', ') : '(없음)'}`,
+    `\n[메모 제목]\n${cleanTitle || '(미입력)'}`,
+    `\n[메모 본문]\n${cleanBody || '(미입력)'}`,
+  ].join('\n');
+
+  const raw = await callFastFlashText(systemInstruction, [{ text: prompt }], true, params.signal);
+  return parseSuggestedMetaJson(raw, params.allowedTags);
+}
+
+/**
+ * 촬영하거나 선택한 문서·영수증·책 사진(Blob)에서 글자(OCR)를 읽어 깔끔한 마크다운 텍스트로 추출합니다.
+ */
+export async function extractTextFromImageBlob(
+  imageBlob: Blob,
+  signal?: AbortSignal
+): Promise<string> {
+  throwIfAborted(signal);
+  if (!imageBlob || imageBlob.size === 0) {
+    throw new Error('추출할 이미지 데이터가 비어 있습니다.');
+  }
+  const mimeType = imageBlob.type || 'image/jpeg';
+  const buf = await imageBlob.arrayBuffer();
+  throwIfAborted(signal);
+  const b64 = bytesToBase64(new Uint8Array(buf));
+
+  const systemInstruction = [
+    '당신은 고정밀 한국어·다국어 문서 OCR 추출기입니다.',
+    '이미지 속의 모든 텍스트(문서, 영수증, 책, 메모, 표, 손글씨 등)를 누락 없이 정확하게 읽어 출력하세요.',
+    '규칙:',
+    '1. 인사말, 부연 설명, 코드펜스(```) 없이 추출된 본문 텍스트만 바로 출력하세요.',
+    '2. 문단 줄바꿈, 번호 매기기, 글머리 기호, 표 구조가 있다면 읽기 좋은 마크다운 형식으로 깔끔하게 유지하세요.',
+    '3. 이미지에서 읽을 수 있는 글자가 전혀 없으면 정확히 "추출할 글자를 찾지 못했습니다."라고만 답하세요.',
+  ].join('\n');
+
+  const text = await callFastFlashText(
+    systemInstruction,
+    [
+      { text: '이 이미지의 글자를 정확하게 추출해 주세요.' },
+      { inline_data: { mime_type: mimeType, data: b64 } },
+    ],
+    false,
+    signal
+  );
+  return text.trim();
 }

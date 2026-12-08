@@ -9,9 +9,10 @@ import {
   rebuildCategoryIndex,
   getSingleNote,
   deleteNoteWithIndex,
-  updateNoteWithIndex
+  updateNoteWithIndex,
+  toIndexItem
 } from '../services/database';
-import { escHtml, fmtDate, toMillis, parseMarkdownBody, normalizeWikiLinkKey } from '../utils/formatter';
+import { escHtml, fmtDate, toMillis, parseMarkdownBody, normalizeWikiLinkKey, toggleMarkdownTaskAtIndex } from '../utils/formatter';
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
 import { verifyLockPinForNote } from './pinModal';
@@ -31,6 +32,7 @@ export interface ListDetailDeps {
   restoreSearchScreenIfHasContent: () => boolean;
   resetSearchUI: () => void;
   onCacheNoteDeleted: (noteId: string, detailFrom: string) => void;
+  onCacheNoteRestored?: (restoredIndexItem: NoteIndexItem, restoredFullNote: Note) => void;
   onCacheNoteUpdated?: (noteId: string, updated: Partial<NoteIndexItem> & { body?: string; locked?: boolean; title?: string }, detailFrom: string) => void;
   onInvalidateEmbeddingPipeline: (noteId: string) => void;
 }
@@ -55,6 +57,8 @@ export interface ListDetailApi {
   getSavedSearchScrollY: () => number;
   hasActiveListSubscription: () => boolean;
   releaseDetailMemoryCache: () => void;
+  protectLockedDetailOnBackground: () => void;
+  flushPendingDeleteImmediate: () => Promise<void>;
   syncListFromAllNotesCache: (notes: NoteIndexItem[]) => void;
 }
 
@@ -79,6 +83,14 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   let lastRenderedListSignature = '';
   let isPointerDownOnList = false;
   let pendingListRender = false;
+  const hiddenPendingDeleteIds = new Set<string>();
+  let pendingDeleteTask: {
+    id: string;
+    target: Note;
+    indexBackup: NoteIndexItem;
+    detailFrom: string;
+    timer: ReturnType<typeof setTimeout>;
+  } | null = null;
 
   function setDetailActionButtonsDisabled(disabled: boolean) {
     (['btn-edit-detail', 'btn-copy-detail', 'btn-pin-detail'] as const).forEach(id => {
@@ -208,9 +220,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     }
     pendingListRender = false;
 
-    const notes = appState.currentTag
-      ? listNotesCache.filter(n => getNoteTags(n).includes(appState.currentTag!))
+    const visibleBase = hiddenPendingDeleteIds.size > 0
+      ? listNotesCache.filter(n => !hiddenPendingDeleteIds.has(n.id))
       : listNotesCache;
+    const notes = appState.currentTag
+      ? visibleBase.filter(n => getNoteTags(n).includes(appState.currentTag!))
+      : visibleBase;
 
     if (notes.length === 0) {
       const emptySig = `EMPTY::${appState.currentCat || ''}::${appState.currentTag || ''}`;
@@ -392,7 +407,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const backBtn = $('detail-back');
     if (backBtn) {
       backBtn.textContent = '←';
-      backBtn.title = detailFrom === 'search' ? '검색 결과로 돌아가기' : '목록으로';
+      backBtn.title = detailFrom === 'search' ? '검색 결과로 돌아가기' : (detailFrom === 'home' ? '홈으로 돌아가기' : '목록으로');
     }
 
     const content = $('detail-content');
@@ -403,7 +418,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       ? `<div class="detail-images">${imgs.map(i => `<img class="detail-img" src="${escHtml(i.url)}" alt="이미지" loading="lazy" decoding="async">`).join('')}</div>`
       : '';
 
-    const parsedBody = await parseMarkdownBody(note.body || '');
+    const parsedBody = await parseMarkdownBody(note.body || '', { interactiveTasks: true });
     if (token !== detailRenderToken) return;
 
     const noteCats = getNoteCategories(note);
@@ -660,6 +675,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       await openNoteById(prev.noteId, prev.from);
       return;
     }
+    if (detailFrom === 'home') {
+      showAppScreen('home');
+      return;
+    }
     if (detailFrom === 'search') {
       if (deps.restoreSearchScreenIfHasContent()) return;
       deps.resetSearchUI();
@@ -739,6 +758,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const detailContentEl = $('detail-content');
   if (detailContentEl) {
     detailContentEl.addEventListener('click', e => {
+      if ((e.target as HTMLElement).closest('input.detail-task-cb')) return;
       if (handleTagLink(e, openList)) return;
       const backlinkBtn = (e.target as HTMLElement).closest('[data-backlink-id]') as HTMLElement | null;
       if (backlinkBtn?.dataset.backlinkId) {
@@ -747,6 +767,36 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       }
       const link = (e.target as HTMLElement).closest('.note-link[data-note-id]') as HTMLElement | null;
       if (link) appState.handleNoteLinkClick?.(link);
+    });
+
+    // 상세 화면 체크리스트(- [ ] / - [x]) 원탭 완료 토글 저장
+    detailContentEl.addEventListener('change', async e => {
+      const cb = (e.target as HTMLElement).closest('input.detail-task-cb') as HTMLInputElement | null;
+      if (!cb) return;
+      const taskIdx = Number(cb.dataset.taskIdx);
+      if (!Number.isInteger(taskIdx) || taskIdx < 0) return;
+      const desiredChecked = cb.checked;
+      cb.disabled = true;
+      try {
+        const note = await ensureFullCurrentNote();
+        if (!note?.id) {
+          cb.checked = !desiredChecked;
+          return;
+        }
+        const toggled = toggleMarkdownTaskAtIndex(note.body || '', taskIdx, desiredChecked);
+        if (!toggled.changed) return;
+        const oldNote = { ...note };
+        await updateNoteWithIndex(note.id, { body: toggled.body }, oldNote);
+        note.body = toggled.body;
+        if (!note.locked) rememberDetailCache(note);
+        deps.onCacheNoteUpdated?.(note.id, { body: toggled.body }, detailFrom);
+        showToast(toggled.checked ? '할 일을 완료했어요 ☑️' : '할 일 체크를 해제했어요 ☐');
+      } catch (err: any) {
+        cb.checked = !desiredChecked;
+        showToast('체크 저장 실패: ' + (err?.message || '오류'));
+      } finally {
+        cb.disabled = false;
+      }
     });
   }
 
@@ -876,6 +926,49 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const delCancel = $('del-cancel');
   if (delCancel) delCancel.onclick = () => closeDialog('del-modal');
 
+  async function commitPendingDeleteNow() {
+    if (!pendingDeleteTask) return;
+    const task = pendingDeleteTask;
+    pendingDeleteTask = null;
+    clearTimeout(task.timer);
+    try {
+      deps.onInvalidateEmbeddingPipeline(task.id);
+      await deleteNoteWithIndex(task.id, task.target);
+      deps.getAi().then(ai => ai.removeVectorNoteCache(task.id)).catch(() => {});
+      const paths = collectImagePaths(task.target);
+      if (paths.length) {
+        deps.getImage().then(m => m.deleteImagesFromStorage(paths)).catch(console.error);
+      }
+    } catch (err) {
+      console.error('지연 삭제 영구 커밋 실패:', err);
+    } finally {
+      hiddenPendingDeleteIds.delete(task.id);
+    }
+  }
+
+  function undoPendingDelete() {
+    if (!pendingDeleteTask) return;
+    const task = pendingDeleteTask;
+    pendingDeleteTask = null;
+    clearTimeout(task.timer);
+    hiddenPendingDeleteIds.delete(task.id);
+    if (!task.target.locked) {
+      rememberDetailCache(task.target);
+    }
+    if (listCatId && getNoteCategories(task.indexBackup).includes(listCatId)) {
+      listNotesCache = [task.indexBackup, ...listNotesCache.filter(n => n.id !== task.id)];
+      renderList(true);
+    }
+    deps.onCacheNoteRestored?.(task.indexBackup, task.target);
+    showToast('삭제가 취소되어 메모를 복구했어요 ↩');
+  }
+
+  window.addEventListener('pagehide', () => {
+    if (pendingDeleteTask) {
+      commitPendingDeleteNow();
+    }
+  });
+
   const delConfirm = $('del-confirm') as HTMLButtonElement | null;
   if (delConfirm) {
     delConfirm.onclick = async () => {
@@ -883,6 +976,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (!id || delConfirm.disabled) return;
       delConfirm.disabled = true;
       try {
+        // 직전에 대기 중이던 삭제가 있으면 먼저 즉시 영구 반영
+        if (pendingDeleteTask) {
+          await commitPendingDeleteNow();
+        }
         const target =
           !isCurrentNotePartial && appState.currentNote?.id === id
             ? appState.currentNote
@@ -890,21 +987,38 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         if (!target) {
           showToast('이미 삭제된 메모예요');
         } else {
-          deps.onInvalidateEmbeddingPipeline(id);
-          await deleteNoteWithIndex(id, target);
+          const existingIdxItem =
+            (appState.allNotesCache || []).find(n => n.id === id) ||
+            listNotesCache.find(n => n.id === id) ||
+            toIndexItem(id, target);
+          hiddenPendingDeleteIds.add(id);
           noteDetailCache.delete(id);
-          deps.getAi().then(ai => ai.removeVectorNoteCache(id)).catch(() => {});
-          deps.onCacheNoteDeleted(id, detailFrom);
+          listNotesCache = listNotesCache.filter(n => n.id !== id);
           detailHistoryStack = detailHistoryStack.filter(item => item.noteId !== id);
-          const paths = collectImagePaths(target);
-          if (paths.length) {
-            deps.getImage().then(m => m.deleteImagesFromStorage(paths)).catch(console.error);
-          }
-          showToast('메모가 삭제되었어요 🗑️');
+          const originFrom = detailFrom;
+          deps.onCacheNoteDeleted(id, originFrom);
+
+          const timer = setTimeout(() => {
+            commitPendingDeleteNow();
+          }, 5200);
+          pendingDeleteTask = {
+            id,
+            target,
+            indexBackup: existingIdxItem,
+            detailFrom: originFrom,
+            timer,
+          };
+
+          showToast('메모가 삭제되었어요 🗑️', {
+            actionLabel: '↩ 실행 취소',
+            durationMs: 5000,
+            onAction: () => undoPendingDelete(),
+          });
         }
         closeDialog('del-modal');
         appState.deleteTargetId = null;
         goBackFromDetail();
+        renderList(true);
       } catch (e: any) {
         showToast('삭제 실패: ' + e.message);
       } finally {
@@ -958,9 +1072,21 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     getSavedSearchScrollY: () => savedSearchScrollY,
     hasActiveListSubscription: () => Boolean(listUnsubscribe || appState.isAllNotesComplete),
     releaseDetailMemoryCache,
+    protectLockedDetailOnBackground: () => {
+      if (currentScreen() === 'detail' && appState.currentNote?.locked) {
+        detailRenderToken++;
+        appState.currentNote = null;
+        isCurrentNotePartial = false;
+        detailHistoryStack = [];
+        const detailEl = $('detail-content');
+        if (detailEl) detailEl.innerHTML = '';
+        showAppScreen(appState.currentCat ? 'list' : 'home');
+      }
+    },
+    flushPendingDeleteImmediate: commitPendingDeleteNow,
     syncListFromAllNotesCache: (notes: NoteIndexItem[]) => {
       if (!listCatId || listUnsubscribe) return;
-      listNotesCache = notes.filter(n => getNoteCategories(n).includes(listCatId!));
+      listNotesCache = notes.filter(n => !hiddenPendingDeleteIds.has(n.id) && getNoteCategories(n).includes(listCatId!));
       if (currentScreen() === 'list') {
         renderList();
       } else {

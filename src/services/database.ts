@@ -338,7 +338,65 @@ export function toIndexItem(id: string, data: any, shardCategory?: string): Note
   };
 }
 
-// 새 메모 생성: 메모 문서 + 선택된 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리
+// 오프라인 저장 시 추후 재빌드해야 할 더티 카테고리 기록 헬퍼
+const OFFLINE_DIRTY_CATS_KEY_PREFIX = 'mynote_offline_dirty_cats_v1_';
+
+function isOfflineWriteError(err: any): boolean {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return code === 'unavailable' || /offline|unavailable|network error|failed to get document/i.test(msg);
+}
+
+function markOfflineDirtyCategories(uid: string, categories: string[]) {
+  if (!uid || categories.length === 0) return;
+  try {
+    const key = `${OFFLINE_DIRTY_CATS_KEY_PREFIX}${uid}`;
+    const prevRaw = localStorage.getItem(key);
+    const prev: string[] = prevRaw ? JSON.parse(prevRaw) : [];
+    const merged = Array.from(new Set([...prev, ...categories.filter(c => c in CATEGORIES)]));
+    localStorage.setItem(key, JSON.stringify(merged));
+  } catch {}
+}
+
+/**
+ * 오프라인 상태에서 작성·수정·삭제된 메모가 있을 경우 온라인 복귀 시 해당 카테고리의 샤드 인덱스와 카운트를 자동 동기화합니다.
+ */
+let offlineFlushPromise: Promise<void> | null = null;
+export async function flushOfflineCategoryIndexes(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const uid = appState.currentUser?.uid;
+  if (!uid) return;
+  if (offlineFlushPromise) return offlineFlushPromise;
+
+  const key = `${OFFLINE_DIRTY_CATS_KEY_PREFIX}${uid}`;
+  let dirtyCats: string[] = [];
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) dirtyCats = JSON.parse(raw);
+  } catch {}
+  if (!Array.isArray(dirtyCats) || dirtyCats.length === 0) return;
+
+  offlineFlushPromise = (async () => {
+    try {
+      const validCats = dirtyCats.filter(c => typeof c === 'string' && c in CATEGORIES);
+      for (const catId of validCats) {
+        await rebuildCategoryIndex(catId);
+      }
+      try {
+        localStorage.removeItem(key);
+      } catch {}
+    } catch (e) {
+      console.warn('오프라인 인덱스 지연 동기화 보류:', e);
+    } finally {
+      offlineFlushPromise = null;
+    }
+  })();
+
+  return offlineFlushPromise;
+}
+
+// 새 메모 생성: 메모 문서 + 선택된 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리 (오프라인 시 로컬 캐시 배치 폴백)
 export async function createNoteWithIndex(noteData: Partial<Note>): Promise<string> {
   const uid = requireUid();
   const cats = getNoteCategories(noteData);
@@ -357,25 +415,47 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
     tags: getNoteTags(noteData),
   };
 
-  await runTransaction(db, async (t) => {
-    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
-    t.set(noteRef, fullData);
-    const countUpdates: Record<string, any> = {};
-
-    targetCats.forEach((c) => {
-      const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
-      const notesIndex = state.notes.filter(n => n.id !== noteRef.id);
-      notesIndex.push(toIndexItem(noteRef.id, fullData, c));
-      writeCategoryShardsInTx(t, uid, c, notesIndex, state.prevShardCount);
-      countUpdates[c] = notesIndex.length;
-    });
-
-    const metaPayload: Record<string, any> = { totalNotesCount: increment(1) };
-    if (Object.keys(countUpdates).length > 0) {
-      metaPayload.categoryCount = countUpdates;
+  const applyOfflineCreateFallback = () => {
+    const batch = writeBatch(db);
+    batch.set(noteRef, fullData);
+    batch.set(metaRefOf(uid), { totalNotesCount: increment(1) }, { merge: true });
+    // persistentLocalCache에 즉시 기록하고 네트워크 복구 시 서버로 자동 전송
+    batch.commit().catch(err => console.warn('오프라인 새 메모 배치 동기화 오류:', err));
+    markOfflineDirtyCategories(uid, targetCats);
+    if (Array.isArray(appState.allNotesCache)) {
+      const idxItem = toIndexItem(noteRef.id, fullData, primaryCat);
+      appState.allNotesCache = [idxItem, ...appState.allNotesCache.filter(n => n.id !== noteRef.id)];
     }
-    t.set(metaRefOf(uid), metaPayload, { merge: true });
-  });
+  };
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    applyOfflineCreateFallback();
+  } else {
+    try {
+      await runTransaction(db, async (t) => {
+        const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
+        t.set(noteRef, fullData);
+        const countUpdates: Record<string, any> = {};
+
+        targetCats.forEach((c) => {
+          const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
+          const notesIndex = state.notes.filter(n => n.id !== noteRef.id);
+          notesIndex.push(toIndexItem(noteRef.id, fullData, c));
+          writeCategoryShardsInTx(t, uid, c, notesIndex, state.prevShardCount);
+          countUpdates[c] = notesIndex.length;
+        });
+
+        const metaPayload: Record<string, any> = { totalNotesCount: increment(1) };
+        if (Object.keys(countUpdates).length > 0) {
+          metaPayload.categoryCount = countUpdates;
+        }
+        t.set(metaRefOf(uid), metaPayload, { merge: true });
+      });
+    } catch (err) {
+      if (!isOfflineWriteError(err)) throw err;
+      applyOfflineCreateFallback();
+    }
+  }
 
   upsertNoteBodiesToLocalDb(uid, [
     {
@@ -389,27 +469,21 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
   return noteRef.id;
 }
 
-// 메모 수정: 메모 문서 + 샤드 인덱스(복수 카테고리 추가·유지·제거 반영) + 카운트를 하나의 트랜잭션으로 처리
+// 메모 수정: 메모 문서 + 샤드 인덱스(복수 카테고리 추가·유지·제거 반영) + 카운트를 하나의 트랜잭션으로 처리 (오프라인 시 로컬 캐시 배치 폴백)
 export async function updateNoteWithIndex(noteId: string, updateData: Partial<Note>, oldNote: Partial<Note>) {
   const uid = requireUid();
   const noteRef = doc(db, 'notes', noteId);
   const nowTs = Timestamp.now();
   let finalMerged: Record<string, any> = {};
 
-  await runTransaction(db, async (t) => {
-    // 1) 트랜잭션 내에서 실제 최신 메모 문서를 선행 조회하여 타 기기 카테고리 변경 등 동시성 정합성 보장
-    const noteSnap = await t.get(noteRef);
-    const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : oldNote;
-    const baseOld = { ...oldNote, ...serverOld };
-
-    const oldCats = getNoteCategories(baseOld);
+  const applyOfflineUpdateFallback = () => {
+    const oldCats = getNoteCategories(oldNote);
     const newCatsRaw = getNoteCategories(updateData);
     const newCats = newCatsRaw.length > 0 ? newCatsRaw : oldCats;
-    const primaryCat = newCats[0] || updateData.category || baseOld.category || '';
+    const primaryCat = newCats[0] || updateData.category || oldNote.category || '';
     const newTags = updateData.tags !== undefined || updateData.tag !== undefined
-      ? getNoteTags({ ...baseOld, ...updateData, category: primaryCat, categories: newCats })
-      : getNoteTags({ ...baseOld, category: primaryCat, categories: newCats });
-
+      ? getNoteTags({ ...oldNote, ...updateData, category: primaryCat, categories: newCats })
+      : getNoteTags({ ...oldNote, category: primaryCat, categories: newCats });
     const data = {
       ...updateData,
       category: primaryCat,
@@ -418,43 +492,82 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
       tags: newTags,
       updatedAt: nowTs
     };
-    const merged = { ...baseOld, ...data };
-    finalMerged = merged;
+    finalMerged = { ...oldNote, ...data };
     const allCats = Array.from(new Set([...oldCats, ...newCats])).filter(c => c in CATEGORIES);
+    const batch = writeBatch(db);
+    batch.update(noteRef, data);
+    batch.commit().catch(err => console.warn('오프라인 메모 수정 배치 동기화 오류:', err));
+    markOfflineDirtyCategories(uid, allCats);
+  };
 
-    // 2) 모든 관련 카테고리 샤드 선행 조회 (모든 읽기를 쓰기 이전에 완료)
-    const shardStates = await readCategoryShardsInTx(t, uid, allCats);
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    applyOfflineUpdateFallback();
+  } else {
+    try {
+      await runTransaction(db, async (t) => {
+        // 1) 트랜잭션 내에서 실제 최신 메모 문서를 선행 조회하여 타 기기 카테고리 변경 등 동시성 정합성 보장
+        const noteSnap = await t.get(noteRef);
+        const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : oldNote;
+        const baseOld = { ...oldNote, ...serverOld };
 
-    if (noteSnap.exists()) {
-      t.update(noteRef, data);
-    } else {
-      t.set(noteRef, { ...merged, uid, createdAt: baseOld.createdAt || nowTs });
+        const oldCats = getNoteCategories(baseOld);
+        const newCatsRaw = getNoteCategories(updateData);
+        const newCats = newCatsRaw.length > 0 ? newCatsRaw : oldCats;
+        const primaryCat = newCats[0] || updateData.category || baseOld.category || '';
+        const newTags = updateData.tags !== undefined || updateData.tag !== undefined
+          ? getNoteTags({ ...baseOld, ...updateData, category: primaryCat, categories: newCats })
+          : getNoteTags({ ...baseOld, category: primaryCat, categories: newCats });
+
+        const data = {
+          ...updateData,
+          category: primaryCat,
+          categories: newCats,
+          tag: newTags[0] || null,
+          tags: newTags,
+          updatedAt: nowTs
+        };
+        const merged = { ...baseOld, ...data };
+        finalMerged = merged;
+        const allCats = Array.from(new Set([...oldCats, ...newCats])).filter(c => c in CATEGORIES);
+
+        // 2) 모든 관련 카테고리 샤드 선행 조회 (모든 읽기를 쓰기 이전에 완료)
+        const shardStates = await readCategoryShardsInTx(t, uid, allCats);
+
+        if (noteSnap.exists()) {
+          t.update(noteRef, data);
+        } else {
+          t.set(noteRef, { ...merged, uid, createdAt: baseOld.createdAt || nowTs });
+        }
+        const countUpdates: Record<string, any> = {};
+
+        allCats.forEach((c) => {
+          const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
+          const existingList = [...state.notes];
+          const isInCat = newCats.includes(c);
+
+          if (isInCat) {
+            const item = toIndexItem(noteId, merged, c);
+            const pos = existingList.findIndex(n => n.id === noteId);
+            if (pos !== -1) existingList[pos] = item;
+            else existingList.push(item);
+            writeCategoryShardsInTx(t, uid, c, existingList, state.prevShardCount);
+            countUpdates[c] = existingList.length;
+          } else {
+            const filtered = existingList.filter(n => n.id !== noteId);
+            writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
+            countUpdates[c] = filtered.length;
+          }
+        });
+
+        if (Object.keys(countUpdates).length > 0) {
+          t.set(metaRefOf(uid), { categoryCount: countUpdates }, { merge: true });
+        }
+      });
+    } catch (err) {
+      if (!isOfflineWriteError(err)) throw err;
+      applyOfflineUpdateFallback();
     }
-    const countUpdates: Record<string, any> = {};
-
-    allCats.forEach((c) => {
-      const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
-      const existingList = [...state.notes];
-      const isInCat = newCats.includes(c);
-
-      if (isInCat) {
-        const item = toIndexItem(noteId, merged, c);
-        const pos = existingList.findIndex(n => n.id === noteId);
-        if (pos !== -1) existingList[pos] = item;
-        else existingList.push(item);
-        writeCategoryShardsInTx(t, uid, c, existingList, state.prevShardCount);
-        countUpdates[c] = existingList.length;
-      } else {
-        const filtered = existingList.filter(n => n.id !== noteId);
-        writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
-        countUpdates[c] = filtered.length;
-      }
-    });
-
-    if (Object.keys(countUpdates).length > 0) {
-      t.set(metaRefOf(uid), { categoryCount: countUpdates }, { merge: true });
-    }
-  });
+  }
 
   if (typeof finalMerged.body === 'string' || finalMerged.locked !== undefined) {
     upsertNoteBodiesToLocalDb(uid, [
@@ -543,45 +656,97 @@ export async function batchUpdateNoteIndexEmbeddingMeta(
   });
 }
 
-// 메모 삭제: 메모 문서 + 속해 있던 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리
+// 메모 삭제: 메모 문서 + 속해 있던 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리 (오프라인 시 로컬 캐시 배치 폴백)
 export async function deleteNoteWithIndex(noteId: string, oldNote: Partial<Note>) {
   const uid = requireUid();
   const noteRef = doc(db, 'notes', noteId);
 
-  await runTransaction(db, async (t) => {
-    const noteSnap = await t.get(noteRef);
-    const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : {};
-    const allOldCats = Array.from(new Set([...getNoteCategories(oldNote), ...getNoteCategories(serverOld)]))
-      .filter(c => c in CATEGORIES);
-    const shardStates = await readCategoryShardsInTx(t, uid, allOldCats);
+  const applyOfflineDeleteFallback = () => {
+    const allOldCats = getNoteCategories(oldNote).filter(c => c in CATEGORIES);
+    const batch = writeBatch(db);
+    batch.delete(noteRef);
+    batch.set(metaRefOf(uid), { totalNotesCount: increment(-1) }, { merge: true });
+    batch.commit().catch(err => console.warn('오프라인 메모 삭제 배치 동기화 오류:', err));
+    markOfflineDirtyCategories(uid, allOldCats);
+  };
 
-    if (noteSnap.exists()) {
-      t.delete(noteRef);
-    }
-    const countUpdates: Record<string, any> = {};
-    let wasRemovedFromAny = false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    applyOfflineDeleteFallback();
+    return;
+  }
 
-    allOldCats.forEach((c) => {
-      const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
-      const filtered = state.notes.filter(n => n.id !== noteId);
-      writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
-      countUpdates[c] = filtered.length;
-      if (filtered.length !== state.notes.length) {
-        wasRemovedFromAny = true;
+  try {
+    await runTransaction(db, async (t) => {
+      const noteSnap = await t.get(noteRef);
+      const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : {};
+      const allOldCats = Array.from(new Set([...getNoteCategories(oldNote), ...getNoteCategories(serverOld)]))
+        .filter(c => c in CATEGORIES);
+      const shardStates = await readCategoryShardsInTx(t, uid, allOldCats);
+
+      if (noteSnap.exists()) {
+        t.delete(noteRef);
+      }
+      const countUpdates: Record<string, any> = {};
+      let wasRemovedFromAny = false;
+
+      allOldCats.forEach((c) => {
+        const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
+        const filtered = state.notes.filter(n => n.id !== noteId);
+        writeCategoryShardsInTx(t, uid, c, filtered, state.prevShardCount);
+        countUpdates[c] = filtered.length;
+        if (filtered.length !== state.notes.length) {
+          wasRemovedFromAny = true;
+        }
+      });
+
+      const metaPayload: Record<string, any> = {};
+      if (Object.keys(countUpdates).length > 0) {
+        metaPayload.categoryCount = countUpdates;
+      }
+      if (wasRemovedFromAny || noteSnap.exists()) {
+        metaPayload.totalNotesCount = increment(-1);
+      }
+      if (Object.keys(metaPayload).length > 0) {
+        t.set(metaRefOf(uid), metaPayload, { merge: true });
       }
     });
+  } catch (err) {
+    if (!isOfflineWriteError(err)) throw err;
+    applyOfflineDeleteFallback();
+  }
+}
 
-    const metaPayload: Record<string, any> = {};
-    if (Object.keys(countUpdates).length > 0) {
-      metaPayload.categoryCount = countUpdates;
-    }
-    if (wasRemovedFromAny || noteSnap.exists()) {
-      metaPayload.totalNotesCount = increment(-1);
-    }
-    if (Object.keys(metaPayload).length > 0) {
-      t.set(metaRefOf(uid), metaPayload, { merge: true });
-    }
-  });
+/**
+ * 인앱 로컬 내보내기(JSON / Markdown 백업)를 위해 현재 사용자의 전체 메모 원본을 최신순으로 조회합니다.
+ */
+export async function fetchAllUserNotesForExport(includeLocked: boolean): Promise<Note[]> {
+  const uid = requireUid();
+  const q = query(collection(db, 'notes'), where('uid', '==', uid));
+  const snap = await getDocs(q);
+  const notes: Note[] = [];
+  for (const d of snap.docs) {
+    const data = d.data() as Partial<Note>;
+    if (!includeLocked && data.locked) continue;
+    notes.push({
+      id: d.id,
+      uid,
+      title: data.title || '',
+      category: data.category || '',
+      categories: getNoteCategories(data),
+      tag: data.tag || null,
+      tags: getNoteTags(data),
+      body: data.body || '',
+      images: Array.isArray(data.images) ? data.images : [],
+      keywords: data.keywords || '',
+      pinned: !!data.pinned,
+      pinnedAt: data.pinnedAt || null,
+      locked: !!data.locked,
+      createdAt: data.createdAt || null,
+      updatedAt: data.updatedAt || null,
+    });
+  }
+  notes.sort((a, b) => toMillis(b.createdAt) - toMillis(a.createdAt));
+  return notes;
 }
 
 // 카테고리 인덱스를 notes 컬렉션 기준으로 재구성 (단일 category + 복수 categories + 샤딩 모두 포함)
@@ -1044,19 +1209,27 @@ export function subscribeAllNotes(
         const existing = byId.get(item.id);
         if (!existing) {
           const cats = getNoteCategories(item);
-          byId.set(item.id, {
-            ...item,
-            categories: cats.includes(c) ? cats : [...cats, c],
-          });
+          // 단일 카테고리 항목이 이미 해당 카테고리를 포함하고 있으면 불필요한 객체 복제 생략 (GC 부하 절감)
+          if (cats.includes(c) && Array.isArray(item.categories) && item.categories.length === cats.length) {
+            byId.set(item.id, item);
+          } else {
+            byId.set(item.id, {
+              ...item,
+              categories: cats.includes(c) ? cats : [...cats, c],
+            });
+          }
         } else {
-          existing.categories = Array.from(new Set([...getNoteCategories(existing), ...getNoteCategories(item), c]));
-          if ((!existing.links || existing.links.length === 0) && Array.isArray(item.links) && item.links.length > 0) {
-            existing.links = item.links;
+          const mergedCats = Array.from(new Set([...getNoteCategories(existing), ...getNoteCategories(item), c]));
+          const cloned = byId.get(item.id) === item ? { ...existing } : { ...existing };
+          cloned.categories = mergedCats;
+          if ((!cloned.links || cloned.links.length === 0) && Array.isArray(item.links) && item.links.length > 0) {
+            cloned.links = item.links;
           }
-          if (!existing.embeddingUpdatedAt && item.embeddingUpdatedAt) {
-            existing.embeddingUpdatedAt = item.embeddingUpdatedAt;
-            existing.embeddingModel = item.embeddingModel || existing.embeddingModel;
+          if (!cloned.embeddingUpdatedAt && item.embeddingUpdatedAt) {
+            cloned.embeddingUpdatedAt = item.embeddingUpdatedAt;
+            cloned.embeddingModel = item.embeddingModel || cloned.embeddingModel;
           }
+          byId.set(item.id, cloned);
         }
       }
       actualCatCounts[c] = seenInCat.size;

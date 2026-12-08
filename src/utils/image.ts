@@ -63,41 +63,57 @@ function canvasToBlob(canvas: HTMLCanvasElement, type: string, quality?: number)
 
 // 이미지 압축 (문서/텍스트 가독성을 위해 고해상도 2560px, 품질 0.88 기본 적용)
 export async function compressImage(file: File, maxW = 2560, maxH = 2560, quality = 0.88): Promise<Blob> {
-  // OS 파일 핸들/클립보드 스트림이 비동기 경계나 input 초기화 후 무효화되는 현상(ERR_UPLOAD_FILE_CHANGED 등)을
-  // 방지하기 위해 즉시 메모리 버퍼(Blob)로 복사한다.
-  const rawBuffer = await withTimeout(file.arrayBuffer(), 10000, '이미지 파일을 읽는 중 시간이 초과되었습니다.');
   const mimeType = file.type || 'image/jpeg';
-  const memoryBlob = new Blob([rawBuffer], { type: mimeType });
+
+  const toSafeMemoryBlob = async (): Promise<Blob> => {
+    const rawBuffer = await withTimeout(file.arrayBuffer(), 10000, '이미지 파일을 읽는 중 시간이 초과되었습니다.');
+    return new Blob([rawBuffer], { type: mimeType });
+  };
 
   // GIF는 애니메이션 보존을 위해 메모리 복사본을 그대로 업로드
-  if (mimeType === 'image/gif') return memoryBlob;
+  if (mimeType === 'image/gif') {
+    return toSafeMemoryBlob();
+  }
 
-  const decoded = await decodeImage(memoryBlob);
+  // 고화소(12~50MP) 원본 전체를 무조건 ArrayBuffer로 선복사하지 않고 바로 디코딩을 우선 시도하여 피크 RAM 절반 절감
+  let fallbackSafeBlob: Blob | null = null;
+  let decoded: { source: CanvasImageSource; width: number; height: number; close: () => void };
+  try {
+    decoded = await decodeImage(file);
+  } catch {
+    fallbackSafeBlob = await toSafeMemoryBlob();
+    decoded = await decodeImage(fallbackSafeBlob);
+  }
+
+  let canvas: HTMLCanvasElement | null = null;
   try {
     let w = decoded.width;
     let h = decoded.height;
     const needsResize = w > maxW || h > maxH;
 
-    // 이미 충분히 작고 웹 친화적인 포맷이면 재인코딩 생략 (메모리에 복사된 안전 Blob 반환)
+    // 이미 충분히 작고(1.5MB 이하) 웹 친화적인 포맷이면 재인코딩 생략
     const webFriendly = mimeType === 'image/jpeg' || mimeType === 'image/png' || mimeType === 'image/webp';
-    if (!needsResize && webFriendly && memoryBlob.size <= PASSTHROUGH_MAX_BYTES) {
-      return memoryBlob;
+    if (!needsResize && webFriendly && file.size <= PASSTHROUGH_MAX_BYTES) {
+      return fallbackSafeBlob || (await toSafeMemoryBlob());
     }
 
     if (needsResize) {
       const ratio = Math.min(maxW / w, maxH / h);
-      w = Math.round(w * ratio);
-      h = Math.round(h * ratio);
+      w = Math.max(1, Math.round(w * ratio));
+      h = Math.max(1, Math.round(h * ratio));
     }
 
-    const canvas = document.createElement('canvas');
+    canvas = document.createElement('canvas');
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return memoryBlob;
+    if (!ctx) return fallbackSafeBlob || (await toSafeMemoryBlob());
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(decoded.source, 0, 0, w, h);
+
+    // 캔버스에 그리기 완료 즉시 원본 비트맵을 먼저 닫아 인코딩 구간의 피크 메모리 축소
+    decoded.close();
 
     // PNG(스크린샷 등 투명도 가능)는 WebP 우선 시도 후 실패 시 JPEG로 폴백
     const isPngLike = mimeType === 'image/png' || mimeType === 'image/webp';
@@ -109,10 +125,17 @@ export async function compressImage(file: File, maxW = 2560, maxH = 2560, qualit
     }
 
     // 재인코딩 결과가 원본보다 크고 리사이즈도 필요 없었다면 메모리 복사본 사용
-    if (!needsResize && webFriendly && blob.size >= memoryBlob.size) return memoryBlob;
+    if (!needsResize && webFriendly && blob.size >= file.size) {
+      return fallbackSafeBlob || (await toSafeMemoryBlob());
+    }
     return blob;
   } finally {
     decoded.close();
+    // 최대 2560x2560(~26.2MB) 캔버스의 RGBA 백킹 스토어·GPU 텍스처 버퍼 즉시 반환
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 

@@ -107,26 +107,28 @@ async function sendLockoutEmailNotification(attempts: number, lockedUntilMs: num
 본인이 시도한 것이 아니라면 다른 사람이 회원님의 메모 열람을 시도했을 가능성이 있으니 계정 보안 상태를 점검하시기 바랍니다.
 `.trim();
 
-  // 1) 보안 웹훅(Cloud Functions 권장) 또는 formsubmit.co AJAX 엔드포인트를 통해 백그라운드 발송
-  const alertEndpoint = ALERT_WEBHOOK_URL || `https://formsubmit.co/ajax/${ALERT_EMAIL}`;
-  try {
-    fetch(alertEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json'
-      },
-      body: JSON.stringify({
-        _subject: subject,
-        email: ALERT_EMAIL,
-        message: messageBody,
-        timestamp: nowStr,
-        unlockTime: lockedDate,
-        userAgent: navigator.userAgent
-      })
-    }).catch(err => console.warn('이메일 통지 발송 API 오류:', err));
-  } catch (e) {
-    console.warn('이메일 통지 발송 실패:', e);
+  // 1) 명시적으로 구성된 자체 보안 웹훅(Cloud Functions 등)이 있는 경우에만 백그라운드 발송
+  //    (미인증 외부 서드파티 서비스로 기기 메타데이터가 전송되지 않도록 보호)
+  if (ALERT_WEBHOOK_URL) {
+    try {
+      fetch(ALERT_WEBHOOK_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json'
+        },
+        body: JSON.stringify({
+          _subject: subject,
+          email: ALERT_EMAIL,
+          message: messageBody,
+          timestamp: nowStr,
+          unlockTime: lockedDate,
+          userAgent: navigator.userAgent
+        })
+      }).catch(err => console.warn('보안 웹훅 통지 오류:', err));
+    } catch (e) {
+      console.warn('보안 웹훅 통지 실패:', e);
+    }
   }
 
   // 2) Firestore에 보안 경고 로그(security_alerts 컬렉션 및 user_meta) 영구 보존
@@ -234,6 +236,7 @@ export function clearPinMetaSyncState(clearLocalStorageKeys = false) {
       localStorage.removeItem(LOCK_PIN_SALT_KEY);
       localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
       localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
+      localStorage.removeItem('mynote_seen_sec_alert_ms');
     } catch {}
   }
 }
@@ -272,6 +275,27 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
   if (remoteFails > localFails && (remoteUntil > Date.now() || localUntil === 0)) {
     try {
       localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
+    } catch {}
+  }
+
+  // 타 기기 또는 이전 세션에서 5회 연속 오류 보안 잠금이 발생했다면 인앱 경고 표시 (1회)
+  const alertMs = data.lastSecurityAlertAt
+    ? (typeof data.lastSecurityAlertAt.toMillis === 'function'
+        ? data.lastSecurityAlertAt.toMillis()
+        : Number(data.lastSecurityAlertAt) || 0)
+    : 0;
+  if (alertMs > 0) {
+    try {
+      const seenKey = 'mynote_seen_sec_alert_ms';
+      const seenRaw = localStorage.getItem(seenKey);
+      if (seenRaw === null) {
+        // 최초 기기 동기화 시 과거 이력은 기준점으로만 기록
+        localStorage.setItem(seenKey, String(alertMs));
+      } else if (alertMs > Number(seenRaw)) {
+        localStorage.setItem(seenKey, String(alertMs));
+        const alertDateStr = new Date(alertMs).toLocaleString('ko-KR');
+        showToast(`🚨 보안 알림: ${alertDateStr}에 PIN 5회 오류 잠금이 발생했습니다`);
+      }
     } catch {}
   }
 

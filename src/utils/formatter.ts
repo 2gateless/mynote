@@ -136,7 +136,11 @@ export function buildVideoEmbed(url: string, index = 0) {
 </div>`;
 }
 
-export async function parseMarkdownBody(rawBody: string): Promise<string> {
+export interface ParseMarkdownOptions {
+  interactiveTasks?: boolean;
+}
+
+export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdownOptions): Promise<string> {
   try {
     await loadMarkdownModules();
   } catch (e) {
@@ -302,18 +306,78 @@ export async function parseMarkdownBody(rawBody: string): Promise<string> {
     });
   }
 
-  // ⑨ 모든 치환 완료 후 최종 DOMPurify 살균 (mXSS 원천 차단, 검증된 동영상 iframe·위키링크 버튼·KaTeX 마크업 허용)
+  // ⑨-a 상세 조회 화면에서는 체크리스트(- [ ] / - [x])를 원탭으로 완료 토글할 수 있도록 인덱스 부여 및 활성화
+  if (options?.interactiveTasks) {
+    let taskSeq = 0;
+    parsedBody = parsedBody.replace(/<input\b([^>]*)>/gi, (full, attrs: string) => {
+      if (!/\btype=["']?checkbox["']?/i.test(attrs)) return full;
+      const isChecked = /\bchecked\b/i.test(attrs);
+      const idx = taskSeq++;
+      return `<input type="checkbox" class="detail-task-cb" data-task-idx="${idx}"${isChecked ? ' checked' : ''} aria-label="체크리스트 항목 ${idx + 1} 완료 전환">`;
+    });
+  }
+
+  // ⑨ 모든 치환 완료 후 최종 DOMPurify 살균 (mXSS 원천 차단, 검증된 동영상 iframe·위키링크 버튼·체크박스·KaTeX 마크업 허용)
   parsedBody = purifyModule.sanitize(parsedBody, {
-    ADD_TAGS: ['iframe', 'button', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd', 'mtext', 'mspace', 'mover', 'munder', 'munderover', 'annotation'],
+    ADD_TAGS: ['iframe', 'button', 'input', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd', 'mtext', 'mspace', 'mover', 'munder', 'munderover', 'annotation'],
     ADD_ATTR: [
-      'target', 'rel', 'loading', 'decoding', 'type',
-      'data-note-id', 'data-note-title',
+      'target', 'rel', 'loading', 'decoding', 'type', 'checked', 'disabled',
+      'data-note-id', 'data-note-title', 'data-task-idx', 'aria-label',
       'allow', 'allowfullscreen', 'frameborder', 'scrolling',
       'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
     ]
   });
 
   return parsedBody;
+}
+
+/**
+ * 마크다운 원문(코드 블록 제외)에서 targetTaskIdx번째(0-based) 체크리스트(`- [ ]` / `- [x]`) 상태를 토글합니다.
+ */
+export function toggleMarkdownTaskAtIndex(
+  rawBody: string,
+  targetTaskIdx: number,
+  explicitChecked?: boolean
+): { body: string; changed: boolean; checked: boolean } {
+  if (!rawBody || targetTaskIdx < 0) {
+    return { body: rawBody, changed: false, checked: false };
+  }
+
+  const codeBlocks: string[] = [];
+  let masked = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(match);
+    return `MYNOTEPHCBTASK${idx}END`;
+  });
+
+  let currentIdx = 0;
+  let changed = false;
+  let finalChecked = false;
+
+  masked = masked.replace(
+    /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\](?=[ \t]|$))/gm,
+    (full, prefix: string, mark: string, suffix: string) => {
+      const idx = currentIdx++;
+      if (idx !== targetTaskIdx) return full;
+      const wasChecked = mark.toLowerCase() === 'x';
+      const nextChecked = explicitChecked !== undefined ? explicitChecked : !wasChecked;
+      finalChecked = nextChecked;
+      const nextMark = nextChecked ? 'x' : ' ';
+      if (nextMark !== (wasChecked ? 'x' : ' ')) {
+        changed = true;
+      }
+      return `${prefix}${nextMark}${suffix}`;
+    }
+  );
+
+  if (!changed) {
+    return { body: rawBody, changed: false, checked: finalChecked };
+  }
+
+  if (codeBlocks.length > 0) {
+    masked = masked.replace(/MYNOTEPHCBTASK(\d+)END/g, (_, i) => codeBlocks[parseInt(i, 10)]);
+  }
+  return { body: masked, changed: true, checked: finalChecked };
 }
 
 // ─────────────────────────────────────────────

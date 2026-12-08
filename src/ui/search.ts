@@ -25,6 +25,7 @@ export interface SearchModuleDeps {
 
 export interface SearchModuleApi {
   resetSearchUI: () => void;
+  openAiConfigModal: () => Promise<void>;
   closeAiConfigModal: () => void;
   doSearch: (keyword: string, fromCacheSync?: boolean) => void;
   restoreSearchScreenIfHasContent: () => boolean;
@@ -149,14 +150,19 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     const fl = $('folders-list');
     const mh = $('folders-meta-header');
     const lc = $('list-content');
+    const qp = $('home-quick-panel');
+    const fab = $('btn-home-quick-add');
     if (appState.searchReturnTarget) {
       if (lc) lc.style.display = visible ? '' : 'none';
       if (fl) fl.style.display = '';
       if (mh) mh.style.display = '';
+      if (fab) fab.style.display = '';
     } else {
       if (lc) lc.style.display = '';
       if (fl) fl.style.display = visible ? '' : 'none';
       if (mh) mh.style.display = visible ? '' : 'none';
+      if (fab) fab.style.display = visible ? '' : 'none';
+      if (!visible && qp) qp.style.display = 'none';
     }
   }
 
@@ -1205,6 +1211,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
   return {
     resetSearchUI,
+    openAiConfigModal,
     closeAiConfigModal,
     doSearch,
     restoreSearchScreenIfHasContent: () => {

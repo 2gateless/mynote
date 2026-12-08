@@ -8,17 +8,20 @@ import {
   syncUserMetaCounts,
   subscribeAllNotes,
   syncMissingNoteBodiesForSearch,
-  migrateLegacyTagsOnce
+  migrateLegacyTagsOnce,
+  flushOfflineCategoryIndexes,
+  fetchAllUserNotesForExport
 } from './services/database';
 import { showToast } from './utils/toast';
-import { stripMarkupForSearch, extractWikiLinks } from './utils/formatter';
+import { stripMarkupForSearch, extractWikiLinks, escHtml, fmtDate, toMillis } from './utils/formatter';
 import {
   initPinModal,
   scheduleInitialPinSetupCheck,
   clearPinMetaSyncState,
   applyPinDataFromUserMeta,
   closePinModalByBack,
-  closePinModalSilently
+  closePinModalSilently,
+  verifyLockPinForNote
 } from './ui/pinModal';
 import { showAppScreen, showRootScreen, initPwaNavigation, currentScreen, registerServiceWorker } from './pwa';
 import { NoteIndexItem } from './types';
@@ -28,9 +31,10 @@ import {
   clearNotesLocalDb,
   hydrateNoteBodiesFromLocalDb,
   releaseNoteBodiesMemoryCache,
-  removeNoteBodiesFromLocalDb
+  removeNoteBodiesFromLocalDb,
+  upsertNoteBodiesToLocalDb
 } from './services/notesCache';
-import { $, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
+import { $, openDialog, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
 import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
 import { initNoteModalModule, NoteModalApi, NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX } from './ui/noteModal';
@@ -67,6 +71,10 @@ let isSearchIndexDirty = true;
 let isNotesByTitleDirty = true;
 let persistCacheTimer: ReturnType<typeof setTimeout> | null = null;
 let bgAllNotesTimer: ReturnType<typeof setTimeout> | null = null;
+let bgHibernateTimer: ReturnType<typeof setTimeout> | null = null;
+let needsLockedEditorReauth = false;
+let isLockedReauthInFlight = false;
+let activeHomeQuickMode: 'pinned' | 'recent' | null = null;
 let hasReconciledMetaOnce = false;
 let pendingAllNotesSubscription = false;
 let hasNotesLoaded = false;
@@ -214,6 +222,7 @@ function updateNotesCache(notes: NoteIndexItem[], persist = true) {
 
   noteModalApi?.refreshNoteLinkListIfOpen();
   listDetailApi?.syncListFromAllNotesCache(notes);
+  syncHomeQuickPanelUI();
 
   const queryToSync = searchApi?.shouldSyncSearchOnCacheUpdate();
   if (queryToSync) {
@@ -415,6 +424,9 @@ function clearAuthCache() {
 
 function stopAllSubscriptions() {
   if (bgAllNotesTimer) { clearTimeout(bgAllNotesTimer); bgAllNotesTimer = null; }
+  if (bgHibernateTimer) { clearTimeout(bgHibernateTimer); bgHibernateTimer = null; }
+  needsLockedEditorReauth = false;
+  document.documentElement.classList.remove('pin-reauth-shield');
   if (notesUnsubscribe) { notesUnsubscribe(); notesUnsubscribe = null; }
   if (metaUnsubscribe) { metaUnsubscribe(); metaUnsubscribe = null; }
   listDetailApi?.stopListSubscription();
@@ -425,6 +437,7 @@ function stopAllSubscriptions() {
   noteModalApi?.closeImageSubModals();
   noteModalApi?.closeModal(true);
   searchApi?.closeAiConfigModal();
+  closeDialog('export-modal');
   noteModalApi?.closeNoteLinkModal();
   closeDialog('del-modal');
   appState.closeImageViewer?.();
@@ -478,7 +491,33 @@ listDetailApi = initListDetailModule({
         schedulePersistSearchCache(appState.allNotesCache);
       }
     }
+    syncHomeQuickPanelUI();
     searchApi.syncSearchResultOnNoteDeleted(noteId, detailFrom);
+  },
+  onCacheNoteRestored: (restoredIndexItem, restoredFullNote) => {
+    if (appState.currentUser?.uid && restoredFullNote.id) {
+      upsertNoteBodiesToLocalDb(appState.currentUser.uid, [
+        {
+          id: restoredFullNote.id,
+          body: restoredFullNote.body || '',
+          locked: !!restoredFullNote.locked,
+          updatedMs: toMillis(restoredFullNote.updatedAt) || toMillis(restoredFullNote.createdAt) || Date.now(),
+        },
+      ]).catch(() => {});
+    }
+    if (Array.isArray(appState.allNotesCache)) {
+      appState.allNotesCache = [
+        restoredIndexItem,
+        ...appState.allNotesCache.filter(n => n.id !== restoredIndexItem.id),
+      ];
+      isSearchIndexDirty = true;
+      isNotesByTitleDirty = true;
+      appState.sortedNotesByTitle = null;
+      if (!notesUnsubscribe) {
+        schedulePersistSearchCache(appState.allNotesCache);
+      }
+    }
+    syncHomeQuickPanelUI();
   },
   onCacheNoteUpdated: (noteId, updated, detailFrom) => {
     handleCacheNoteUpdated(noteId, updated, detailFrom);
@@ -519,6 +558,7 @@ function handleCacheNoteUpdated(
     }
   }
   searchApi.syncSearchResultOnNoteUpdated(noteId, updated, detailFrom);
+  syncHomeQuickPanelUI();
 }
 
 noteModalApi = initNoteModalModule({
@@ -531,10 +571,266 @@ noteModalApi = initNoteModalModule({
   openList: (catId, tag) => listDetailApi.openList(catId, tag),
   openDetail: (note, from) => listDetailApi.openDetail(note, from),
   getDetailFrom: () => listDetailApi.getDetailFrom(),
+  openAiConfigModal: () => { searchApi.openAiConfigModal(); },
   onCacheNoteUpdated: (noteId, updated, detailFrom) => {
     handleCacheNoteUpdated(noteId, updated, detailFrom);
   },
 });
+
+// ── 홈 화면: 고정 메모 / 최근 메모 바로가기 패널 & 빠른 새 메모(FAB) & 인앱 로컬 백업 내보내기
+const btnHomePinned = $('btn-home-pinned') as HTMLButtonElement | null;
+const btnHomeRecent = $('btn-home-recent') as HTMLButtonElement | null;
+const cntHomePinned = $('cnt-home-pinned') as HTMLElement | null;
+const homeQuickPanel = $('home-quick-panel') as HTMLElement | null;
+const btnHomeQuickAdd = $('btn-home-quick-add') as HTMLButtonElement | null;
+
+function syncHomeQuickPanelUI() {
+  const allNotes = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
+  const pinnedNotes = allNotes
+    .filter(n => n?.id && n.pinned)
+    .sort((a, b) => toMillis(b.pinnedAt) - toMillis(a.pinnedAt));
+
+  if (cntHomePinned) {
+    if (pinnedNotes.length > 0) {
+      cntHomePinned.style.display = 'inline-flex';
+      cntHomePinned.textContent = String(pinnedNotes.length);
+    } else {
+      cntHomePinned.style.display = 'none';
+    }
+  }
+
+  if (btnHomePinned) {
+    const isAct = activeHomeQuickMode === 'pinned';
+    btnHomePinned.classList.toggle('active', isAct);
+    btnHomePinned.setAttribute('aria-expanded', String(isAct));
+  }
+  if (btnHomeRecent) {
+    const isAct = activeHomeQuickMode === 'recent';
+    btnHomeRecent.classList.toggle('active', isAct);
+    btnHomeRecent.setAttribute('aria-expanded', String(isAct));
+  }
+
+  if (!homeQuickPanel) return;
+  if (!activeHomeQuickMode || searchApi?.isSearchVisibleOnHome()) {
+    homeQuickPanel.style.display = 'none';
+    homeQuickPanel.innerHTML = '';
+    return;
+  }
+
+  const targetList =
+    activeHomeQuickMode === 'pinned'
+      ? pinnedNotes
+      : allNotes
+          .filter(n => Boolean(n?.id))
+          .slice()
+          .sort((a, b) => {
+            const bMs = Math.max(toMillis(b.updatedAt), toMillis(b.createdAt));
+            const aMs = Math.max(toMillis(a.updatedAt), toMillis(a.createdAt));
+            return bMs - aMs;
+          })
+          .slice(0, 8);
+
+  const headLabel =
+    activeHomeQuickMode === 'pinned'
+      ? `📌 핀 고정된 메모 (${pinnedNotes.length})`
+      : `🕒 최근 작성·수정한 메모 (${targetList.length})`;
+
+  if (targetList.length === 0) {
+    homeQuickPanel.style.display = 'block';
+    homeQuickPanel.innerHTML = `
+      <div class="home-quick-panel-head">
+        <span>${headLabel}</span>
+        <button type="button" class="home-quick-close" data-close-quick="1">닫기 ✕</button>
+      </div>
+      <div style="padding:14px 8px;text-align:center;font-size:13px;color:var(--text-light)">
+        ${!hasNotesLoaded ? '⏳ 메모 목록을 불러오는 중입니다...' : (activeHomeQuickMode === 'pinned' ? '아직 상단에 핀 고정한 메모가 없어요' : '표시할 최근 메모가 없어요')}
+      </div>
+    `;
+    return;
+  }
+
+  const rowsHtml = targetList
+    .map(n => {
+      const cat = CATEGORIES[n.category];
+      const catName = cat ? `${cat.icon} ${cat.name}` : '📝 메모';
+      const dateStr = fmtDate(n.updatedAt || n.createdAt);
+      return `<button type="button" class="home-quick-item" data-quick-note-id="${escHtml(n.id)}">
+        <div class="home-quick-item-main">
+          <div class="home-quick-item-title">${n.locked ? '🔒 ' : ''}${escHtml(n.title || '제목 없음')}</div>
+          <div class="home-quick-item-sub">${escHtml(catName)}${dateStr ? ` · ${escHtml(dateStr)}` : ''}</div>
+        </div>
+        <span style="color:var(--text-light);font-size:15px" aria-hidden="true">${n.pinned ? '📌' : '›'}</span>
+      </button>`;
+    })
+    .join('');
+
+  homeQuickPanel.style.display = 'block';
+  homeQuickPanel.innerHTML = `
+    <div class="home-quick-panel-head">
+      <span>${headLabel}</span>
+      <button type="button" class="home-quick-close" data-close-quick="1">닫기 ✕</button>
+    </div>
+    <div>${rowsHtml}</div>
+  `;
+}
+
+function toggleHomeQuickMode(mode: 'pinned' | 'recent') {
+  ensureSearchIndexReady();
+  ensureAllNotesCache();
+  activeHomeQuickMode = activeHomeQuickMode === mode ? null : mode;
+  syncHomeQuickPanelUI();
+}
+
+if (btnHomePinned) btnHomePinned.onclick = () => toggleHomeQuickMode('pinned');
+if (btnHomeRecent) btnHomeRecent.onclick = () => toggleHomeQuickMode('recent');
+
+if (homeQuickPanel) {
+  homeQuickPanel.addEventListener('click', e => {
+    const target = e.target as HTMLElement;
+    if (target.closest('[data-close-quick]')) {
+      activeHomeQuickMode = null;
+      syncHomeQuickPanelUI();
+      return;
+    }
+    const item = target.closest('[data-quick-note-id]') as HTMLElement | null;
+    if (item?.dataset.quickNoteId) {
+      listDetailApi.clearDetailHistory();
+      listDetailApi.openNoteById(item.dataset.quickNoteId, 'home');
+    }
+  });
+}
+
+if (btnHomeQuickAdd) {
+  btnHomeQuickAdd.onclick = () => {
+    noteModalApi.openAddModal(null);
+  };
+}
+
+// ── 인앱 원클릭 로컬 백업 내보내기 (.json / .md)
+const btnOpenExport = $('btn-open-export');
+const exportModal = $('export-modal');
+const btnExportJson = $('btn-export-json') as HTMLButtonElement | null;
+const btnExportMarkdown = $('btn-export-markdown') as HTMLButtonElement | null;
+const btnExportCancel = $('btn-export-cancel');
+const exportIncludeLockedCb = $('export-include-locked-cb') as HTMLInputElement | null;
+let isExportBusy = false;
+
+function downloadLocalTextFile(content: string, fileName: string, mimeType: string) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    if (a.parentNode) a.parentNode.removeChild(a);
+  }, 300);
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+}
+
+async function handleLocalExport(format: 'json' | 'md') {
+  if (isExportBusy) return;
+  if (!appState.currentUser) {
+    showToast('로그인 후 내보내기를 사용할 수 있어요');
+    return;
+  }
+  const includeLocked = Boolean(exportIncludeLockedCb?.checked);
+  closeDialog('export-modal');
+
+  if (includeLocked) {
+    const ok = await verifyLockPinForNote();
+    if (!ok) {
+      openDialog('export-modal');
+      return;
+    }
+  }
+
+  isExportBusy = true;
+  showToast('메모 백업 파일을 준비하는 중... 📥');
+  try {
+    const notes = await fetchAllUserNotesForExport(includeLocked);
+    if (notes.length === 0) {
+      showToast('내보낼 메모가 없습니다');
+      return;
+    }
+    const now = new Date();
+    const dateStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    if (format === 'json') {
+      const payload = {
+        app: 'MyNote',
+        exportedAt: now.toISOString(),
+        totalCount: notes.length,
+        includeLocked,
+        notes: notes.map(n => ({
+          id: n.id,
+          title: n.title,
+          category: n.category,
+          categories: getNoteCategories(n),
+          tags: getNoteTags(n),
+          keywords: n.keywords || '',
+          pinned: !!n.pinned,
+          locked: !!n.locked,
+          createdAtMs: toMillis(n.createdAt) || null,
+          updatedAtMs: toMillis(n.updatedAt) || null,
+          images: n.images || [],
+          body: n.body || '',
+        })),
+      };
+      downloadLocalTextFile(
+        JSON.stringify(payload, null, 2),
+        `mynote_backup_${dateStamp}.json`,
+        'application/json;charset=utf-8'
+      );
+    } else {
+      const lines: string[] = [
+        `# MyNote 전체 메모 백업 (${dateStamp})`,
+        ``,
+        `- 총 메모 수: ${notes.length}건${includeLocked ? ' (잠금 메모 포함)' : ' (잠금 메모 제외)'}`,
+        ``,
+      ];
+      for (const [catId, catInfo] of Object.entries(CATEGORIES)) {
+        const catNotes = notes.filter(n => (n.category || getNoteCategories(n)[0]) === catId);
+        if (catNotes.length === 0) continue;
+        lines.push(`---`, ``, `## ${catInfo.icon} ${catInfo.name} (${catNotes.length})`, ``);
+        for (const n of catNotes) {
+          const tags = getNoteTags(n).map(t => `#${t}`).join(' ');
+          const dateStr = fmtDate(n.createdAt);
+          lines.push(`### ${n.pinned ? '📌 ' : ''}${n.locked ? '🔒 ' : ''}${n.title || '제목 없음'}`);
+          lines.push(`- 작성일: ${dateStr || '-'}${tags ? ` | 태그: ${tags}` : ''}${n.keywords ? ` | 키워드: ${n.keywords}` : ''}`);
+          lines.push(``, n.body || '', ``);
+        }
+      }
+      downloadLocalTextFile(
+        lines.join('\n'),
+        `mynote_notes_${dateStamp}.md`,
+        'text/markdown;charset=utf-8'
+      );
+    }
+    showToast(`메모 ${notes.length}건을 파일로 저장했어요 ✅`);
+  } catch (e: any) {
+    showToast('백업 파일 생성 실패: ' + (e?.message || '오류'));
+  } finally {
+    isExportBusy = false;
+  }
+}
+
+if (btnOpenExport) {
+  btnOpenExport.onclick = () => {
+    if (exportIncludeLockedCb) exportIncludeLockedCb.checked = false;
+    openDialog('export-modal');
+  };
+}
+if (btnExportCancel) btnExportCancel.onclick = () => closeDialog('export-modal');
+if (btnExportJson) btnExportJson.onclick = () => handleLocalExport('json');
+if (btnExportMarkdown) btnExportMarkdown.onclick = () => handleLocalExport('md');
+if (exportModal) {
+  exportModal.addEventListener('click', e => {
+    if ((e.target as HTMLElement).id === 'export-modal') closeDialog('export-modal');
+  });
+}
 
 // ── 홈 폴더 목록 동적 렌더링 및 이벤트 위임
 const foldersList = $('folders-list');
@@ -605,6 +901,7 @@ initAuthListener(
     renderUserBar(user);
     showRootScreen('app');
     loadAllCounts();
+    flushOfflineCategoryIndexes().catch(() => {});
 
     const targetCat = listDetailApi.getPendingListCat() || (currentScreen() === 'list' ? appState.currentCat : null);
     if (targetCat) {
@@ -662,7 +959,8 @@ if (btnLogin) {
   };
 }
 
-const handleSignOut = () => {
+const handleSignOut = async () => {
+  await listDetailApi.flushPendingDeleteImmediate().catch(() => {});
   clearAuthCache();
   logout();
 };
@@ -686,6 +984,11 @@ initPinModal();
 initPwaNavigation((screen) => {
   if (screen === 'ai-config-modal') {
     searchApi.closeAiConfigModal();
+    history.pushState(null, '', location.href);
+    return;
+  }
+  if (screen === 'export-modal') {
+    closeDialog('export-modal');
     history.pushState(null, '', location.href);
     return;
   }
@@ -748,19 +1051,74 @@ initPwaNavigation((screen) => {
 
 registerServiceWorker();
 
-// ── 모바일 백그라운드 전환 시 임시 메모리 반납 & 포그라운드 복귀/네트워크 재연결 리스너
+// ── 모바일 백그라운드 전환 시 임시 메모리 반납 · 잠금 메모 자동 보호 · 리스너 절전 & 포그라운드 복귀
+const BG_LISTENER_HIBERNATE_MS = 60_000;
+
 const handleForegroundResume = () => {
   if (document.visibilityState === 'hidden') {
-    // 앱이 백그라운드로 내려갈 때 검색/벡터/상세 임시 RAM 캐시를 반납해 모바일 OS 강제 종료(OOM) 예방
+    // 1) 앱이 백그라운드로 내려갈 때 검색/벡터/상세 임시 RAM 캐시를 반납해 모바일 OS 강제 종료(OOM) 예방
     releaseTransientMemoryCaches();
+
+    // 2) 잠긴 메모가 열려 있던 경우 타인 노출을 즉시 차단
+    listDetailApi.protectLockedDetailOnBackground();
+    if (noteModalApi.isLockedEditorOpen()) {
+      if (!noteModalApi.isEditorDirty()) {
+        noteModalApi.closeModal(true);
+      } else {
+        needsLockedEditorReauth = true;
+        document.documentElement.classList.add('pin-reauth-shield');
+      }
+    }
+
+    // 3) 백그라운드 상태가 60초 이상 지속되면 다중 실시간 Firestore 리스너를 일시 절전하여 배터리·RAM 보호
+    if (bgHibernateTimer) clearTimeout(bgHibernateTimer);
+    bgHibernateTimer = setTimeout(() => {
+      bgHibernateTimer = null;
+      if (document.visibilityState === 'hidden') {
+        if (notesUnsubscribe) {
+          notesUnsubscribe();
+          notesUnsubscribe = null;
+        }
+        listDetailApi.stopListSubscription();
+      }
+    }, BG_LISTENER_HIBERNATE_MS);
     return;
   }
-  if (document.visibilityState === 'visible' && appState.currentUser) {
-    // 폰 등 다른 기기에서 추가된 메모를 즉시 반영할 수 있도록 인덱스 동기화 상태 점검
-    ensureAllNotesCache();
-    if (currentScreen() === 'list' && appState.currentCat) {
-      if (listDetailApi.getListNotesCache().length === 0 || !listDetailApi.hasActiveListSubscription()) {
-        listDetailApi.loadList(appState.currentCat, true);
+
+  if (document.visibilityState === 'visible') {
+    if (bgHibernateTimer) {
+      clearTimeout(bgHibernateTimer);
+      bgHibernateTimer = null;
+    }
+
+    if (needsLockedEditorReauth && !isLockedReauthInFlight) {
+      isLockedReauthInFlight = true;
+      verifyLockPinForNote()
+        .then(ok => {
+          needsLockedEditorReauth = false;
+          document.documentElement.classList.remove('pin-reauth-shield');
+          if (!ok) {
+            noteModalApi.closeModal(true);
+            listDetailApi.protectLockedDetailOnBackground();
+          }
+        })
+        .catch(() => {
+          needsLockedEditorReauth = false;
+          document.documentElement.classList.remove('pin-reauth-shield');
+          noteModalApi.closeModal(true);
+        })
+        .finally(() => {
+          isLockedReauthInFlight = false;
+        });
+    }
+
+    if (appState.currentUser) {
+      flushOfflineCategoryIndexes().catch(() => {});
+      ensureAllNotesCache();
+      if (currentScreen() === 'list' && appState.currentCat) {
+        if (listDetailApi.getListNotesCache().length === 0 || !listDetailApi.hasActiveListSubscription()) {
+          listDetailApi.loadList(appState.currentCat, true);
+        }
       }
     }
   }
@@ -768,14 +1126,19 @@ const handleForegroundResume = () => {
 document.addEventListener('visibilitychange', handleForegroundResume);
 window.addEventListener('pageshow', handleForegroundResume);
 window.addEventListener('online', () => {
-  if (appState.currentUser && currentScreen() === 'list' && appState.currentCat) {
-    listDetailApi.loadList(appState.currentCat, true);
+  if (appState.currentUser) {
+    flushOfflineCategoryIndexes().catch(() => {});
+    ensureAllNotesCache();
+    if (currentScreen() === 'list' && appState.currentCat) {
+      listDetailApi.loadList(appState.currentCat, true);
+    }
   }
 });
 
 // ── PC 사용자를 위한 전역 키보드 단축키 (Ctrl+S 저장, Ctrl+K 또는 / 검색, Esc 닫기/뒤로가기)
 const DIALOG_SCREENS: Record<string, string> = {
   'ai-config-modal': 'ai-config-modal',
+  'export-modal': 'export-modal',
   'pin-modal': 'pin-modal',
   'img-crop-modal': 'img-crop-modal',
   'img-source-modal': 'img-source-modal',

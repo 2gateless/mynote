@@ -19,6 +19,7 @@ import {
   computeProximityRerankBonus,
   encryptAiConfigWithPin,
   decryptAiConfigWithPin,
+  parseSuggestedMetaJson,
   EMBEDDING_VERSION,
   EMBEDDING_DIM
 } from '../src/services/ai';
@@ -132,5 +133,12 @@ describe('ai 서비스 순수 함수', () => {
     expect(decrypted).toEqual(original);
 
     await expect(decryptAiConfigWithPin(encrypted, '9999', 'user_uid_1')).rejects.toThrow();
+  });
+
+  it('parseSuggestedMetaJson은 허용된 하위 태그만 필터링하고 코드펜스가 포함된 JSON에서도 키워드를 정제 추출해야 한다', () => {
+    const raw = '```json\n{"tags": ["물리", "허용안된태그", "수학"], "keywords": ["#양자역학", "슈뢰딩거", "양자역학", "파동함수"]}\n```';
+    const parsed = parseSuggestedMetaJson(raw, ['물리', '수학', '화학']);
+    expect(parsed.tags).toEqual(['물리', '수학']);
+    expect(parsed.keywords).toEqual(['양자역학', '슈뢰딩거', '파동함수']);
   });
 });

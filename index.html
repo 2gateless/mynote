@@ -10,15 +10,21 @@
 <link rel="icon" type="image/png" href="icon-192.png">
 <link rel="manifest" href="manifest.json?v=2">
 <link rel="apple-touch-icon" href="icon-192.png">
-<meta name="theme-color" content="#7BAEC8">
+<meta name="theme-color" content="#F7F4EB">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="MyNote">
 <meta name="browsermode" content="application">
   <style>
-    /* 외부 CSS/JS 다운로드 전에도 캐시가 있으면 로딩 화면 없이 첫 화면(#app)을 0ms 즉시 표시 */
+    /* 외부 CSS/JS 다운로드 전 미스타일 화면(로그인·접근거부·비활성 서브화면·모달) 찰나 노출(FOUC) 원천 차단 */
+    html, body { background: #F7F4EB; color: #1C1C1E; margin: 0; padding: 0; }
+    #auth-screen, #denied-screen, #app, .screen:not(.active), dialog:not([open]), [popover]:not(:popover-open) { display: none; }
+    html:not(.has-cached-auth) #loading-screen {
+      position: fixed; inset: 0; background: #F7F4EB;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 999;
+    }
     html.has-cached-auth #loading-screen { display: none !important; }
-    html.has-cached-auth #app { display: block; }
+    html.has-cached-auth #app { display: flex; flex-direction: column; min-height: 100vh; }
   </style>
   <script>
     (function() {
@@ -34,12 +40,6 @@
 <body>
 <!-- Loading -->
 <div id="loading-screen">
-  <script>
-    /* DOM 파싱 즉시 캐시 존재 여부를 확인하여 로딩 화면 블로킹 원천 차단 */
-    if (localStorage.getItem('mynote_user_cache')) {
-      document.getElementById('loading-screen').style.display = 'none';
-    }
-  </script>
   <div style="font-size:52px;margin-bottom:16px">📝</div>
   <div class="spinner"></div>
   <p style="color:var(--text-light);font-size:14px">MyNote 불러오는 중...</p>
@@ -77,7 +77,7 @@
     <div class="folders-header">
       <div style="display: flex; align-items: center; gap: 10px;">
         <h1 class="folders-title">MyNote</h1>
-        <img src="/src/notes.jpg" alt="MyNote Icon" width="44" height="44" fetchpriority="high" decoding="async" style="width: 44px; height: 44px; border-radius: 10px; object-fit: cover;">
+        <img src="/src/notes.jpg" alt="MyNote Icon" width="44" height="44" fetchpriority="high" decoding="sync" style="width: 44px; height: 44px; border-radius: 10px; object-fit: cover;">
       </div>
       <div class="folders-actions">
         <button type="button" class="btn-icon-folders" id="btn-toggle-search" title="검색 토글" aria-label="검색 열기 또는 닫기">
@@ -107,10 +107,20 @@
     <div id="ai-rag-container" style="display:none"></div>
     <div id="search-results"></div>
 
-    <!-- 최상단 구분 바 위 메타 (총 메모 개수) -->
+    <!-- 최상단 구분 바 위 메타 (고정·최근 바로가기 칩 & 총 메모 개수) -->
     <div class="folders-meta-header" id="folders-meta-header">
+      <div class="home-quick-tabs" id="home-quick-tabs">
+        <button type="button" class="home-quick-chip" id="btn-home-pinned" aria-expanded="false" title="모든 카테고리의 핀 고정 메모 모아보기">
+          <span>📌 고정됨</span>
+          <span class="home-quick-badge" id="cnt-home-pinned" style="display:none">0</span>
+        </button>
+        <button type="button" class="home-quick-chip" id="btn-home-recent" aria-expanded="false" title="최근 작성하거나 수정한 메모 바로 열기">
+          <span>🕒 최근 메모</span>
+        </button>
+      </div>
       <span class="total-notes-count" id="cnt-total-notes">0</span>
     </div>
+    <div class="home-quick-panel" id="home-quick-panel" style="display:none"></div>
 
     <!-- 카테고리 리스트 (Folders) -->
     <div class="folders-list" id="folders-list">
@@ -157,8 +167,13 @@
     <div class="user-bar" id="user-bar">
       <div id="user-bar-avatar"></div>
       <span class="user-bar-name" id="user-bar-name"></span>
+      <button type="button" class="btn-export-sm" id="btn-open-export" title="내 메모 로컬 파일로 백업 내보내기">📥 백업</button>
       <button class="btn-logout-sm" id="btn-logout">로그아웃</button>
     </div>
+    <button type="button" class="btn-home-fab" id="btn-home-quick-add" title="새 메모 바로 작성" aria-label="새 메모 바로 작성">
+      <span aria-hidden="true">✏️</span>
+      <span>새 메모</span>
+    </button>
     <div class="app-footer">2026 Winter, Antigravity, JHS v2.4</div>
     <script>
       /* JS 모듈(Firebase SDK 등) 다운로드 전 첫 페인트(0ms)에 총 메모 개수·카테고리 개수·유저바를 즉시 렌더링 */
@@ -183,7 +198,10 @@
           var rawUser = localStorage.getItem('mynote_user_cache');
           if (rawUser) {
             var appEl = document.getElementById('app');
-            if (appEl) appEl.style.display = 'block';
+            if (appEl) {
+              appEl.style.display = 'flex';
+              appEl.style.flexDirection = 'column';
+            }
             var user = JSON.parse(rawUser);
             var nameEl = document.getElementById('user-bar-name');
             if (nameEl) nameEl.textContent = user.displayName || user.email || '';
@@ -193,6 +211,7 @@
                 av.className = 'user-bar-avatar';
                 var img = document.createElement('img');
                 img.src = user.photoURL;
+                img.setAttribute('data-photo-url', user.photoURL);
                 img.alt = '';
                 av.appendChild(img);
               } else {
@@ -264,16 +283,30 @@
     <div class="form-group" id="keywords-form-group">
       <div class="form-label-row">
         <label class="form-label" for="note-keywords" style="margin-bottom:0">검색용 키워드 (쉼표 또는 엔터로 구분)</label>
-        <button type="button" class="btn-keyword-append" id="btn-keyword-append" title="맨 뒤에 새 키워드 이어서 추가">+ 추가</button>
+        <div class="keyword-label-actions">
+          <button type="button" class="btn-ai-suggest-meta" id="btn-ai-suggest-meta" title="본문을 분석해 하위 태그와 검색 키워드를 자동 추천합니다">✨ AI 추천</button>
+          <button type="button" class="btn-keyword-append" id="btn-keyword-append" title="맨 뒤에 새 키워드 이어서 추가">+ 추가</button>
+        </div>
       </div>
       <textarea class="form-input keyword-textarea" id="note-keywords" rows="1" enterkeyhint="done" placeholder="예: 영수증, 출장, 중요 (엔터로 쉼표 자동 입력)" maxlength="150"></textarea>
       <div class="keyword-chips-preview" id="keyword-chips-preview" style="display:none"></div>
     </div>
     <div class="form-group" style="margin-bottom:8px">
-      <label class="form-label" for="note-body">내용</label>
+      <div class="form-label-row" style="margin-bottom:6px">
+        <label class="form-label" for="note-body" style="margin-bottom:0">내용</label>
+        <div class="md-quick-bar" id="md-quick-bar" role="toolbar" aria-label="마크다운 빠른 서식">
+          <button type="button" class="md-chip-btn" data-md-action="task" title="체크리스트 할 일 삽입">☐ 할일</button>
+          <button type="button" class="md-chip-btn" data-md-action="bullet" title="글머리 목록 삽입">• 목록</button>
+          <button type="button" class="md-chip-btn" data-md-action="bold" title="굵은 글씨"><b>B</b></button>
+          <button type="button" class="md-chip-btn" data-md-action="heading" title="소제목 (##)">H2</button>
+          <button type="button" class="md-chip-btn" data-md-action="code" title="코드 서식">`코드`</button>
+          <button type="button" class="md-chip-btn" data-md-action="hr" title="구분선 삽입">―</button>
+        </div>
+      </div>
       <textarea class="form-textarea" id="note-body" placeholder="메모 내용을 입력하세요..."></textarea>
       <input type="file" id="inline-img-input" accept="image/*" style="display:none">
       <input type="file" id="camera-img-input" accept="image/*" capture="environment" style="display:none">
+      <input type="file" id="ocr-img-input" accept="image/*" style="display:none">
     </div>
     <div class="modal-sticky-footer" id="note-modal-footer">
       <div class="note-tools-bar">
@@ -453,6 +486,13 @@
           <small>기존 문서 사진의 여백을 자르거나 보정 후 삽입</small>
         </span>
       </button>
+      <button type="button" class="img-source-option" id="btn-img-source-ocr">
+        <span class="img-source-icon" aria-hidden="true">📄</span>
+        <span class="img-source-text">
+          <strong>사진에서 글자만 추출 (AI OCR)</strong>
+          <small>문서·책·영수증 사진 속 글자를 읽어 텍스트로 본문에 입력</small>
+        </span>
+      </button>
     </div>
     <button type="button" class="btn-secondary" id="btn-img-source-cancel" style="width:100%;margin-top:10px">취소</button>
   </div>
@@ -488,11 +528,44 @@
       <button type="button" class="img-crop-tool-btn" id="btn-crop-autotrim">📄 문서 자동 트림</button>
       <button type="button" class="img-crop-tool-btn" id="btn-crop-enhance" aria-pressed="false">🔆 문서 선명화</button>
       <button type="button" class="img-crop-tool-btn" id="btn-crop-rotate">↻ 90° 회전</button>
+      <button type="button" class="img-crop-tool-btn" id="btn-crop-ocr" aria-pressed="false" title="체크 시 다듬은 이미지 아래에 사진 속 글자도 텍스트로 함께 추출합니다">📝 글자도 추출</button>
     </div>
     <div class="img-crop-actions">
       <button type="button" class="img-crop-btn-cancel" id="btn-crop-cancel">취소</button>
       <button type="button" class="img-crop-btn-confirm" id="btn-crop-confirm">✓ 확인 · 메모에 올리기</button>
     </div>
+  </div>
+</dialog>
+
+<!-- 로컬 백업 내보내기 모달 (Native <dialog>) -->
+<dialog class="modal-overlay" id="export-modal" closedby="any" aria-labelledby="export-modal-title">
+  <div class="img-source-sheet export-modal-box">
+    <div class="modal-handle" aria-hidden="true"></div>
+    <h2 id="export-modal-title">📥 내 메모 로컬 백업 내보내기</h2>
+    <p style="font-size:12.5px;color:var(--text-light);line-height:1.5;margin-bottom:12px">
+      현재 계정의 메모들을 이 기기에 파일로 안전하게 내려받습니다.
+    </p>
+    <label class="export-lock-opt">
+      <input type="checkbox" id="export-include-locked-cb">
+      <span>🔒 잠금 메모도 포함하기 (4자리 PIN 인증 필요)</span>
+    </label>
+    <div class="img-source-options" style="margin-top:10px">
+      <button type="button" class="img-source-option primary" id="btn-export-json">
+        <span class="img-source-icon" aria-hidden="true">📦</span>
+        <span class="img-source-text">
+          <strong>JSON 전체 데이터로 저장 (.json)</strong>
+          <small>제목·본문·카테고리·태그·키워드·첨부 이미지 URL 원본 보존</small>
+        </span>
+      </button>
+      <button type="button" class="img-source-option" id="btn-export-markdown">
+        <span class="img-source-icon" aria-hidden="true">📝</span>
+        <span class="img-source-text">
+          <strong>카테고리별 Markdown 문서로 저장 (.md)</strong>
+          <small>어디서나 바로 읽고 활용할 수 있는 통합 마크다운 노트북</small>
+        </span>
+      </button>
+    </div>
+    <button type="button" class="btn-secondary" id="btn-export-cancel" style="width:100%;margin-top:10px">닫기</button>
   </div>
 </dialog>
 

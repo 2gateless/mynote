@@ -14,7 +14,7 @@ import {
 import { escHtml, scoreKoreanTitleMatch, highlightKoreanTitleMatch } from '../utils/formatter';
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
-import { openPinModal, syncPinFromUserMeta, getStoredLockPin } from './pinModal';
+import { openPinModal, syncPinFromUserMeta, getStoredLockPin, requestVerifiedPin } from './pinModal';
 import { Note, NoteIndexItem } from '../types';
 import { $, insertAtCursor, openDialog, closeDialog, isDialogOpen } from './dom';
 import { createBodyInsertStateController, LiveBodySelectionInput } from './bodyInsertState';
@@ -32,6 +32,7 @@ export interface NoteModalDeps {
   openList: (catId: string, tag?: string | null) => void;
   openDetail: (note: Note, from?: string) => Promise<void>;
   getDetailFrom: () => string;
+  openAiConfigModal?: () => void;
   onCacheNoteUpdated: (
     noteId: string,
     updated: Partial<NoteIndexItem> & { body?: string; locked?: boolean; title?: string },
@@ -40,13 +41,15 @@ export interface NoteModalDeps {
 }
 
 export interface NoteModalApi {
-  openAddModal: () => void;
+  openAddModal: (preferredCatId?: string | null) => void;
   openEditModal: (note: Note) => void;
   closeModal: (saved?: boolean) => void;
   requestCloseModal: (saved?: boolean) => boolean;
   closeNoteLinkModal: () => void;
   closeImageSubModals: () => void;
   isNoteLinkModalOpen: () => boolean;
+  isLockedEditorOpen: () => boolean;
+  isEditorDirty: () => boolean;
   refreshNoteLinkListIfOpen: () => void;
   clearDraftTimer: () => void;
   invalidateEmbeddingPipeline: (noteId: string) => void;
@@ -78,11 +81,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const inlineImgBtn = $('inline-img-btn') as HTMLButtonElement | null;
   const inlineImgInput = $('inline-img-input') as HTMLInputElement | null;
   const cameraImgInput = $('camera-img-input') as HTMLInputElement | null;
+  const ocrImgInput = $('ocr-img-input') as HTMLInputElement | null;
   const imgSourceModal = $('img-source-modal') as HTMLElement | null;
   const noteBodyEl = $('note-body') as HTMLTextAreaElement | null;
   const noteKeywordsEl = $('note-keywords') as (HTMLTextAreaElement | HTMLInputElement) | null;
   const keywordChipsPreviewEl = $('keyword-chips-preview') as HTMLElement | null;
   const btnKeywordAppend = $('btn-keyword-append') as HTMLButtonElement | null;
+  const btnAiSuggestMeta = $('btn-ai-suggest-meta') as HTMLButtonElement | null;
+  const mdQuickBar = $('md-quick-bar') as HTMLElement | null;
+  const LAST_CAT_STORAGE_KEY = 'mynote_last_used_cat_v1';
 
   let noteLinkRenderLimit = 80;
   let activeNoteLinkIndex = -1;
@@ -103,7 +110,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   let imagePastePlaceholderSeq = 0;
   let galleryPickNeedsCrop = false;
   let isAwaitingExternalPicker = false;
-  const IMG_UPLOAD_PLACEHOLDER_RE = /\n?!\[이미지 업로드 중\.\.\. #\d+\]\(\)\n?/g;
+  let currentPinnedState = false;
+  const IMG_UPLOAD_PLACEHOLDER_RE = /\n?(?:!\[이미지 업로드 중\.\.\. #\d+\]\(\)|\[📝 글자 추출 중\.\.\. #\d+\])\n?/g;
   function stripImageUploadPlaceholders(raw: string): string {
     return raw.replace(IMG_UPLOAD_PLACEHOLDER_RE, '\n');
   }
@@ -143,6 +151,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const deletedNoteIds = new Set<string>();
 
   function invalidateEmbeddingPipeline(noteId: string) {
+    if (deletedNoteIds.size > 200) {
+      const oldest = deletedNoteIds.values().next().value;
+      if (oldest) deletedNoteIds.delete(oldest);
+    }
     deletedNoteIds.add(noteId);
     embeddingPipelineSeqMap.set(noteId, (embeddingPipelineSeqMap.get(noteId) || 0) + 1);
   }
@@ -242,13 +254,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function setPinToggleUI(isPinned: boolean) {
-    const cb = $('note-pinned') as HTMLInputElement | null;
-    const wrap = $('pin-toggle-wrap');
-    if (cb) cb.checked = isPinned;
-    if (wrap) {
-      wrap.classList.toggle('active', isPinned);
-      wrap.title = isPinned ? '핀 고정됨 (클릭 시 해제)' : '핀 고정';
-    }
+    currentPinnedState = isPinned;
   }
 
   function normalizeKeywordsString(raw: string): string {
@@ -303,13 +309,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const titleEl = $('note-title') as HTMLInputElement | null;
     const bodyEl = $('note-body') as HTMLTextAreaElement | null;
     const keywordsEl = $('note-keywords') as (HTMLInputElement | HTMLTextAreaElement) | null;
-    const pinnedEl = $('note-pinned') as HTMLInputElement | null;
     const lockedEl = $('note-locked') as HTMLInputElement | null;
     return {
       title: (titleEl?.value || '').trim(),
       body: stripImageUploadPlaceholders(bodyEl?.value || '').trim(),
       keywords: normalizeKeywordsString(keywordsEl?.value || ''),
-      pinned: !!pinnedEl?.checked,
+      pinned: currentPinnedState,
       locked: !!lockedEl?.checked,
       categories: getSelectedCategoriesFromUI(),
       tags: getSelectedTagsFromUI()
@@ -1031,13 +1036,18 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     return true;
   }
 
-  function openAddModal() {
+  function openAddModal(preferredCatId?: string | null) {
     modalSessionToken++;
     appState.editingNoteId = null;
     appState.existingImages = [];
     sessionUploadedInlineImages = [];
     resetInlineImgBtn(true);
-    const catId = appState.currentCat || Object.keys(CATEGORIES)[0];
+    let savedLastCat = '';
+    try {
+      savedLastCat = localStorage.getItem(LAST_CAT_STORAGE_KEY) || '';
+    } catch {}
+    const candidateCat = preferredCatId || appState.currentCat || savedLastCat;
+    const catId = candidateCat && candidateCat in CATEGORIES ? candidateCat : Object.keys(CATEGORIES)[0];
 
     try {
       const rawDraft = localStorage.getItem(NOTE_DRAFT_KEY);
@@ -1612,6 +1622,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
       } catch (err) {
         console.warn('백그라운드 임베딩 파이프라인 처리 오류:', err);
+      } finally {
+        if (embeddingPipelineSeqMap.get(noteId) === seq) {
+          embeddingPipelineSeqMap.delete(noteId);
+        }
       }
     })();
   }
@@ -1624,7 +1638,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
     const titleEl = $('note-title') as HTMLInputElement | null;
     const bodyEl = $('note-body') as HTMLTextAreaElement | null;
-    const pinnedEl = $('note-pinned') as HTMLInputElement | null;
     const lockedEl = $('note-locked') as HTMLInputElement | null;
     const keywordsEl = $('note-keywords') as (HTMLInputElement | HTMLTextAreaElement) | null;
 
@@ -1632,12 +1645,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const body = bodyEl ? stripImageUploadPlaceholders(bodyEl.value).trim() : '';
     const categories = getSelectedCategoriesFromUI();
     const category = categories[0] || appState.currentCat || Object.keys(CATEGORIES)[0];
+    try {
+      localStorage.setItem(LAST_CAT_STORAGE_KEY, category);
+    } catch {}
     const tags = getSelectedTagsFromUI();
     const tag = tags[0] || null;
-    // 수정 모달에서 핀 버튼을 제거했으므로 기존 메모 수정 시 기존 핀 상태를 그대로 보존
-    const pinned = pinnedEl
-      ? pinnedEl.checked
-      : (appState.editingNoteId ? !!appState.currentNote?.pinned : false);
+    const pinned = appState.editingNoteId ? (currentPinnedState || !!appState.currentNote?.pinned) : currentPinnedState;
     const locked = lockedEl ? lockedEl.checked : false;
     const keywords = keywordsEl ? normalizeKeywordsString(keywordsEl.value) : '';
 
@@ -1847,7 +1860,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   // 이벤트 바인딩
   const btnAddNote = $('btn-add-note');
-  if (btnAddNote) btnAddNote.onclick = openAddModal;
+  if (btnAddNote) btnAddNote.onclick = () => openAddModal();
 
   const btnCancel = $('btn-cancel');
   if (btnCancel) btnCancel.onclick = () => requestCloseModal(false);
@@ -2118,10 +2131,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     if (openCropEditor) {
       let editedBlob: Blob | null = null;
+      let wantOcrWithImage = false;
       try {
         const cropMod = await getCropModal();
         if (token !== modalSessionToken) return;
         editedBlob = await cropMod.openImageCropModal(file);
+        wantOcrWithImage = cropMod.consumeLastCropOcrRequested();
       } catch (err: any) {
         if (token === modalSessionToken) {
           showToast('사진 편집기 열기 실패: ' + (err?.message || '오류'));
@@ -2150,7 +2165,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       setInlineImgBtnUploading();
       try {
         const inserted = await uploadBlobAndInsertImage(editedBlob, prefix, token, placeholder, targetRange);
-        if (inserted) showToast('다듬은 사진이 본문에 삽입되었어요 📷');
+        if (inserted) {
+          if (wantOcrWithImage) {
+            await runOcrAndInsertText(editedBlob, token);
+          } else {
+            showToast('다듬은 사진이 본문에 삽입되었어요 📷');
+          }
+        }
       } catch (e: any) {
         if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
         if (token === modalSessionToken) {
@@ -2216,7 +2237,90 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const btnImgSourceCamera = $('btn-img-source-camera');
   const btnImgSourceGallery = $('btn-img-source-gallery');
   const btnImgSourceGalleryCrop = $('btn-img-source-gallery-crop');
+  const btnImgSourceOcr = $('btn-img-source-ocr');
   const btnImgSourceCancel = $('btn-img-source-cancel');
+
+  async function ensureAiReadyForAuthoring(): Promise<typeof import('../services/ai') | null> {
+    const ai = await deps.getAi();
+    if (!ai.hasAiCredentials() && appState.currentUser) {
+      await ai.syncAiConfigFromUserMeta(() =>
+        requestVerifiedPin(
+          'AI 설정 복호화',
+          '클라우드에 암호화된 Gemini API 키를 불러오려면 4자리 암호를 입력해주세요'
+        )
+      );
+    }
+    if (!ai.hasAiCredentials()) {
+      showToast('먼저 ⚙️ AI 설정에서 Gemini API 키를 등록해주세요 ✨');
+      deps.openAiConfigModal?.();
+      return null;
+    }
+    return ai;
+  }
+
+  function insertOcrPlaceholder(explicitRange?: { start: number; end: number } | null): string | null {
+    if (!noteBodyEl) return null;
+    const target = resolveBodyInsertRange(explicitRange);
+    const placeholder = `\n[📝 글자 추출 중... #${++imagePastePlaceholderSeq}]\n`;
+    insertAtCursor(noteBodyEl, placeholder, {
+      start: target.start,
+      end: target.end,
+      preventScroll: true,
+    });
+    const nextCaret = target.start + placeholder.length;
+    bodyInsertState.setExplicitSelection({
+      start: nextCaret,
+      end: nextCaret,
+      scrollTop: noteBodyEl.scrollTop,
+    });
+    const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
+    if (modalBox) {
+      scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextCaret);
+    }
+    return placeholder;
+  }
+
+  async function runOcrAndInsertText(
+    source: File | Blob,
+    token: number,
+    explicitRange?: { start: number; end: number } | null
+  ) {
+    const ai = await ensureAiReadyForAuthoring();
+    if (!ai || token !== modalSessionToken) return;
+    const placeholder = insertOcrPlaceholder(explicitRange);
+    activeImageUploadCount++;
+    setInlineImgBtnUploading();
+    showToast('사진 속 글자를 AI로 추출하는 중... 📝');
+    try {
+      let blobToRead: Blob = source;
+      if (source instanceof File) {
+        const imgMod = await deps.getImage();
+        blobToRead = await imgMod.compressImage(source, 2200, 2200, 0.88);
+      }
+      if (token !== modalSessionToken) return;
+      const extracted = await ai.extractTextFromImageBlob(blobToRead);
+      if (token !== modalSessionToken) return;
+      const formatted = `\n${extracted}\n`;
+      if (placeholder) {
+        replaceTextTokenPreservingSelection(placeholder, formatted);
+      } else if (noteBodyEl) {
+        const target = resolveBodyInsertRange(explicitRange);
+        insertAtCursor(noteBodyEl, formatted, { start: target.start, end: target.end, preventScroll: true });
+      }
+      scheduleSaveDraft();
+      showToast('사진 속 글자를 본문에 추출했어요 📄');
+    } catch (e: any) {
+      if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
+      if (token === modalSessionToken) {
+        showToast('글자 추출 실패: ' + (e?.message || '오류'));
+      }
+    } finally {
+      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
+      if (token === modalSessionToken) {
+        resetInlineImgBtn();
+      }
+    }
+  }
 
   if (btnImgSourceCamera) {
     btnImgSourceCamera.onclick = () => {
@@ -2259,6 +2363,26 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       if (inlineImgInput) {
         inlineImgInput.value = '';
         inlineImgInput.click();
+      }
+    };
+  }
+
+  if (btnImgSourceOcr) {
+    btnImgSourceOcr.onclick = async () => {
+      const ai = await ensureAiReadyForAuthoring();
+      if (!ai) {
+        bodyInsertState.onSourceSheetClosed();
+        closeDialog(imgSourceModal);
+        return;
+      }
+      bodyInsertState.chooseExternalPicker({
+        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+      });
+      closeDialog(imgSourceModal);
+      markAwaitingExternalPicker();
+      if (ocrImgInput) {
+        ocrImgInput.value = '';
+        ocrImgInput.click();
       }
     };
   }
@@ -2321,6 +2445,169 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       }
       await handlePickedImageFile(file, 'inline', shouldCrop);
     };
+  }
+
+  if (ocrImgInput) {
+    ocrImgInput.addEventListener('cancel', () => {
+      clearAwaitingExternalPicker();
+      bodyInsertState.cancelExternalPicker();
+    });
+    ocrImgInput.onchange = async e => {
+      const files = (e.target as HTMLInputElement).files;
+      const file = files && files.length > 0 ? files[0] : null;
+      ocrImgInput.value = '';
+      if (!file) {
+        clearAwaitingExternalPicker();
+        bodyInsertState.cancelExternalPicker();
+        return;
+      }
+      const token = modalSessionToken;
+      const targetRange = bodyInsertState.consumeRangeForPickedFile(
+        noteBodyEl ? noteBodyEl.value.length : 0
+      );
+      clearAwaitingExternalPicker();
+      suppressFocusRestoreUntil = Date.now() + 500;
+      savedEditCursor = null;
+      await runOcrAndInsertText(file, token, targetRange);
+    };
+  }
+
+  // ── 1줄 마크다운 빠른 서식 툴바 & AI 태그·키워드 자동 추천
+  if (mdQuickBar && noteBodyEl) {
+    const preserveSelectionBeforeFormat = () => {
+      if (document.activeElement === noteBodyEl) {
+        syncBodySelectionSnapshot(true);
+      }
+    };
+    mdQuickBar.addEventListener('touchstart', preserveSelectionBeforeFormat, { passive: true });
+    mdQuickBar.addEventListener('pointerdown', preserveSelectionBeforeFormat, { passive: true });
+    mdQuickBar.addEventListener('mousedown', e => e.preventDefault());
+    mdQuickBar.addEventListener('click', e => {
+      const btn = (e.target as HTMLElement).closest('[data-md-action]') as HTMLElement | null;
+      if (!btn || !noteBodyEl) return;
+      const action = btn.dataset.mdAction;
+      const range = resolveBodyInsertRange();
+      const val = noteBodyEl.value;
+      const selected = val.slice(range.start, range.end);
+      const needsNewlinePrefix = range.start > 0 && val[range.start - 1] !== '\n';
+      const nl = needsNewlinePrefix ? '\n' : '';
+
+      let insertStr = '';
+      let cursorOffsetFromInsertStart = 0;
+
+      if (action === 'task') {
+        insertStr = `${nl}- [ ] ${selected}`;
+        cursorOffsetFromInsertStart = insertStr.length;
+      } else if (action === 'bullet') {
+        insertStr = `${nl}- ${selected}`;
+        cursorOffsetFromInsertStart = insertStr.length;
+      } else if (action === 'heading') {
+        insertStr = `${nl}## ${selected}`;
+        cursorOffsetFromInsertStart = insertStr.length;
+      } else if (action === 'hr') {
+        insertStr = `${nl}\n---\n`;
+        cursorOffsetFromInsertStart = insertStr.length;
+      } else if (action === 'bold') {
+        insertStr = `**${selected || ''}**`;
+        cursorOffsetFromInsertStart = selected ? insertStr.length : 2;
+      } else if (action === 'code') {
+        insertStr = selected.includes('\n') ? `${nl}\`\`\`\n${selected}\n\`\`\`\n` : `\`${selected || ''}\``;
+        cursorOffsetFromInsertStart = selected ? insertStr.length : 1;
+      } else {
+        return;
+      }
+
+      insertAtCursor(noteBodyEl, insertStr, {
+        start: range.start,
+        end: range.end,
+        preventScroll: true,
+      });
+      const nextPos = range.start + cursorOffsetFromInsertStart;
+      noteBodyEl.setSelectionRange(nextPos, nextPos);
+      bodyInsertState.setExplicitSelection({
+        start: nextPos,
+        end: nextPos,
+        scrollTop: noteBodyEl.scrollTop,
+      });
+      const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
+      if (modalBox) scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextPos);
+      scheduleSaveDraft();
+    });
+  }
+
+  if (btnAiSuggestMeta) {
+    btnAiSuggestMeta.addEventListener('mousedown', e => e.preventDefault());
+    btnAiSuggestMeta.addEventListener('click', async () => {
+      if (btnAiSuggestMeta.disabled) return;
+      const titleVal = (($('note-title') as HTMLInputElement | null)?.value || '').trim();
+      const bodyVal = stripImageUploadPlaceholders(noteBodyEl?.value || '').trim();
+      if (!titleVal && !bodyVal) {
+        showToast('먼저 메모 제목이나 본문 내용을 입력해주세요 ✏️');
+        return;
+      }
+      const ai = await ensureAiReadyForAuthoring();
+      if (!ai) return;
+
+      const token = modalSessionToken;
+      const selectedCats = getSelectedCategoriesFromUI();
+      const allowedTags = Array.from(new Set(selectedCats.flatMap(cid => SUB_TAGS[cid] || [])));
+
+      btnAiSuggestMeta.disabled = true;
+      const prevLabel = btnAiSuggestMeta.textContent;
+      btnAiSuggestMeta.textContent = '⏳ 분석 중...';
+      try {
+        const suggested = await ai.suggestNoteTagsAndKeywords({
+          title: titleVal,
+          body: bodyVal,
+          allowedTags,
+        });
+        if (token !== modalSessionToken) return;
+
+        let appliedTagCount = 0;
+        if (suggested.tags.length > 0) {
+          const currentTags = getSelectedTagsFromUI();
+          const mergedTags = Array.from(new Set([...currentTags, ...suggested.tags]));
+          appliedTagCount = mergedTags.length - currentTags.length;
+          renderTagOptions(selectedCats, mergedTags);
+        }
+
+        let appliedKwCount = 0;
+        if (suggested.keywords.length > 0 && noteKeywordsEl) {
+          const existingKws = noteKeywordsEl.value
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+          const lowerSet = new Set(existingKws.map(k => k.toLowerCase()));
+          for (const kw of suggested.keywords) {
+            if (!lowerSet.has(kw.toLowerCase())) {
+              const candidateJoined = [...existingKws, kw].join(', ');
+              if (candidateJoined.length <= 150) {
+                existingKws.push(kw);
+                lowerSet.add(kw.toLowerCase());
+                appliedKwCount++;
+              }
+            }
+          }
+          noteKeywordsEl.value = existingKws.join(', ');
+          autoResizeKeywordInput();
+          renderKeywordChipsPreview();
+        }
+
+        scheduleSaveDraft();
+        if (appliedTagCount > 0 || appliedKwCount > 0) {
+          showToast(`✨ 태그 ${appliedTagCount}개 · 키워드 ${appliedKwCount}개를 자동 추가했어요`);
+        } else {
+          showToast('이미 적합한 태그·키워드가 모두 반영되어 있어요 ✨');
+        }
+      } catch (e: any) {
+        if (token === modalSessionToken) {
+          showToast('AI 추천 실패: ' + (e?.message || '오류'));
+        }
+      } finally {
+        btnAiSuggestMeta.disabled = false;
+        btnAiSuggestMeta.textContent = prevLabel || '✨ AI 추천';
+      }
+    });
   }
 
   function extractClipboardImageFiles(cd: DataTransfer | null | undefined): File[] {
@@ -2525,14 +2812,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
   }
 
-  const notePinnedCb = $('note-pinned') as HTMLInputElement | null;
-  if (notePinnedCb) {
-    notePinnedCb.addEventListener('change', () => {
-      setPinToggleUI(notePinnedCb.checked);
-      scheduleSaveDraft();
-    });
-  }
-
   const noteModal = $('note-modal');
   if (noteModal) {
     // 비활성 창에서 본문의 원하는 위치를 클릭해 복귀할 때 이전 창 이탈 시점 커서(0 등)가 덮어써지지 않도록 선차단
@@ -2576,6 +2855,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     closeNoteLinkModal,
     closeImageSubModals,
     isNoteLinkModalOpen: () => isDialogOpen(noteLinkModal),
+    isLockedEditorOpen: () => {
+      const modal = $('note-modal');
+      if (!modal || !isDialogOpen(modal)) return false;
+      const lockedCb = $('note-locked') as HTMLInputElement | null;
+      return Boolean(lockedCb?.checked || (appState.editingNoteId && appState.currentNote?.locked));
+    },
+    isEditorDirty: () => isNoteFormDirty(),
     refreshNoteLinkListIfOpen: () => {
       if (isDialogOpen(noteLinkModal)) {
         renderNoteLinkList(noteLinkSearchInput ? noteLinkSearchInput.value : '', false);

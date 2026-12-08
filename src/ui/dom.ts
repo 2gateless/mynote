@@ -114,19 +114,36 @@ export function insertAtCursor(
 export function renderUserBar(user: Pick<User, 'displayName' | 'email' | 'photoURL'>) {
   const av = $('user-bar-avatar');
   const nameEl = $('user-bar-name');
-  if (nameEl) nameEl.textContent = user.displayName || user.email || '';
+  const displayName = user.displayName || user.email || '';
+  if (nameEl && nameEl.textContent !== displayName) {
+    nameEl.textContent = displayName;
+  }
   if (av) {
-    av.textContent = '';
     if (user.photoURL) {
+      const existingImg = av.querySelector('img');
+      if (
+        av.className === 'user-bar-avatar' &&
+        existingImg &&
+        (existingImg.getAttribute('data-photo-url') === user.photoURL ||
+          existingImg.getAttribute('src') === user.photoURL)
+      ) {
+        return;
+      }
+      av.textContent = '';
       av.className = 'user-bar-avatar';
-      // innerHTML 대신 DOM API로 생성 (URL 이스케이프 문제 방지)
+      // innerHTML 대신 DOM API로 생성 (URL 이스케이프 문제 방지 및 중복 재렌더링 깜빡임 차단)
       const img = document.createElement('img');
       img.src = user.photoURL;
+      img.setAttribute('data-photo-url', user.photoURL);
       img.alt = '';
       av.appendChild(img);
     } else {
+      const initial = (user.displayName || 'U')[0].toUpperCase();
+      if (av.className === 'user-bar-avatar-default' && av.textContent === initial && !av.querySelector('img')) {
+        return;
+      }
+      av.textContent = initial;
       av.className = 'user-bar-avatar-default';
-      av.textContent = (user.displayName || 'U')[0].toUpperCase();
     }
   }
 }

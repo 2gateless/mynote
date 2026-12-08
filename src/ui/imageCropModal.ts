@@ -25,6 +25,8 @@ type DragMode = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'w' | 'e';
 let isInitialized = false;
 let workCanvas: HTMLCanvasElement | null = null;
 let enhanceDocMode = false;
+let ocrExtractMode = false;
+let lastConfirmedOcrRequest = false;
 let cropRect: CropRect = { x: 0, y: 0, w: 1, h: 1 };
 let pendingResolve: ((blob: Blob | null) => void) | null = null;
 let isExporting = false;
@@ -370,9 +372,21 @@ function renderPreviewCanvas() {
 
 function syncEnhanceBtnUI() {
   const btn = $('btn-crop-enhance');
-  if (!btn) return;
-  btn.classList.toggle('active', enhanceDocMode);
-  btn.setAttribute('aria-pressed', String(enhanceDocMode));
+  if (btn) {
+    btn.classList.toggle('active', enhanceDocMode);
+    btn.setAttribute('aria-pressed', String(enhanceDocMode));
+  }
+  const ocrBtn = $('btn-crop-ocr');
+  if (ocrBtn) {
+    ocrBtn.classList.toggle('active', ocrExtractMode);
+    ocrBtn.setAttribute('aria-pressed', String(ocrExtractMode));
+  }
+}
+
+export function consumeLastCropOcrRequested(): boolean {
+  const val = lastConfirmedOcrRequest;
+  lastConfirmedOcrRequest = false;
+  return val;
 }
 
 function rotateWorkCanvas90() {
@@ -448,7 +462,9 @@ function cleanupSessionAndFinish(result: Blob | null) {
   workCanvas = null;
   const preview = $('img-crop-preview') as HTMLCanvasElement | null;
   releaseCanvas(preview);
+  lastConfirmedOcrRequest = Boolean(result && ocrExtractMode);
   enhanceDocMode = false;
+  ocrExtractMode = false;
   syncEnhanceBtnUI();
   isExporting = false;
 
@@ -477,6 +493,7 @@ function ensureCropModalBindings() {
   const btnAutoTrim = $('btn-crop-autotrim');
   const btnEnhance = $('btn-crop-enhance');
   const btnRotate = $('btn-crop-rotate');
+  const btnOcr = $('btn-crop-ocr');
   const btnReset = $('btn-crop-reset');
   const btnCancel = $('btn-crop-cancel');
   const btnClose = $('btn-crop-close');
@@ -512,15 +529,30 @@ function ensureCropModalBindings() {
     btnRotate.onclick = () => rotateWorkCanvas90();
   }
 
+  if (btnOcr) {
+    btnOcr.onclick = () => {
+      if (!workCanvas) return;
+      ocrExtractMode = !ocrExtractMode;
+      syncEnhanceBtnUI();
+      showToast(
+        ocrExtractMode
+          ? '확인 시 이미지 아래에 사진 속 글자(AI OCR)도 함께 추출해요 📝'
+          : '글자 추출(OCR)을 껐어요'
+      );
+    };
+  }
+
   if (btnReset) {
     btnReset.onclick = () => {
       if (!workCanvas) return;
       cropRect = { x: 0, y: 0, w: 1, h: 1 };
+      ocrExtractMode = false;
       if (enhanceDocMode) {
         enhanceDocMode = false;
         syncEnhanceBtnUI();
         renderPreviewCanvas();
       } else {
+        syncEnhanceBtnUI();
         syncCropBoxStyle();
       }
       showToast('영역과 효과를 원본 상태로 초기화했어요');
@@ -692,6 +724,8 @@ export async function openImageCropModal(file: File): Promise<Blob | null> {
   const loadedCanvas = await decodeToWorkingCanvas(file);
   workCanvas = loadedCanvas;
   enhanceDocMode = false;
+  ocrExtractMode = false;
+  lastConfirmedOcrRequest = false;
   cropRect = { x: 0, y: 0, w: 1, h: 1 };
   syncEnhanceBtnUI();
 

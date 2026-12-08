@@ -4,6 +4,7 @@ import { isDialogOpen } from './ui/dom';
 export function currentScreen(): string {
   if (isDialogOpen('pin-modal')) return 'pin-modal';
   if (isDialogOpen('ai-config-modal')) return 'ai-config-modal';
+  if (isDialogOpen('export-modal')) return 'export-modal';
   if (isDialogOpen('img-crop-modal')) return 'img-crop-modal';
   if (isDialogOpen('img-source-modal')) return 'img-source-modal';
   if (isDialogOpen('img-viewer')) return 'img-viewer';
@@ -73,13 +74,14 @@ export function showAppScreen(name: string) {
 export function showRootScreen(name: string) {
   ['loading-screen', 'auth-screen', 'denied-screen', 'app'].forEach(id => {
     const el = document.getElementById(id);
-    if (el) el.style.display = 'none';
+    if (!el) return;
+    if (id === name) {
+      if (el.style.display !== 'flex') el.style.display = 'flex';
+      if (el.style.flexDirection !== 'column') el.style.flexDirection = 'column';
+    } else if (el.style.display !== 'none') {
+      el.style.display = 'none';
+    }
   });
-  const el = document.getElementById(name);
-  if (el) {
-    el.style.display = name === 'app' ? 'block' : 'flex';
-    if (name !== 'app') el.style.flexDirection = 'column';
-  }
 }
 
 // PWA의 뒤로가기 동작 및 팝스테이트 리스너 초기화

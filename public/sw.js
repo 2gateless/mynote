@@ -1,7 +1,7 @@
 // MyNote 오프라인 앱 셸 캐싱용 서비스 워커
 // - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
 // - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
-const CACHE_NAME = 'mynote-shell-v4';
+const CACHE_NAME = 'mynote-shell-v5';
 const MAX_CACHE_ENTRIES = 65;
 
 async function trimCache(cacheName, maxItems) {
@@ -64,32 +64,35 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // 문서 네비게이션 요청은 배포 직후 최신 index.html을 받도록 HTTP 캐시를 재검증(no-cache)하고,
-  // 약전계/오프라인에서는 4.5초 내 캐시된 앱 셸로 즉시 폴백
+  // 문서 네비게이션 요청은 배포 직후 최신 index.html을 받도록 HTTP 캐시를 재검증(no-cache)하되,
+  // 기존 캐시 셸이 있으면 약전계 대기 시간을 1.2초로 단축해 스플래시 멈춤 후 화면 전환 깜빡임을 방지
   const isNav = req.mode === 'navigate';
-  const networkPromise = isNav
-    ? fetchWithTimeout(req, { cache: 'no-cache' }, 4500)
-    : fetch(req);
 
   event.respondWith(
-    networkPromise
-      .then((res) => {
+    (async () => {
+      let cachedFallback = null;
+      if (isNav) {
+        cachedFallback =
+          (await caches.match(req, { ignoreSearch: true })) ||
+          (await caches.match(self.registration.scope, { ignoreSearch: true })) ||
+          (await caches.match(`${self.registration.scope}index.html`, { ignoreSearch: true }));
+      }
+      const timeoutMs = cachedFallback ? 1200 : 4500;
+      try {
+        const res = isNav
+          ? await fetchWithTimeout(req, { cache: 'no-cache' }, timeoutMs)
+          : await fetch(req);
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
         }
         return res;
-      })
-      .catch(async () => {
+      } catch {
+        if (cachedFallback) return cachedFallback;
         const exact = await caches.match(req, { ignoreSearch: isNav });
         if (exact) return exact;
-        if (isNav) {
-          return (
-            (await caches.match(self.registration.scope, { ignoreSearch: true })) ||
-            (await caches.match(`${self.registration.scope}index.html`, { ignoreSearch: true }))
-          );
-        }
         return Response.error();
-      })
+      }
+    })()
   );
 });
