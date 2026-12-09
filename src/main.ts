@@ -74,7 +74,7 @@ let bgAllNotesTimer: ReturnType<typeof setTimeout> | null = null;
 let bgHibernateTimer: ReturnType<typeof setTimeout> | null = null;
 let needsLockedEditorReauth = false;
 let isLockedReauthInFlight = false;
-let activeHomeQuickMode: 'pinned' | 'recent' | null = null;
+let activeHomeQuickMode: 'recent' | null = null;
 let hasReconciledMetaOnce = false;
 let pendingAllNotesSubscription = false;
 let hasNotesLoaded = false;
@@ -577,33 +577,12 @@ noteModalApi = initNoteModalModule({
   },
 });
 
-// ── 홈 화면: 고정 메모 / 최근 메모 바로가기 패널 & 빠른 새 메모(FAB) & 인앱 로컬 백업 내보내기
-const btnHomePinned = $('btn-home-pinned') as HTMLButtonElement | null;
+// ── 홈 화면: 최근 메모 바로가기 패널 & 빠른 새 메모(FAB) & 인앱 로컬 백업 내보내기
 const btnHomeRecent = $('btn-home-recent') as HTMLButtonElement | null;
-const cntHomePinned = $('cnt-home-pinned') as HTMLElement | null;
 const homeQuickPanel = $('home-quick-panel') as HTMLElement | null;
 const btnHomeQuickAdd = $('btn-home-quick-add') as HTMLButtonElement | null;
 
 function syncHomeQuickPanelUI() {
-  const allNotes = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
-  const pinnedNotes = allNotes
-    .filter(n => n?.id && n.pinned)
-    .sort((a, b) => toMillis(b.pinnedAt) - toMillis(a.pinnedAt));
-
-  if (cntHomePinned) {
-    if (pinnedNotes.length > 0) {
-      cntHomePinned.style.display = 'inline-flex';
-      cntHomePinned.textContent = String(pinnedNotes.length);
-    } else {
-      cntHomePinned.style.display = 'none';
-    }
-  }
-
-  if (btnHomePinned) {
-    const isAct = activeHomeQuickMode === 'pinned';
-    btnHomePinned.classList.toggle('active', isAct);
-    btnHomePinned.setAttribute('aria-expanded', String(isAct));
-  }
   if (btnHomeRecent) {
     const isAct = activeHomeQuickMode === 'recent';
     btnHomeRecent.classList.toggle('active', isAct);
@@ -617,23 +596,18 @@ function syncHomeQuickPanelUI() {
     return;
   }
 
-  const targetList =
-    activeHomeQuickMode === 'pinned'
-      ? pinnedNotes
-      : allNotes
-          .filter(n => Boolean(n?.id))
-          .slice()
-          .sort((a, b) => {
-            const bMs = Math.max(toMillis(b.updatedAt), toMillis(b.createdAt));
-            const aMs = Math.max(toMillis(a.updatedAt), toMillis(a.createdAt));
-            return bMs - aMs;
-          })
-          .slice(0, 8);
+  const allNotes = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
+  const targetList = allNotes
+    .filter(n => Boolean(n?.id))
+    .slice()
+    .sort((a, b) => {
+      const bMs = Math.max(toMillis(b.updatedAt), toMillis(b.createdAt));
+      const aMs = Math.max(toMillis(a.updatedAt), toMillis(a.createdAt));
+      return bMs - aMs;
+    })
+    .slice(0, 8);
 
-  const headLabel =
-    activeHomeQuickMode === 'pinned'
-      ? `📌 핀 고정된 메모 (${pinnedNotes.length})`
-      : `🕒 최근 작성·수정한 메모 (${targetList.length})`;
+  const headLabel = `🕒 최근 작성·수정한 메모 (${targetList.length})`;
 
   if (targetList.length === 0) {
     homeQuickPanel.style.display = 'block';
@@ -643,7 +617,7 @@ function syncHomeQuickPanelUI() {
         <button type="button" class="home-quick-close" data-close-quick="1">닫기 ✕</button>
       </div>
       <div style="padding:14px 8px;text-align:center;font-size:13px;color:var(--text-light)">
-        ${!hasNotesLoaded ? '⏳ 메모 목록을 불러오는 중입니다...' : (activeHomeQuickMode === 'pinned' ? '아직 상단에 핀 고정한 메모가 없어요' : '표시할 최근 메모가 없어요')}
+        ${!hasNotesLoaded ? '⏳ 메모 목록을 불러오는 중입니다...' : '표시할 최근 메모가 없어요'}
       </div>
     `;
     return;
@@ -674,15 +648,14 @@ function syncHomeQuickPanelUI() {
   `;
 }
 
-function toggleHomeQuickMode(mode: 'pinned' | 'recent') {
+function toggleHomeQuickMode() {
   ensureSearchIndexReady();
   ensureAllNotesCache();
-  activeHomeQuickMode = activeHomeQuickMode === mode ? null : mode;
+  activeHomeQuickMode = activeHomeQuickMode === 'recent' ? null : 'recent';
   syncHomeQuickPanelUI();
 }
 
-if (btnHomePinned) btnHomePinned.onclick = () => toggleHomeQuickMode('pinned');
-if (btnHomeRecent) btnHomeRecent.onclick = () => toggleHomeQuickMode('recent');
+if (btnHomeRecent) btnHomeRecent.onclick = () => toggleHomeQuickMode();
 
 if (homeQuickPanel) {
   homeQuickPanel.addEventListener('click', e => {

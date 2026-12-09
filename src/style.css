@@ -176,23 +176,6 @@
     color: var(--bg-base);
     border-color: var(--text);
   }
-  .home-quick-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 18px;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: 999px;
-    background: var(--sky-light);
-    color: var(--sky-deep);
-    font-size: 11px;
-    font-weight: 800;
-  }
-  .home-quick-chip.active .home-quick-badge {
-    background: var(--sky-mid);
-    color: var(--text);
-  }
   .home-quick-panel {
     margin: 2px 20px 10px;
     padding: 12px;
