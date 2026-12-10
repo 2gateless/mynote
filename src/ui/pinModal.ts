@@ -40,6 +40,24 @@ let lockoutTimerInterval: any = null;
 let pinMetaSyncedUid: string | null = null;
 let pinMetaSyncPromise: Promise<void> | null = null;
 
+// 동일 포그라운드 세션 내 잠금 메모 연속 열람 시 5분간 재입력을 생략하고, 백그라운드 전환 시 즉시 만료
+const PIN_SESSION_GRACE_MS = 5 * 60 * 1000;
+let pinVerifiedSessionUntil = 0;
+let pinVerifiedSessionUid: string | null = null;
+
+export function clearPinVerifiedSession() {
+  pinVerifiedSessionUntil = 0;
+  pinVerifiedSessionUid = null;
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      clearPinVerifiedSession();
+    }
+  });
+}
+
 const $ = (id: string) => document.getElementById(id);
 
 // ─────────────────────────────────────────────
@@ -397,17 +415,13 @@ export async function setStoredLockPin(pin: string): Promise<void> {
   }
 }
 
-// 이 기기(브라우저/앱)에 저장된 Lock 암호가 없으면 앱 실행 초기에 1회 설정 모달을 표시
+// 초기 실행 시에는 클라우드 PIN 해시만 조용히 동기화하고, 실제 암호 설정은 사용자가 잠금 기능을 처음 쓸 때 요청
 export async function scheduleInitialPinSetupCheck() {
   if (hasStoredLockPin() || hasTriggeredInitialSetup) return;
   if (appState.currentUser) {
     await syncPinFromUserMeta();
   }
-  if (hasStoredLockPin() || hasTriggeredInitialSetup) return;
-  // 아직 인증 전 상태(낙관적 캐시 부팅)라면 인증 완료 후 클라우드 해시를 먼저 확인한 뒤 결정
-  if (!appState.currentUser) return;
   hasTriggeredInitialSetup = true;
-  openPinModal('setup', false);
 }
 
 function updateModalTexts() {
@@ -577,15 +591,52 @@ export function openPinModal(mode: PinModalMode, canCancel = true): Promise<bool
   });
 }
 
-// 잠긴 메모를 열기 전에 호출: 클라우드와 기기 내 4자리 암호 및 잠금 상태를 동기화한 뒤 검증
+// 잠긴 메모를 열기 전에 호출: 동일 포그라운드 세션(5분 이내)이면 즉시 통과하고, 만료/백그라운드 전환 후에는 재검증
 export async function verifyLockPinForNote(): Promise<boolean> {
+  const uid = appState.currentUser?.uid || null;
+  if (uid && pinVerifiedSessionUid === uid && Date.now() < pinVerifiedSessionUntil) {
+    pinVerifiedSessionUntil = Date.now() + PIN_SESSION_GRACE_MS;
+    return true;
+  }
   if (appState.currentUser) {
     await syncPinFromUserMeta();
   }
   const savedPin = getStoredLockPin();
   const ok = !savedPin ? await openPinModal('setup', true) : await openPinModal('verify', true);
   lastVerifiedPinOnce = null;
+  if (ok && uid) {
+    pinVerifiedSessionUid = uid;
+    pinVerifiedSessionUntil = Date.now() + PIN_SESSION_GRACE_MS;
+  }
   return ok;
+}
+
+/**
+ * 기존 4자리 잠금 암호(PIN)를 검증한 뒤 새로운 4자리 암호로 안전하게 변경합니다.
+ */
+export async function changeLockPinFlow(): Promise<boolean> {
+  if (appState.currentUser) {
+    await syncPinFromUserMeta();
+  }
+  const hasExisting = Boolean(getStoredLockPin());
+  if (hasExisting) {
+    customVerifyTitle = '현재 암호 확인';
+    customVerifyDesc = '암호를 변경하려면 먼저 현재 4자리 암호를 입력해주세요';
+    const verified = await openPinModal('verify', true);
+    lastVerifiedPinOnce = null;
+    if (!verified) return false;
+  }
+  const changed = await openPinModal('setup', true);
+  lastVerifiedPinOnce = null;
+  if (changed) {
+    const uid = appState.currentUser?.uid || null;
+    if (uid) {
+      pinVerifiedSessionUid = uid;
+      pinVerifiedSessionUntil = Date.now() + PIN_SESSION_GRACE_MS;
+    }
+    showToast('잠금 암호(PIN)가 변경되었어요 🔑');
+  }
+  return changed;
 }
 
 /**
@@ -606,7 +657,6 @@ export async function requestVerifiedPin(titleText?: string, descText?: string):
   return pin;
 }
 
-// 뒤로가기(PWA popstate)나 취소 버튼 처리
 // 뒤로가기(PWA popstate)나 취소 버튼 처리
 export function closePinModalSilently() {
   if (isOpen) finishModal(false);

@@ -10,7 +10,8 @@ import {
   syncMissingNoteBodiesForSearch,
   migrateLegacyTagsOnce,
   flushOfflineCategoryIndexes,
-  fetchAllUserNotesForExport
+  fetchAllUserNotesForExport,
+  importNotesFromBackupJson
 } from './services/database';
 import { showToast } from './utils/toast';
 import { stripMarkupForSearch, extractWikiLinks, escHtml, fmtDate, toMillis } from './utils/formatter';
@@ -18,10 +19,12 @@ import {
   initPinModal,
   scheduleInitialPinSetupCheck,
   clearPinMetaSyncState,
+  clearPinVerifiedSession,
   applyPinDataFromUserMeta,
   closePinModalByBack,
   closePinModalSilently,
-  verifyLockPinForNote
+  verifyLockPinForNote,
+  changeLockPinFlow
 } from './ui/pinModal';
 import { showAppScreen, showRootScreen, initPwaNavigation, currentScreen, registerServiceWorker } from './pwa';
 import { NoteIndexItem } from './types';
@@ -399,6 +402,7 @@ function clearAuthCache() {
   }
   noteModalApi?.clearDraftTimer();
   clearPinMetaSyncState(true);
+  clearPinVerifiedSession();
   try {
     localStorage.removeItem('mynote_user_cache');
     localStorage.removeItem('mynote_counts_cache');
@@ -452,7 +456,8 @@ searchApi = initSearchModule({
   releaseSearchMemoryCaches: releaseTransientMemoryCaches,
   getSearchIndex,
   isNotesLoaded: () => hasNotesLoaded,
-  openNoteById: (id, from, push) => listDetailApi.openNoteById(id, from, push),
+  openNoteById: (id, from, push, highlightQuery) =>
+    listDetailApi.openNoteById(id, from, push, highlightQuery),
   setDetailFrom: (from) => listDetailApi.setDetailFrom(from),
   clearDetailHistory: () => listDetailApi.clearDetailHistory(),
   setSavedSearchScrollY: (y) => listDetailApi.setSavedSearchScrollY(y),
@@ -466,6 +471,7 @@ listDetailApi = initListDetailModule({
   ensureAllNotesCache,
   getLastCounts: () => lastCounts,
   openEditModal: (note) => noteModalApi.openEditModal(note),
+  openAddModal: (catId, prefillTitle) => noteModalApi.openAddModal(catId, prefillTitle),
   openSearchFromList: () => {
     if (searchApi.isSearchWrapOpen()) {
       searchApi.exitSearchAndReturn();
@@ -679,11 +685,14 @@ if (btnHomeQuickAdd) {
   };
 }
 
-// ── 인앱 원클릭 로컬 백업 내보내기 (.json / .md)
+// ── 인앱 원클릭 로컬 백업 내보내기 (.json / .md) · 복원 (.json) · 잠금 PIN 변경
 const btnOpenExport = $('btn-open-export');
 const exportModal = $('export-modal');
 const btnExportJson = $('btn-export-json') as HTMLButtonElement | null;
 const btnExportMarkdown = $('btn-export-markdown') as HTMLButtonElement | null;
+const btnImportJson = $('btn-import-json') as HTMLButtonElement | null;
+const importJsonInput = $('import-json-input') as HTMLInputElement | null;
+const btnChangePin = $('btn-change-pin') as HTMLButtonElement | null;
 const btnExportCancel = $('btn-export-cancel');
 const exportIncludeLockedCb = $('export-include-locked-cb') as HTMLInputElement | null;
 let isExportBusy = false;
@@ -734,6 +743,7 @@ async function handleLocalExport(format: 'json' | 'md') {
     if (format === 'json') {
       const payload = {
         app: 'MyNote',
+        version: '2.5',
         exportedAt: now.toISOString(),
         totalCount: notes.length,
         includeLocked,
@@ -745,9 +755,11 @@ async function handleLocalExport(format: 'json' | 'md') {
           tags: getNoteTags(n),
           keywords: n.keywords || '',
           pinned: !!n.pinned,
+          pinnedAtMs: toMillis(n.pinnedAt) || null,
           locked: !!n.locked,
           createdAtMs: toMillis(n.createdAt) || null,
           updatedAtMs: toMillis(n.updatedAt) || null,
+          links: extractWikiLinks(n.body || ''),
           images: n.images || [],
           body: n.body || '',
         })),
@@ -764,18 +776,26 @@ async function handleLocalExport(format: 'json' | 'md') {
         `- 총 메모 수: ${notes.length}건${includeLocked ? ' (잠금 메모 포함)' : ' (잠금 메모 제외)'}`,
         ``,
       ];
-      for (const [catId, catInfo] of Object.entries(CATEGORIES)) {
-        const catNotes = notes.filter(n => (n.category || getNoteCategories(n)[0]) === catId);
-        if (catNotes.length === 0) continue;
-        lines.push(`---`, ``, `## ${catInfo.icon} ${catInfo.name} (${catNotes.length})`, ``);
-        for (const n of catNotes) {
+      const printedIds = new Set<string>();
+      const pushNoteSection = (sectionTitle: string, sectionNotes: typeof notes) => {
+        if (sectionNotes.length === 0) return;
+        lines.push(`---`, ``, `## ${sectionTitle} (${sectionNotes.length})`, ``);
+        for (const n of sectionNotes) {
+          if (n.id) printedIds.add(n.id);
           const tags = getNoteTags(n).map(t => `#${t}`).join(' ');
           const dateStr = fmtDate(n.createdAt);
           lines.push(`### ${n.pinned ? '📌 ' : ''}${n.locked ? '🔒 ' : ''}${n.title || '제목 없음'}`);
           lines.push(`- 작성일: ${dateStr || '-'}${tags ? ` | 태그: ${tags}` : ''}${n.keywords ? ` | 키워드: ${n.keywords}` : ''}`);
           lines.push(``, n.body || '', ``);
         }
+      };
+      for (const [catId, catInfo] of Object.entries(CATEGORIES)) {
+        const catNotes = notes.filter(n => (n.category || getNoteCategories(n)[0]) === catId);
+        pushNoteSection(`${catInfo.icon} ${catInfo.name}`, catNotes);
       }
+      // 구버전 카테고리 키 등으로 위 루프에서 빠진 미분류 메모도 한 건의 누락 없이 끝 섹션에 모두 출력
+      const uncategorized = notes.filter(n => !n.id || !printedIds.has(n.id));
+      pushNoteSection('📁 기타 / 미분류', uncategorized);
       downloadLocalTextFile(
         lines.join('\n'),
         `mynote_notes_${dateStamp}.md`,
@@ -799,6 +819,51 @@ if (btnOpenExport) {
 if (btnExportCancel) btnExportCancel.onclick = () => closeDialog('export-modal');
 if (btnExportJson) btnExportJson.onclick = () => handleLocalExport('json');
 if (btnExportMarkdown) btnExportMarkdown.onclick = () => handleLocalExport('md');
+if (btnImportJson && importJsonInput) {
+  btnImportJson.onclick = () => {
+    if (isExportBusy) return;
+    if (!appState.currentUser) {
+      showToast('로그인 후 백업 가져오기를 사용할 수 있어요');
+      return;
+    }
+    importJsonInput.value = '';
+    importJsonInput.click();
+  };
+  importJsonInput.onchange = async e => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    closeDialog('export-modal');
+    isExportBusy = true;
+    showToast('백업 JSON 파일을 분석하고 복원하는 중... 📤');
+    try {
+      const text = await file.text();
+      importJsonInput.value = '';
+      const res = await importNotesFromBackupJson(text);
+      if (res.totalInFile === 0) {
+        showToast('백업 파일에 복원할 메모가 없습니다');
+      } else if (res.importedCount === 0) {
+        showToast(`파일 내 ${res.totalInFile}건의 메모가 모두 이미 존재합니다 ✅`);
+      } else {
+        ensureAllNotesCache();
+        showToast(
+          `메모 ${res.importedCount}건을 복원했어요 ✅` +
+            (res.skippedExistingCount > 0 ? ` (기존 ${res.skippedExistingCount}건 유지)` : '')
+        );
+      }
+    } catch (err: any) {
+      showToast('백업 가져오기 실패: ' + (err?.message || '파일 형식 오류'));
+    } finally {
+      importJsonInput.value = '';
+      isExportBusy = false;
+    }
+  };
+}
+if (btnChangePin) {
+  btnChangePin.onclick = async () => {
+    closeDialog('export-modal');
+    await changeLockPinFlow();
+  };
+}
 if (exportModal) {
   exportModal.addEventListener('click', e => {
     if ((e.target as HTMLElement).id === 'export-modal') closeDialog('export-modal');

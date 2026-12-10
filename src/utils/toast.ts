@@ -1,6 +1,8 @@
-// Toast 메시지 유틸리티 (Popover API Top Layer 지원 + 연속 호출 시 깜빡임 방지 + 실행 취소 액션 버튼 지원)
+// Toast 메시지 유틸리티 (Popover API Top Layer 지원 + 연속 호출 시 깜빡임 방지 + 실행 취소 액션 보호 큐잉 지원)
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 let toastHideTimer: ReturnType<typeof setTimeout> | null = null;
+let activeActionUntil = 0;
+let queuedInfoMsg: { msg: string; durationMs?: number } | null = null;
 
 export interface ToastOptions {
   actionLabel?: string;
@@ -20,6 +22,8 @@ export function hideToastImmediate() {
     clearTimeout(toastHideTimer);
     toastHideTimer = null;
   }
+  activeActionUntil = 0;
+  queuedInfoMsg = null;
   if (!t) return;
   t.classList.remove('show', 'has-action');
   if (typeof t.hidePopover === 'function') {
@@ -35,12 +39,28 @@ export function showToast(msg: string, options?: ToastOptions) {
     hidePopover?: () => void;
   }) | null;
   if (!t) return;
+
+  const hasAction = Boolean(options?.actionLabel && typeof options?.onAction === 'function');
+
+  // 실행 취소(Undo) 등 액션 토스트가 표시 중일 때는 일반 안내 토스트가 버튼을 덮어써서 소멸시키지 않도록 대기열에 보관
+  if (!hasAction && Date.now() < activeActionUntil && t.classList.contains('has-action')) {
+    queuedInfoMsg = { msg, durationMs: options?.durationMs };
+    return;
+  }
+
   if (toastHideTimer) {
     clearTimeout(toastHideTimer);
     toastHideTimer = null;
   }
 
-  const hasAction = Boolean(options?.actionLabel && typeof options?.onAction === 'function');
+  const duration = options?.durationMs ?? (hasAction ? 5200 : 2500);
+  if (hasAction) {
+    activeActionUntil = Date.now() + duration;
+    queuedInfoMsg = null;
+  } else {
+    activeActionUntil = 0;
+  }
+
   t.textContent = '';
   if (hasAction) {
     t.classList.add('has-action');
@@ -75,8 +95,15 @@ export function showToast(msg: string, options?: ToastOptions) {
   }
   t.classList.add('show');
   if (toastTimer) clearTimeout(toastTimer);
-  const duration = options?.durationMs ?? (hasAction ? 5200 : 2500);
   toastTimer = setTimeout(() => {
+    activeActionUntil = 0;
+    if (queuedInfoMsg) {
+      const next = queuedInfoMsg;
+      queuedInfoMsg = null;
+      t.classList.remove('has-action');
+      showToast(next.msg, { durationMs: next.durationMs });
+      return;
+    }
     t.classList.remove('show', 'has-action');
     if (typeof t.hidePopover === 'function') {
       toastHideTimer = setTimeout(() => {

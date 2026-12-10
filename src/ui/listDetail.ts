@@ -10,9 +10,18 @@ import {
   getSingleNote,
   deleteNoteWithIndex,
   updateNoteWithIndex,
-  toIndexItem
+  toIndexItem,
+  NoteConflictError
 } from '../services/database';
-import { escHtml, fmtDate, toMillis, parseMarkdownBody, normalizeWikiLinkKey, toggleMarkdownTaskAtIndex } from '../utils/formatter';
+import {
+  escHtml,
+  fmtDate,
+  toMillis,
+  parseMarkdownBody,
+  normalizeWikiLinkKey,
+  toggleMarkdownTaskAtIndex,
+  expandKoreanSearchQueryGroups
+} from '../utils/formatter';
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
 import { verifyLockPinForNote } from './pinModal';
@@ -27,6 +36,7 @@ export interface ListDetailDeps {
   ensureAllNotesCache: () => void;
   getLastCounts: () => Record<string, number>;
   openEditModal: (note: Note) => void;
+  openAddModal?: (preferredCatId?: string | null, prefillTitle?: string) => void;
   openSearchFromList: () => void;
   closeSearchWrapIfOpen?: () => void;
   restoreSearchScreenIfHasContent: () => boolean;
@@ -42,7 +52,12 @@ export interface ListDetailApi {
   loadList: (catId: string, force?: boolean) => void;
   renderList: () => void;
   stopListSubscription: () => void;
-  openNoteById: (noteId: string, from: string, pushCurrentToHistory?: boolean) => Promise<void>;
+  openNoteById: (
+    noteId: string,
+    from: string,
+    pushCurrentToHistory?: boolean,
+    highlightQuery?: string
+  ) => Promise<void>;
   openDetail: (note: Note, from?: string, existingToken?: number) => Promise<void>;
   goBackFromDetail: () => Promise<void>;
   getListCatId: () => string | null;
@@ -76,6 +91,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
   let detailFrom = 'list';
   let savedSearchScrollY = 0;
+  let savedListScrollY = 0;
+  let activeDetailHighlightQuery = '';
   let detailHistoryStack: { noteId: string; from: string }[] = [];
   let detailRenderToken = 0;
   let inFlightNoteId: string | null = null;
@@ -371,6 +388,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const cat = CATEGORIES[catId];
     if (!cat) return;
     deps.closeSearchWrapIfOpen?.();
+    savedListScrollY = 0;
     appState.currentCat = catId;
     appState.currentTag = tag;
     const listTitle = $('list-title');
@@ -437,6 +455,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const loadingMoreHtml = isPartialPreview
       ? `<div style="display:flex;align-items:center;gap:8px;color:var(--text-light);font-size:13px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--sky-mid)"><div class="spinner" style="width:15px;height:15px;border-width:2px;margin:0"></div><span>전체 내용을 불러오는 중...</span></div>`
       : '';
+    const relatedSlotHtml = !isPartialPreview && !note.locked && note.id
+      ? `<div id="detail-related-slot"><div class="detail-related-section"><button type="button" class="btn-find-related" id="btn-find-related-notes"><span>✨</span><span>이 메모와 비슷한 메모 보기</span></button></div></div>`
+      : '';
     content.innerHTML = `
       <div class="detail-meta">
         ${catBadgesHtml}
@@ -446,67 +467,154 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       </div>
       <div class="detail-body" style="background: ${note.pinned ? '#F2EFE6' : 'var(--white)'}">${parsedBody}${loadingMoreHtml}</div>
       ${imgHtml}
-      <div id="detail-backlinks-slot"></div>`;
+      <div id="detail-backlinks-slot"></div>
+      ${relatedSlotHtml}`;
     decorateDetailImages(content);
     showAppScreen('detail');
 
+    // 검색 결과에서 진입한 경우 일치 키워드를 하이라이트하고 첫 번째 매칭 위치로 스크롤 이동
+    if (!isPartialPreview && !note.locked && activeDetailHighlightQuery) {
+      const bodyContainer = content.querySelector('.detail-body') as HTMLElement | null;
+      if (bodyContainer) {
+        applySearchHighlightAndScroll(bodyContainer, activeDetailHighlightQuery);
+      }
+    }
+
     // ⑤ 역방향 링크(Backlinks): scheduler.yield로 메인 스레드를 양보하며 비동기 스캔 (Long Task 방지)
-    const noteTitleTrimmed = (note.title || '').trim();
-    if (noteTitleTrimmed) {
-      (async () => {
-        await yieldToMain();
-        if (token !== detailRenderToken) return;
-        const slot = $('detail-backlinks-slot');
-        if (!slot) return;
-        const allNotes = appState.allNotesCache || [];
-        const normTargetTitle = normalizeWikiLinkKey(noteTitleTrimmed);
-        const targetIdKey = note.id ? `id:${note.id}` : '';
-        const linkPatternLower = `[[${noteTitleTrimmed.toLowerCase()}]]`;
-        const referencingNotes: NoteIndexItem[] = [];
-        for (let i = 0; i < allNotes.length; i++) {
-          if (i > 0 && i % 250 === 0) {
-            await yieldToMain();
-            if (token !== detailRenderToken) return;
-          }
-          const n = allNotes[i];
-          if (!n?.id || n.id === note.id || n.locked) continue;
-          if (Array.isArray(n.links)) {
-            if (
-              (normTargetTitle && n.links.includes(normTargetTitle)) ||
-              (targetIdKey && n.links.includes(targetIdKey))
-            ) {
-              referencingNotes.push(n);
-            }
-          } else if ((n.snippet || '').toLowerCase().includes(linkPatternLower)) {
-            referencingNotes.push(n);
-          }
+    renderBacklinksForCurrentNote(note, token);
+  }
+
+  function applySearchHighlightAndScroll(container: HTMLElement, rawQuery: string) {
+    const { highlightTerms } = expandKoreanSearchQueryGroups(rawQuery);
+    const terms = Array.from(new Set(highlightTerms.filter(t => t.length >= 1))).sort(
+      (a, b) => b.length - a.length
+    );
+    if (terms.length === 0) return;
+    const escaped = terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const re = new RegExp(`(${escaped.join('|')})`, 'gi');
+
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('code, pre, script, style, button, .katex, mark')) {
+          return NodeFilter.FILTER_REJECT;
         }
-        if (referencingNotes.length > 0) {
-          slot.innerHTML = `
-            <div class="detail-backlinks-section" style="margin-top:24px;padding-top:16px;border-top:1.5px dashed var(--sky-mid);">
-              <div style="font-size:12.5px;font-weight:700;color:var(--sky-deep);margin-bottom:8px;display:flex;align-items:center;gap:5px;">
-                <span>🔗</span><span>이 메모를 참조하는 메모 (${referencingNotes.length})</span>
-              </div>
-              <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                ${referencingNotes.map(rn => {
-                  const cat = CATEGORIES[rn.category];
-                  const icon = cat ? cat.icon : '📝';
-                  return `<button type="button" class="backlink-chip" data-backlink-id="${escHtml(rn.id)}" style="display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:8px;border:1px solid var(--sky-dark);background:var(--sky-pale);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;">
-                    <span>${icon}</span><span>${escHtml(rn.title || '제목 없음')}</span>
-                  </button>`;
-                }).join('')}
-              </div>
-            </div>
-          `;
+        return node.nodeValue && re.test(node.nodeValue)
+          ? NodeFilter.FILTER_ACCEPT
+          : NodeFilter.FILTER_SKIP;
+      },
+    });
+
+    const targetNodes: Text[] = [];
+    let curNode: Node | null;
+    while ((curNode = walker.nextNode()) !== null && targetNodes.length < 60) {
+      targetNodes.push(curNode as Text);
+    }
+    if (targetNodes.length === 0) return;
+
+    let firstMark: HTMLElement | null = null;
+    for (const textNode of targetNodes) {
+      const val = textNode.nodeValue || '';
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment();
+      let lastIdx = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(val)) !== null) {
+        if (m.index > lastIdx) {
+          frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
         }
-      })();
+        const mark = document.createElement('mark');
+        mark.className = 'detail-search-hit';
+        mark.textContent = m[0];
+        if (!firstMark) firstMark = mark;
+        frag.appendChild(mark);
+        lastIdx = m.index + m[0].length;
+        if (m[0].length === 0) re.lastIndex++;
+      }
+      if (lastIdx < val.length) {
+        frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+      }
+      textNode.parentNode?.replaceChild(frag, textNode);
+    }
+
+    if (firstMark) {
+      requestAnimationFrame(() => {
+        try {
+          firstMark?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        } catch {
+          firstMark?.scrollIntoView();
+        }
+      });
     }
   }
 
-  async function openNoteById(noteId: string, from: string, pushCurrentToHistory = false) {
+  function renderBacklinksForCurrentNote(note: Note, token: number) {
+    const noteTitleTrimmed = (note.title || '').trim();
+    if (!noteTitleTrimmed) return;
+    (async () => {
+      await yieldToMain();
+      if (token !== detailRenderToken) return;
+      const slot = $('detail-backlinks-slot');
+      if (!slot) return;
+      const allNotes = appState.allNotesCache || [];
+      const normTargetTitle = normalizeWikiLinkKey(noteTitleTrimmed);
+      const targetIdKey = note.id ? `id:${note.id}` : '';
+      const linkPatternLower = `[[${noteTitleTrimmed.toLowerCase()}]]`;
+      const referencingNotes: NoteIndexItem[] = [];
+      for (let i = 0; i < allNotes.length; i++) {
+        if (i > 0 && i % 250 === 0) {
+          await yieldToMain();
+          if (token !== detailRenderToken) return;
+        }
+        const n = allNotes[i];
+        if (!n?.id || n.id === note.id || n.locked) continue;
+        if (Array.isArray(n.links)) {
+          if (
+            (normTargetTitle && n.links.includes(normTargetTitle)) ||
+            (targetIdKey && n.links.includes(targetIdKey))
+          ) {
+            referencingNotes.push(n);
+          }
+        } else if ((n.snippet || '').toLowerCase().includes(linkPatternLower)) {
+          referencingNotes.push(n);
+        }
+      }
+      if (referencingNotes.length > 0) {
+        slot.innerHTML = `
+          <div class="detail-backlinks-section" style="margin-top:24px;padding-top:16px;border-top:1.5px dashed var(--sky-mid);">
+            <div style="font-size:12.5px;font-weight:700;color:var(--sky-deep);margin-bottom:8px;display:flex;align-items:center;gap:5px;">
+              <span>🔗</span><span>이 메모를 참조하는 메모 (${referencingNotes.length})</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              ${referencingNotes.map(rn => {
+                const cat = CATEGORIES[rn.category];
+                const icon = cat ? cat.icon : '📝';
+                return `<button type="button" class="backlink-chip" data-backlink-id="${escHtml(rn.id)}" style="display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:8px;border:1px solid var(--sky-dark);background:var(--sky-pale);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;">
+                  <span>${icon}</span><span>${escHtml(rn.title || '제목 없음')}</span>
+                </button>`;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      }
+    })();
+  }
+
+  async function openNoteById(
+    noteId: string,
+    from: string,
+    pushCurrentToHistory = false,
+    highlightQuery?: string
+  ) {
     if (!noteId) return;
     // 동일한 메모를 이미 불러오는 중일 때 중복 클릭이 들어오면 기존 요청을 취소하지 않고 유지
     if (inFlightNoteId === noteId) return;
+
+    if (from === 'list' && currentScreen() === 'list') {
+      savedListScrollY = window.scrollY;
+    }
+    activeDetailHighlightQuery = from === 'search' && highlightQuery ? highlightQuery.trim() : '';
 
     const prevNoteId = currentScreen() === 'detail' && appState.currentNote?.id ? appState.currentNote.id : null;
     const prevFrom = detailFrom || 'list';
@@ -665,7 +773,14 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (appState.currentCat && listCatId !== appState.currentCat) {
       openList(appState.currentCat, null);
     } else {
-      showAppScreen('list');
+      const targetScrollY = savedListScrollY;
+      showAppScreen('list', { preserveScroll: true });
+      window.scrollTo(0, targetScrollY);
+      requestAnimationFrame(() => {
+        if (currentScreen() === 'list') {
+          window.scrollTo(0, targetScrollY);
+        }
+      });
     }
   }
 
@@ -757,19 +872,69 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
   const detailContentEl = $('detail-content');
   if (detailContentEl) {
-    detailContentEl.addEventListener('click', e => {
-      if ((e.target as HTMLElement).closest('input.detail-task-cb')) return;
+    detailContentEl.addEventListener('click', async e => {
+      const targetEl = e.target as HTMLElement;
+      if (targetEl.closest('input.detail-task-cb')) return;
       if (handleTagLink(e, openList)) return;
-      const backlinkBtn = (e.target as HTMLElement).closest('[data-backlink-id]') as HTMLElement | null;
+
+      // 온디맨드 '비슷한 메모 보기' (로컬 벡터 코사인 유사도 계산 · 외부 API 호출 0회)
+      const findRelatedBtn = targetEl.closest('#btn-find-related-notes') as HTMLButtonElement | null;
+      if (findRelatedBtn) {
+        const curNote = appState.currentNote;
+        if (!curNote?.id) return;
+        findRelatedBtn.disabled = true;
+        findRelatedBtn.innerHTML = '<span>⏳</span><span>비슷한 메모를 찾는 중...</span>';
+        try {
+          const ai = await deps.getAi();
+          const related = await ai.findRelatedNotesByLocalVector(curNote.id, 5);
+          const slot = $('detail-related-slot');
+          if (!slot || appState.currentNote?.id !== curNote.id) return;
+          if (related.length === 0) {
+            slot.innerHTML = `<div class="detail-related-section" style="font-size:12px;color:var(--text-light)">✨ 로컬 임베딩 기준으로 연관도가 높은 다른 메모가 아직 없어요 (⚙️ AI 설정에서 일괄 임베딩을 실행하면 정확도가 높아집니다).</div>`;
+            return;
+          }
+          slot.innerHTML = `
+            <div class="detail-related-section">
+              <div style="font-size:12.5px;font-weight:700;color:var(--sky-deep);margin-bottom:8px;display:flex;align-items:center;gap:5px;">
+                <span>✨</span><span>내용이 비슷한 관련 메모 (${related.length})</span>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                ${related
+                  .map(({ note: rn, similarity }) => {
+                    const cat = CATEGORIES[rn.category];
+                    const icon = cat ? cat.icon : '📝';
+                    const pct = Math.round(similarity * 100);
+                    return `<button type="button" class="backlink-chip" data-backlink-id="${escHtml(rn.id)}" style="display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--white);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;">
+                      <span>${icon}</span><span>${escHtml(rn.title || '제목 없음')}</span><span style="font-size:11px;color:var(--text-light)">${pct}%</span>
+                    </button>`;
+                  })
+                  .join('')}
+              </div>
+            </div>
+          `;
+        } catch (err: any) {
+          findRelatedBtn.disabled = false;
+          findRelatedBtn.innerHTML = '<span>✨</span><span>이 메모와 비슷한 메모 보기</span>';
+          showToast('관련 메모 조회 실패: ' + (err?.message || '오류'));
+        }
+        return;
+      }
+
+      const backlinkBtn = targetEl.closest('[data-backlink-id]') as HTMLElement | null;
       if (backlinkBtn?.dataset.backlinkId) {
         openNoteById(backlinkBtn.dataset.backlinkId, detailFrom || 'list', true);
         return;
       }
-      const link = (e.target as HTMLElement).closest('.note-link[data-note-id]') as HTMLElement | null;
+      const brokenLink = targetEl.closest('.note-link.broken[data-broken-title]') as HTMLElement | null;
+      if (brokenLink?.dataset.brokenTitle) {
+        deps.openAddModal?.(appState.currentCat, brokenLink.dataset.brokenTitle);
+        return;
+      }
+      const link = targetEl.closest('.note-link[data-note-id]') as HTMLElement | null;
       if (link) appState.handleNoteLinkClick?.(link);
     });
 
-    // 상세 화면 체크리스트(- [ ] / - [x]) 원탭 완료 토글 저장
+    // 상세 화면 체크리스트(- [ ] / - [x]) 원탭 완료 토글 저장 (최신 updatedAt 반영 및 타 기기 충돌 시 자동 재병합)
     detailContentEl.addEventListener('change', async e => {
       const cb = (e.target as HTMLElement).closest('input.detail-task-cb') as HTMLInputElement | null;
       if (!cb) return;
@@ -778,18 +943,47 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       const desiredChecked = cb.checked;
       cb.disabled = true;
       try {
-        const note = await ensureFullCurrentNote();
+        let note = await ensureFullCurrentNote();
         if (!note?.id) {
           cb.checked = !desiredChecked;
           return;
         }
-        const toggled = toggleMarkdownTaskAtIndex(note.body || '', taskIdx, desiredChecked);
+        let toggled = toggleMarkdownTaskAtIndex(note.body || '', taskIdx, desiredChecked);
         if (!toggled.changed) return;
         const oldNote = { ...note };
-        await updateNoteWithIndex(note.id, { body: toggled.body }, oldNote);
+        let savedRes: { updatedAt: Timestamp };
+        try {
+          savedRes = await updateNoteWithIndex(
+            note.id,
+            { body: toggled.body },
+            oldNote,
+            { expectedUpdatedMs: toMillis(oldNote.updatedAt) || 0 }
+          );
+        } catch (conflictErr) {
+          if (conflictErr instanceof NoteConflictError) {
+            const latest = await getSingleNote(note.id);
+            if (!latest?.id) throw conflictErr;
+            note = latest;
+            toggled = toggleMarkdownTaskAtIndex(latest.body || '', taskIdx, desiredChecked);
+            if (!toggled.changed) {
+              await openDetail(latest, detailFrom);
+              return;
+            }
+            savedRes = await updateNoteWithIndex(
+              latest.id,
+              { body: toggled.body },
+              latest,
+              { forceOverwrite: true }
+            );
+          } else {
+            throw conflictErr;
+          }
+        }
         note.body = toggled.body;
+        note.updatedAt = savedRes.updatedAt;
+        appState.currentNote = note;
         if (!note.locked) rememberDetailCache(note);
-        deps.onCacheNoteUpdated?.(note.id, { body: toggled.body }, detailFrom);
+        deps.onCacheNoteUpdated?.(note.id, { body: toggled.body, updatedAt: savedRes.updatedAt }, detailFrom);
         showToast(toggled.checked ? '할 일을 완료했어요 ☑️' : '할 일 체크를 해제했어요 ☐');
       } catch (err: any) {
         cb.checked = !desiredChecked;
@@ -886,16 +1080,17 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       };
       btnPinDetail.style.pointerEvents = 'none';
       try {
-        await updateNoteWithIndex(note.id, updatePayload, oldNote);
+        const savedRes = await updateNoteWithIndex(note.id, updatePayload, oldNote);
         note.pinned = nextPinned;
         note.pinnedAt = nextPinnedAt;
+        note.updatedAt = savedRes.updatedAt;
         if (!note.locked) rememberDetailCache(note);
         syncPinButtonUI(nextPinned);
         const detailBodyEl = document.querySelector('.detail-body') as HTMLElement | null;
         if (detailBodyEl) {
           detailBodyEl.style.background = nextPinned ? '#F2EFE6' : 'var(--white)';
         }
-        deps.onCacheNoteUpdated?.(note.id, updatePayload, detailFrom);
+        deps.onCacheNoteUpdated?.(note.id, { ...updatePayload, updatedAt: savedRes.updatedAt }, detailFrom);
         showToast(nextPinned ? '상단에 핀 고정되었어요 📌' : '핀 고정이 해제되었어요');
       } catch (e: any) {
         showToast('핀 설정 변경 실패: ' + e.message);
@@ -1085,6 +1280,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     },
     flushPendingDeleteImmediate: commitPendingDeleteNow,
     syncListFromAllNotesCache: (notes: NoteIndexItem[]) => {
+      if (currentScreen() === 'detail' && appState.currentNote) {
+        const slot = $('detail-backlinks-slot');
+        if (slot && slot.childElementCount === 0) {
+          renderBacklinksForCurrentNote(appState.currentNote, detailRenderToken);
+        }
+      }
       if (!listCatId || listUnsubscribe) return;
       listNotesCache = notes.filter(n => !hiddenPendingDeleteIds.has(n.id) && getNoteCategories(n).includes(listCatId!));
       if (currentScreen() === 'list') {

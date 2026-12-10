@@ -96,19 +96,60 @@ export function handleTagLink(
 export function insertAtCursor(
   ta: HTMLTextAreaElement,
   text: string,
-  selection?: { start: number; end: number; preventScroll?: boolean }
+  selection?: {
+    start: number;
+    end: number;
+    preventScroll?: boolean;
+    selectStartOffset?: number;
+    selectEndOffset?: number;
+  }
 ) {
   const len = ta.value.length;
-  const start = selection ? Math.max(0, Math.min(selection.start, len)) : ta.selectionStart;
-  const end = selection ? Math.max(start, Math.min(selection.end, len)) : ta.selectionEnd;
+  const start = selection ? Math.max(0, Math.min(selection.start, len)) : (ta.selectionStart ?? len);
+  const end = selection ? Math.max(start, Math.min(selection.end, len)) : (ta.selectionEnd ?? start);
   const prevScrollTop = ta.scrollTop;
-  ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+
+  ta.focus(selection?.preventScroll ? { preventScroll: true } : undefined);
+  try {
+    ta.setSelectionRange(start, end);
+  } catch {}
+
+  // 브라우저 네이티브 실행취소(Ctrl+Z) 스택을 보존하기 위해 execCommand('insertText')를 우선 시도
+  let insertedWithUndo = false;
+  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+    try {
+      const expectedLen = len - (end - start) + text.length;
+      if (document.execCommand('insertText', false, text) && ta.value.length === expectedLen) {
+        insertedWithUndo = true;
+      }
+    } catch {
+      insertedWithUndo = false;
+    }
+  }
+
+  if (!insertedWithUndo) {
+    if (typeof ta.setRangeText === 'function') {
+      ta.setRangeText(text, start, end, 'end');
+    } else {
+      ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+    }
+  }
+
   if (selection?.preventScroll) {
     ta.scrollTop = prevScrollTop;
   }
-  const nextPos = start + text.length;
-  ta.focus(selection?.preventScroll ? { preventScroll: true } : undefined);
-  ta.setSelectionRange(nextPos, nextPos);
+  const defaultNext = start + text.length;
+  const nextStart =
+    selection?.selectStartOffset !== undefined ? start + selection.selectStartOffset : defaultNext;
+  const nextEnd =
+    selection?.selectEndOffset !== undefined ? start + selection.selectEndOffset : nextStart;
+  const maxLen = ta.value.length;
+  try {
+    ta.setSelectionRange(
+      Math.max(0, Math.min(nextStart, maxLen)),
+      Math.max(0, Math.min(nextEnd, maxLen))
+    );
+  } catch {}
 }
 
 export function renderUserBar(user: Pick<User, 'displayName' | 'email' | 'photoURL'>) {

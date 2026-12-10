@@ -23,7 +23,12 @@ import {
   highlightKoreanTitleMatch,
   extractWikiLinks,
   replaceRenamedWikiLinks,
-  toggleMarkdownTaskAtIndex
+  toggleMarkdownTaskAtIndex,
+  computeMarkdownFormatEdit,
+  computeMarkdownListContinuation,
+  computeMarkdownListIndent,
+  expandKoreanSearchQueryGroups,
+  buildKwicSnippet
 } from '../src/utils/formatter';
 
 describe('formatter 유틸리티', () => {
@@ -140,5 +145,68 @@ describe('formatter 유틸리티', () => {
     expect(secondUnchecked.changed).toBe(true);
     expect(secondUnchecked.checked).toBe(false);
     expect(secondUnchecked.body).toContain('- [ ] 두 번째 완료된 일');
+
+    // 인용문 내부 체크리스트(> - [ ])도 인덱스가 밀리지 않고 정확히 토글되어야 함
+    const quotedMd = '> - [ ] 인용 할 일\n- [ ] 일반 할 일';
+    const quotedToggled = toggleMarkdownTaskAtIndex(quotedMd, 0, true);
+    expect(quotedToggled.changed).toBe(true);
+    expect(quotedToggled.body).toBe('> - [x] 인용 할 일\n- [ ] 일반 할 일');
+  });
+
+  it('computeMarkdownFormatEdit는 줄 가운데에 커서가 있어도 줄을 쪼개지 않고 줄 시작 접두사를 토글해야 한다', () => {
+    // '우유 사기' 가운데(인덱스 3)에 커서를 두고 task 실행 -> 줄이 쪼개지지 않고 '- [ ] 우유 사기'
+    const first = computeMarkdownFormatEdit('우유 사기', 3, 3, 'task');
+    expect(first.replaceStart).toBe(0);
+    expect(first.replaceEnd).toBe(5);
+    expect(first.replacement).toBe('- [ ] 우유 사기');
+
+    // 이미 체크리스트인 줄에서 다시 task를 누르면 접두사가 해제(토글)되어야 함
+    const second = computeMarkdownFormatEdit('- [ ] 우유 사기', 8, 8, 'task');
+    expect(second.replacement).toBe('우유 사기');
+
+    // 다중 줄 선택 시 모든 줄에 일괄 적용되어야 함
+    const multi = computeMarkdownFormatEdit('사과\n바나나', 0, 6, 'bullet');
+    expect(multi.replacement).toBe('- 사과\n- 바나나');
+  });
+
+  it('computeMarkdownListContinuation 및 computeMarkdownListIndent는 목록 자동 이어쓰기·종료·들여쓰기를 처리해야 한다', () => {
+    // 완료된 체크리스트 줄 끝에서 Enter -> 미완료(- [ ] ) 다음 줄 생성
+    const contTask = computeMarkdownListContinuation('- [x] 첫 할 일', 11, 11);
+    expect(contTask).not.toBeNull();
+    expect(contTask!.replacement).toBe('\n- [ ] ');
+
+    // 번호 목록 끝에서 Enter -> 번호 +1 증가
+    const contNum = computeMarkdownListContinuation('  1. 첫 단계', 9, 9);
+    expect(contNum).not.toBeNull();
+    expect(contNum!.replacement).toBe('\n  2. ');
+
+    // 빈 목록 항목에서 Enter -> 접두사를 지우고 목록 종료
+    const exitEmpty = computeMarkdownListContinuation('- [ ] ', 6, 6);
+    expect(exitEmpty).not.toBeNull();
+    expect(exitEmpty!.replaceStart).toBe(0);
+    expect(exitEmpty!.replaceEnd).toBe(6);
+    expect(exitEmpty!.replacement).toBe('');
+
+    // Tab 들여쓰기 및 Shift+Tab 내어쓰기
+    const indented = computeMarkdownListIndent('- 항목', 4, 4, false);
+    expect(indented?.replacement).toBe('  - 항목');
+    const outdented = computeMarkdownListIndent('  - 항목', 6, 6, true);
+    expect(outdented?.replacement).toBe('- 항목');
+  });
+
+  it('expandKoreanSearchQueryGroups와 buildKwicSnippet은 한국어 조사 분리·초성 판별·깊은 본문 문맥 발췌를 수행해야 한다', () => {
+    const parsed = expandKoreanSearchQueryGroups('나무를 심는 법');
+    expect(parsed.isChoseongQuery).toBe(false);
+    expect(parsed.groups[0]).toContain('나무');
+    expect(parsed.groups[1]).toContain('심');
+
+    const choseong = expandKoreanSearchQueryGroups('ㅅㅁㄹ');
+    expect(choseong.isChoseongQuery).toBe(true);
+
+    const head200 = '앞부분 일반 소개 문장입니다. '.repeat(12);
+    const fullBody = `${head200}중요한 핵심 키워드 아눈나키 전승이 이 문단에 등장합니다.`;
+    const kwic = buildKwicSnippet(head200.slice(0, 200), fullBody, ['아눈나키'], 80);
+    expect(kwic).toContain('아눈나키');
+    expect(kwic.startsWith('…')).toBe(true);
   });
 });

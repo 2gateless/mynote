@@ -300,8 +300,8 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
         return `<button type="button" class="note-link" data-note-id="${escHtml(found.id)}" data-note-title="${resolvedLabel}" title="메모로 이동: ${resolvedLabel}">`
           + `<span class="note-link-icon" aria-hidden="true">${icon}</span>${safeTitle}</button>`;
       } else {
-        return `<span class="note-link broken" title="연결된 메모 없음: ${safeTitle}">`
-          + `<span class="note-link-icon" aria-hidden="true">📝</span>${safeTitle} <span style="font-size:0.8em;opacity:0.6">(?)</span></span>`;
+        return `<button type="button" class="note-link broken" data-broken-title="${safeTitle}" title="연결된 메모 없음 — 탭하여 '${safeTitle}' 새 메모 작성">`
+          + `<span class="note-link-icon" aria-hidden="true">➕</span>${safeTitle}</button>`;
       }
     });
   }
@@ -322,7 +322,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     ADD_TAGS: ['iframe', 'button', 'input', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd', 'mtext', 'mspace', 'mover', 'munder', 'munderover', 'annotation'],
     ADD_ATTR: [
       'target', 'rel', 'loading', 'decoding', 'type', 'checked', 'disabled',
-      'data-note-id', 'data-note-title', 'data-task-idx', 'aria-label',
+      'data-note-id', 'data-note-title', 'data-broken-title', 'data-task-idx', 'aria-label',
       'allow', 'allowfullscreen', 'frameborder', 'scrolling',
       'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
     ]
@@ -355,7 +355,7 @@ export function toggleMarkdownTaskAtIndex(
   let finalChecked = false;
 
   masked = masked.replace(
-    /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\](?=[ \t]|$))/gm,
+    /^((?:[ \t]*>[ \t]*)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\](?=[ \t]|$))/gm,
     (full, prefix: string, mark: string, suffix: string) => {
       const idx = currentIdx++;
       if (idx !== targetTaskIdx) return full;
@@ -742,4 +742,421 @@ export function countSearchTokenOccurrences(
     count++;
   }
   return count;
+}
+
+export interface MarkdownTextEditResult {
+  replaceStart: number;
+  replaceEnd: number;
+  replacement: string;
+  selectStartOffset: number;
+  selectEndOffset: number;
+}
+
+/**
+ * 마크다운 빠른 서식 바 액션(task, bullet, heading, bold, code, hr)을
+ * 줄 중간 쪼개짐 없이 현재 줄/선택 줄 단위 접두사 토글 또는 인라인 감싸기로 계산합니다.
+ */
+export function computeMarkdownFormatEdit(
+  text: string,
+  selStartInput: number,
+  selEndInput: number,
+  action: 'task' | 'bullet' | 'heading' | 'bold' | 'code' | 'hr'
+): MarkdownTextEditResult {
+  const len = text.length;
+  const selStart = Math.max(0, Math.min(selStartInput, len));
+  const selEnd = Math.max(selStart, Math.min(selEndInput, len));
+
+  if (action === 'task' || action === 'bullet' || action === 'heading') {
+    const lineStart = selStart === 0 ? 0 : text.lastIndexOf('\n', selStart - 1) + 1;
+    const effectiveEnd = selEnd > selStart && text[selEnd - 1] === '\n' ? selEnd - 1 : selEnd;
+    const nextNl = text.indexOf('\n', Math.max(lineStart, effectiveEnd));
+    const lineEnd = nextNl === -1 ? len : nextNl;
+    const lines = text.slice(lineStart, lineEnd).split('\n');
+    const nonEmpty = lines.filter(l => l.trim().length > 0);
+
+    let transformed: string[];
+    if (action === 'task') {
+      const allTasks =
+        nonEmpty.length > 0 && nonEmpty.every(l => /^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/.test(l));
+      if (allTasks) {
+        transformed = lines.map(l => l.replace(/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/, '$1'));
+      } else {
+        transformed = lines.map((l, idx) => {
+          if (lines.length > 1 && l.trim().length === 0 && idx > 0) return l;
+          if (/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/.test(l)) return l;
+          if (/^([ \t]*)[-*+][ \t]+/.test(l)) {
+            return l.replace(/^([ \t]*)[-*+][ \t]+/, '$1- [ ] ');
+          }
+          return l.replace(/^([ \t]*)/, '$1- [ ] ');
+        });
+      }
+    } else if (action === 'bullet') {
+      const allBullets =
+        nonEmpty.length > 0 &&
+        nonEmpty.every(l => /^([ \t]*)[-*+][ \t]+(?!\[[ xX]\][ \t])/.test(l));
+      if (allBullets) {
+        transformed = lines.map(l => l.replace(/^([ \t]*)[-*+][ \t]+/, '$1'));
+      } else {
+        transformed = lines.map((l, idx) => {
+          if (lines.length > 1 && l.trim().length === 0 && idx > 0) return l;
+          if (/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/.test(l)) {
+            return l.replace(/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/, '$1- ');
+          }
+          if (/^([ \t]*)[-*+][ \t]+/.test(l)) return l;
+          return l.replace(/^([ \t]*)/, '$1- ');
+        });
+      }
+    } else {
+      const allH2 = nonEmpty.length > 0 && nonEmpty.every(l => /^[ \t]*##[ \t]+/.test(l));
+      if (allH2) {
+        transformed = lines.map(l => l.replace(/^([ \t]*)##[ \t]+/, '$1'));
+      } else {
+        transformed = lines.map((l, idx) => {
+          if (lines.length > 1 && l.trim().length === 0 && idx > 0) return l;
+          return l.replace(/^([ \t]*)(?:#{1,6}[ \t]+)?/, '$1## ');
+        });
+      }
+    }
+
+    const replacement = transformed.join('\n');
+    if (selStart === selEnd && lines.length === 1) {
+      const delta = replacement.length - lines[0].length;
+      const nextCaret = Math.max(0, Math.min(replacement.length, (selStart - lineStart) + delta));
+      return {
+        replaceStart: lineStart,
+        replaceEnd: lineEnd,
+        replacement,
+        selectStartOffset: nextCaret,
+        selectEndOffset: nextCaret,
+      };
+    }
+    return {
+      replaceStart: lineStart,
+      replaceEnd: lineEnd,
+      replacement,
+      selectStartOffset: 0,
+      selectEndOffset: replacement.length,
+    };
+  }
+
+  const selected = text.slice(selStart, selEnd);
+  if (action === 'bold') {
+    if (selected.startsWith('**') && selected.endsWith('**') && selected.length >= 4) {
+      const unwrapped = selected.slice(2, -2);
+      return {
+        replaceStart: selStart,
+        replaceEnd: selEnd,
+        replacement: unwrapped,
+        selectStartOffset: 0,
+        selectEndOffset: unwrapped.length,
+      };
+    }
+    if (
+      selStart >= 2 &&
+      selEnd + 2 <= len &&
+      text.slice(selStart - 2, selStart) === '**' &&
+      text.slice(selEnd, selEnd + 2) === '**'
+    ) {
+      return {
+        replaceStart: selStart - 2,
+        replaceEnd: selEnd + 2,
+        replacement: selected,
+        selectStartOffset: 0,
+        selectEndOffset: selected.length,
+      };
+    }
+    const wrapped = `**${selected}**`;
+    return {
+      replaceStart: selStart,
+      replaceEnd: selEnd,
+      replacement: wrapped,
+      selectStartOffset: selected ? 2 : 2,
+      selectEndOffset: selected ? 2 + selected.length : 2,
+    };
+  }
+
+  if (action === 'code') {
+    if (selected.includes('\n')) {
+      const needsLead = selStart > 0 && text[selStart - 1] !== '\n' ? '\n' : '';
+      const fenced = `${needsLead}\`\`\`\n${selected}\n\`\`\`\n`;
+      return {
+        replaceStart: selStart,
+        replaceEnd: selEnd,
+        replacement: fenced,
+        selectStartOffset: fenced.length,
+        selectEndOffset: fenced.length,
+      };
+    }
+    const wrapped = `\`${selected}\``;
+    return {
+      replaceStart: selStart,
+      replaceEnd: selEnd,
+      replacement: wrapped,
+      selectStartOffset: 1,
+      selectEndOffset: selected ? 1 + selected.length : 1,
+    };
+  }
+
+  // hr
+  const needsLead = selStart > 0 && text[selStart - 1] !== '\n' ? '\n' : '';
+  const hrText = `${needsLead}\n---\n`;
+  return {
+    replaceStart: selStart,
+    replaceEnd: selEnd,
+    replacement: hrText,
+    selectStartOffset: hrText.length,
+    selectEndOffset: hrText.length,
+  };
+}
+
+/**
+ * 체크리스트·글머리·번호 목록 줄에서 Enter 입력 시 다음 항목 접두사를 자동 이어쓰거나,
+ * 내용이 비어 있는 빈 항목에서 Enter 입력 시 목록을 깔끔하게 종료합니다.
+ */
+export function computeMarkdownListContinuation(
+  text: string,
+  selStart: number,
+  selEnd: number
+): MarkdownTextEditResult | null {
+  if (selStart !== selEnd || selStart < 0 || selStart > text.length) return null;
+  const lineStart = selStart === 0 ? 0 : text.lastIndexOf('\n', selStart - 1) + 1;
+  const nextNl = text.indexOf('\n', selStart);
+  const lineEnd = nextNl === -1 ? text.length : nextNl;
+  const lineBefore = text.slice(lineStart, selStart);
+  const lineAfter = text.slice(selStart, lineEnd);
+
+  // 1) 체크리스트: - [ ] / - [x] / 1. [ ]
+  const taskMatch = /^([ \t]*)([-*+]|\d+[.)])[ \t]+\[[ xX]\][ \t]+(.*)$/.exec(lineBefore);
+  if (taskMatch) {
+    const [, indent, marker, restBefore] = taskMatch;
+    if (!restBefore.trim() && !lineAfter.trim()) {
+      return {
+        replaceStart: lineStart,
+        replaceEnd: lineEnd,
+        replacement: '',
+        selectStartOffset: 0,
+        selectEndOffset: 0,
+      };
+    }
+    const numMarker = /^(\d+)([.)])$/.exec(marker);
+    const nextMarker = numMarker ? `${parseInt(numMarker[1], 10) + 1}${numMarker[2]}` : marker;
+    const ins = `\n${indent}${nextMarker} [ ] `;
+    return {
+      replaceStart: selStart,
+      replaceEnd: selEnd,
+      replacement: ins,
+      selectStartOffset: ins.length,
+      selectEndOffset: ins.length,
+    };
+  }
+
+  // 2) 일반 글머리 기호: - / * / +
+  const bulletMatch = /^([ \t]*)([-*+])[ \t]+(.*)$/.exec(lineBefore);
+  if (bulletMatch) {
+    const [, indent, bullet, restBefore] = bulletMatch;
+    if (!restBefore.trim() && !lineAfter.trim()) {
+      return {
+        replaceStart: lineStart,
+        replaceEnd: lineEnd,
+        replacement: '',
+        selectStartOffset: 0,
+        selectEndOffset: 0,
+      };
+    }
+    const ins = `\n${indent}${bullet} `;
+    return {
+      replaceStart: selStart,
+      replaceEnd: selEnd,
+      replacement: ins,
+      selectStartOffset: ins.length,
+      selectEndOffset: ins.length,
+    };
+  }
+
+  // 3) 번호 목록: 1. / 1)
+  const orderedMatch = /^([ \t]*)(\d+)([.)])[ \t]+(.*)$/.exec(lineBefore);
+  if (orderedMatch) {
+    const [, indent, numStr, delim, restBefore] = orderedMatch;
+    if (!restBefore.trim() && !lineAfter.trim()) {
+      return {
+        replaceStart: lineStart,
+        replaceEnd: lineEnd,
+        replacement: '',
+        selectStartOffset: 0,
+        selectEndOffset: 0,
+      };
+    }
+    const nextNum = parseInt(numStr, 10) + 1;
+    const ins = `\n${indent}${nextNum}${delim} `;
+    return {
+      replaceStart: selStart,
+      replaceEnd: selEnd,
+      replacement: ins,
+      selectStartOffset: ins.length,
+      selectEndOffset: ins.length,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 목록 줄(또는 다중 줄 선택)에서 Tab / Shift+Tab 입력 시 2칸 들여쓰기·내어쓰기를 계산합니다.
+ */
+export function computeMarkdownListIndent(
+  text: string,
+  selStart: number,
+  selEnd: number,
+  outdent = false
+): MarkdownTextEditResult | null {
+  const len = text.length;
+  const s = Math.max(0, Math.min(selStart, len));
+  const e = Math.max(s, Math.min(selEnd, len));
+  const lineStart = s === 0 ? 0 : text.lastIndexOf('\n', s - 1) + 1;
+  const effectiveEnd = e > s && text[e - 1] === '\n' ? e - 1 : e;
+  const nextNl = text.indexOf('\n', Math.max(lineStart, effectiveEnd));
+  const lineEnd = nextNl === -1 ? len : nextNl;
+  const lines = text.slice(lineStart, lineEnd).split('\n');
+
+  const isListLine = (line: string) =>
+    /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/.test(line);
+  if (lines.length === 1 && s === e && !isListLine(lines[0])) {
+    return null;
+  }
+
+  let firstLineDelta = 0;
+  let totalDelta = 0;
+  const updated = lines.map((line, idx) => {
+    if (outdent) {
+      if (line.startsWith('  ')) {
+        if (idx === 0) firstLineDelta = -2;
+        totalDelta -= 2;
+        return line.slice(2);
+      }
+      if (line.startsWith('\t') || line.startsWith(' ')) {
+        if (idx === 0) firstLineDelta = -1;
+        totalDelta -= 1;
+        return line.slice(1);
+      }
+      return line;
+    } else {
+      if (idx === 0) firstLineDelta = 2;
+      totalDelta += 2;
+      return '  ' + line;
+    }
+  });
+
+  if (totalDelta === 0) return null;
+  const replacement = updated.join('\n');
+  const nextStart = Math.max(0, (s - lineStart) + firstLineDelta);
+  const nextEnd = s === e ? nextStart : Math.max(nextStart, (e - lineStart) + totalDelta);
+  return {
+    replaceStart: lineStart,
+    replaceEnd: lineEnd,
+    replacement,
+    selectStartOffset: nextStart,
+    selectEndOffset: nextEnd,
+  };
+}
+
+const REALTIME_KO_PARTICLE_RE =
+  /(?:에서는|으로는|에게는|한테는|에서부터|으로부터|이라고|이라는|이라도|인가요|할까요|일까요|에서|에게|한테|으로|부터|까지|처럼|같이|보다|마다|조차|마저|밖에|대한|대해|하는|하기|은|는|이|가|을|를|의|에|로|와|과|도|만)$/;
+
+/**
+ * 실시간 키워드 검색용 쿼리 확장기:
+ * - 한국어 조사·어미를 제거한 어근 후보 그룹([[원어, 어근], ...])을 생성해 "나무를 심는"으로 "나무 심기"도 매칭
+ * - 초성 전용 입력(예: ㅅㅁㄹ, ㅇㅈㅇㅎ) 여부를 판별
+ */
+export function expandKoreanSearchQueryGroups(rawQuery: string): {
+  groups: string[][];
+  highlightTerms: string[];
+  isChoseongQuery: boolean;
+} {
+  const trimmed = (rawQuery || '').trim();
+  if (!trimmed) {
+    return { groups: [], highlightTerms: [], isChoseongQuery: false };
+  }
+  const tokens = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  const isChoseongQuery = tokens.every(t => /^[ㄱ-ㅎ]+$/.test(t));
+
+  const stopTokens = new Set(['법', '것', '점', '수', '등']);
+  const groups: string[][] = [];
+  const highlightSet = new Set<string>();
+
+  for (const tok of tokens) {
+    const cleanTok = tok.replace(/^[?!.,;:'"“”‘’()\[\]{}]+|[?!.,;:'"“”‘’()\[\]{}]+$/g, '');
+    if (!cleanTok) continue;
+    const variants = [cleanTok];
+    highlightSet.add(cleanTok);
+
+    if (cleanTok.length >= 2 && !isAlnumSearchToken(cleanTok)) {
+      const stripped = cleanTok.replace(REALTIME_KO_PARTICLE_RE, '');
+      if (stripped.length >= 1 && stripped !== cleanTok) {
+        // 1글자 한자/명사(예: 책, 꽃, 새, 돌)도 조사 제거 시 유효 어근으로 허용
+        variants.unshift(stripped);
+        highlightSet.add(stripped);
+      }
+    }
+    if (variants.length === 1 && stopTokens.has(variants[0]) && tokens.length > 1) {
+      continue;
+    }
+    groups.push(variants);
+  }
+
+  if (groups.length === 0 && tokens.length > 0) {
+    groups.push([tokens[0]]);
+    highlightSet.add(tokens[0]);
+  }
+
+  return {
+    groups,
+    highlightTerms: Array.from(highlightSet),
+    isChoseongQuery,
+  };
+}
+
+/**
+ * 검색어가 앞 200자(snippet) 뒤에 등장하는 긴 메모에서도 일치 문맥(±65자 KWIC)을 발췌해 보여줍니다.
+ */
+export function buildKwicSnippet(
+  rawSnippet: string,
+  fullBodyText: string | undefined,
+  terms: string[],
+  maxLen = 150
+): string {
+  const cleanSnip = (rawSnippet || '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '🖼️ ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const validTerms = terms.map(t => t.toLowerCase()).filter(Boolean);
+  if (validTerms.length === 0) return cleanSnip.slice(0, maxLen);
+
+  const snipLower = cleanSnip.toLowerCase();
+  if (validTerms.some(t => snipLower.includes(t))) {
+    return cleanSnip.slice(0, maxLen);
+  }
+
+  const fullClean = (fullBodyText || '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '🖼️ ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!fullClean) return cleanSnip.slice(0, maxLen);
+
+  const fullLower = fullClean.toLowerCase();
+  let bestIdx = -1;
+  for (const t of validTerms) {
+    const idx = fullLower.indexOf(t);
+    if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+      bestIdx = idx;
+    }
+  }
+  if (bestIdx === -1) return cleanSnip.slice(0, maxLen);
+
+  const half = Math.floor(maxLen / 2);
+  const start = Math.max(0, bestIdx - Math.min(55, half));
+  const end = Math.min(fullClean.length, start + maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < fullClean.length ? '…' : '';
+  return `${prefix}${fullClean.slice(start, end).trim()}${suffix}`;
 }

@@ -6,7 +6,14 @@ vi.mock('../src/services/firebase', () => ({
   app: {},
 }));
 
-import { getNoteCategories, getNoteTags, toIndexItem, splitNotesIntoIndexShards } from '../src/services/database';
+import {
+  getNoteCategories,
+  getNoteTags,
+  toIndexItem,
+  splitNotesIntoIndexShards,
+  parseBackupNotesJson,
+  NoteConflictError
+} from '../src/services/database';
 import { collectImagePaths } from '../src/utils/imagePaths';
 
 describe('database 및 imagePaths 헬퍼', () => {
@@ -67,5 +74,49 @@ describe('database 및 imagePaths 헬퍼', () => {
     expect(shards[1].length).toBe(2);
     expect(shards[2].length).toBe(1);
     expect(splitNotesIntoIndexShards([])).toEqual([[]]);
+  });
+
+  it('parseBackupNotesJson은 인앱 배열 백업과 관리자 스크립트 객체 맵 백업을 모두 정규화해 파싱해야 한다', () => {
+    const inAppJson = JSON.stringify({
+      app: 'MyNote',
+      notes: [
+        {
+          id: 'note_1',
+          title: '수메르 메모',
+          categories: ['it_history'],
+          tags: ['국가/역사/문화'],
+          createdAtMs: 1700000000000,
+          updatedAtMs: 1700000050000,
+          pinned: true,
+          body: '본문 내용',
+        },
+      ],
+    });
+    const parsedA = parseBackupNotesJson(inAppJson);
+    expect(parsedA.length).toBe(1);
+    expect(parsedA[0].id).toBe('note_1');
+    expect(parsedA[0].category).toBe('it_history');
+    expect(parsedA[0].createdAtMs).toBe(1700000000000);
+    expect(parsedA[0].pinned).toBe(true);
+
+    const adminCliJson = JSON.stringify({
+      notes: {
+        doc_abc: {
+          title: '레거시 카테고리 메모',
+          category: 'unknown_old_cat',
+          createdAt: { _seconds: 1700000, _nanoseconds: 0 },
+          body: '관리자 백업 본문',
+        },
+      },
+    });
+    const parsedB = parseBackupNotesJson(adminCliJson);
+    expect(parsedB.length).toBe(1);
+    expect(parsedB[0].id).toBe('doc_abc');
+    expect(parsedB[0].category).toBe('ref_others');
+    expect(parsedB[0].createdAtMs).toBe(1700000000);
+
+    const err = new NoteConflictError({ id: 'note_1', title: '서버 최신본' }, 1700000099000);
+    expect(err.name).toBe('NoteConflictError');
+    expect(err.serverUpdatedMs).toBe(1700000099000);
   });
 });

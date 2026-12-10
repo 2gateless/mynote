@@ -469,8 +469,31 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
   return noteRef.id;
 }
 
+// 다른 기기 동시 수정 충돌 감지용 전용 에러
+export class NoteConflictError extends Error {
+  serverNote: Partial<Note>;
+  serverUpdatedMs: number;
+
+  constructor(serverNote: Partial<Note>, serverUpdatedMs: number) {
+    super('다른 기기에서 더 최근에 수정된 메모입니다.');
+    this.name = 'NoteConflictError';
+    this.serverNote = serverNote;
+    this.serverUpdatedMs = serverUpdatedMs;
+  }
+}
+
+export interface UpdateNoteOptions {
+  expectedUpdatedMs?: number;
+  forceOverwrite?: boolean;
+}
+
 // 메모 수정: 메모 문서 + 샤드 인덱스(복수 카테고리 추가·유지·제거 반영) + 카운트를 하나의 트랜잭션으로 처리 (오프라인 시 로컬 캐시 배치 폴백)
-export async function updateNoteWithIndex(noteId: string, updateData: Partial<Note>, oldNote: Partial<Note>) {
+export async function updateNoteWithIndex(
+  noteId: string,
+  updateData: Partial<Note>,
+  oldNote: Partial<Note>,
+  options?: UpdateNoteOptions
+): Promise<{ updatedAt: Timestamp }> {
   const uid = requireUid();
   const noteRef = doc(db, 'notes', noteId);
   const nowTs = Timestamp.now();
@@ -508,6 +531,17 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
         // 1) 트랜잭션 내에서 실제 최신 메모 문서를 선행 조회하여 타 기기 카테고리 변경 등 동시성 정합성 보장
         const noteSnap = await t.get(noteRef);
         const serverOld = noteSnap.exists() ? (noteSnap.data() as Partial<Note>) : oldNote;
+        if (
+          noteSnap.exists() &&
+          !options?.forceOverwrite &&
+          typeof options?.expectedUpdatedMs === 'number' &&
+          options.expectedUpdatedMs > 0
+        ) {
+          const serverUpdatedMs = toMillis(serverOld.updatedAt);
+          if (serverUpdatedMs > options.expectedUpdatedMs + 1000) {
+            throw new NoteConflictError({ id: noteId, ...serverOld }, serverUpdatedMs);
+          }
+        }
         const baseOld = { ...oldNote, ...serverOld };
 
         const oldCats = getNoteCategories(baseOld);
@@ -564,6 +598,7 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
         }
       });
     } catch (err) {
+      if (err instanceof NoteConflictError) throw err;
       if (!isOfflineWriteError(err)) throw err;
       applyOfflineUpdateFallback();
     }
@@ -579,6 +614,8 @@ export async function updateNoteWithIndex(noteId: string, updateData: Partial<No
       },
     ]).catch(() => {});
   }
+
+  return { updatedAt: nowTs };
 }
 
 // 백그라운드 임베딩 생성/무효화 완료 시 카테고리 샤드 인덱스 내 해당 메모의 임베딩 메타데이터 동기화
@@ -1295,4 +1332,206 @@ export async function getSingleNote(noteId: string) {
     return note;
   }
   return null;
+}
+
+export interface ParsedBackupNoteEntry {
+  id: string;
+  title: string;
+  category: string;
+  categories: string[];
+  tag: string | null;
+  tags: string[];
+  keywords: string;
+  body: string;
+  pinned: boolean;
+  pinnedAtMs: number | null;
+  locked: boolean;
+  createdAtMs: number | null;
+  updatedAtMs: number | null;
+  images: { url: string; path?: string }[];
+}
+
+function extractBackupMillis(raw: any): number | null {
+  if (!raw) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  if (typeof raw === 'string') {
+    const parsed = Date.parse(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  }
+  const sec = typeof raw._seconds === 'number' ? raw._seconds : typeof raw.seconds === 'number' ? raw.seconds : null;
+  if (sec !== null && sec > 0) {
+    const nsec = typeof raw._nanoseconds === 'number' ? raw._nanoseconds : typeof raw.nanoseconds === 'number' ? raw.nanoseconds : 0;
+    return Math.floor(sec * 1000 + nsec / 1e6);
+  }
+  return null;
+}
+
+/**
+ * 인앱 백업 JSON({ app: 'MyNote', notes: [...] })과
+ * 서버 관리자 백업 JSON({ notes: { [docId]: {...} } }) 두 형식을 모두 파싱·정규화합니다.
+ */
+export function parseBackupNotesJson(rawJsonText: string): ParsedBackupNoteEntry[] {
+  const parsed = JSON.parse(rawJsonText);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('올바른 백업 JSON 형식이 아닙니다.');
+  }
+
+  let rawItems: any[] = [];
+  if (Array.isArray(parsed.notes)) {
+    rawItems = parsed.notes;
+  } else if (Array.isArray(parsed)) {
+    rawItems = parsed;
+  } else if (parsed.notes && typeof parsed.notes === 'object') {
+    rawItems = Object.entries(parsed.notes).map(([docId, val]) =>
+      val && typeof val === 'object' ? { id: docId, ...(val as Record<string, any>) } : null
+    );
+  } else {
+    throw new Error('백업 파일에서 notes 목록을 찾을 수 없습니다.');
+  }
+
+  const fallbackCat = 'ref_others' in CATEGORIES ? 'ref_others' : Object.keys(CATEGORIES)[0];
+  const entries: ParsedBackupNoteEntry[] = [];
+
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const title = String(item.title ?? '').trim().slice(0, 500) || '제목 없음';
+    const body = typeof item.body === 'string' ? item.body.slice(0, 500000) : '';
+    const validCats = getNoteCategories(item).filter(c => c in CATEGORIES);
+    const categories = validCats.length > 0 ? validCats : [fallbackCat];
+    const category = categories[0];
+    const tags = getNoteTags({ ...item, category, categories }).slice(0, 50);
+    const tag = tags[0] || null;
+    const keywords = typeof item.keywords === 'string' ? item.keywords.slice(0, 500) : '';
+    const images = Array.isArray(item.images)
+      ? item.images
+          .filter((img: any) => img && typeof img.url === 'string' && img.url.trim().length > 0)
+          .slice(0, 200)
+          .map((img: any) => (typeof img.path === 'string' ? { url: img.url, path: img.path } : { url: img.url }))
+      : [];
+
+    entries.push({
+      id: typeof item.id === 'string' ? item.id.trim() : '',
+      title,
+      category,
+      categories,
+      tag,
+      tags,
+      keywords,
+      body,
+      pinned: Boolean(item.pinned),
+      pinnedAtMs: extractBackupMillis(item.pinnedAtMs ?? item.pinnedAt),
+      locked: Boolean(item.locked),
+      createdAtMs: extractBackupMillis(item.createdAtMs ?? item.createdAt),
+      updatedAtMs: extractBackupMillis(item.updatedAtMs ?? item.updatedAt),
+      images,
+    });
+  }
+
+  return entries;
+}
+
+/**
+ * 백업 JSON에서 현재 계정에 없는(삭제·누락된) 메모들을 안전하게 복원하고 카테고리 인덱스와 카운트를 재구성합니다.
+ */
+export async function importNotesFromBackupJson(rawJsonText: string): Promise<{
+  totalInFile: number;
+  importedCount: number;
+  skippedExistingCount: number;
+}> {
+  const uid = requireUid();
+  const entries = parseBackupNotesJson(rawJsonText);
+  if (entries.length === 0) {
+    return { totalInFile: 0, importedCount: 0, skippedExistingCount: 0 };
+  }
+
+  const existingNotes = await fetchAllUserNotesForExport(true);
+  const existingIds = new Set(existingNotes.map(n => n.id).filter(Boolean));
+
+  const toImport: ParsedBackupNoteEntry[] = [];
+  let skippedExistingCount = 0;
+  for (const entry of entries) {
+    if (entry.id && existingIds.has(entry.id)) {
+      skippedExistingCount++;
+      continue;
+    }
+    toImport.push(entry);
+  }
+
+  if (toImport.length === 0) {
+    return {
+      totalInFile: entries.length,
+      importedCount: 0,
+      skippedExistingCount,
+    };
+  }
+
+  const affectedCats = new Set<string>();
+  const localBodyRows: { id: string; body: string; locked: boolean; updatedMs: number }[] = [];
+  const CHUNK_SIZE = 200;
+
+  for (let offset = 0; offset < toImport.length; offset += CHUNK_SIZE) {
+    const slice = toImport.slice(offset, offset + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    const nowTs = Timestamp.now();
+
+    for (const entry of slice) {
+      const safeId =
+        entry.id && /^[A-Za-z0-9_-]{4,128}$/.test(entry.id) && !existingIds.has(entry.id)
+          ? entry.id
+          : '';
+      const noteRef = safeId ? doc(db, 'notes', safeId) : doc(collection(db, 'notes'));
+      existingIds.add(noteRef.id);
+
+      const createdAt = entry.createdAtMs ? Timestamp.fromMillis(entry.createdAtMs) : nowTs;
+      const updatedAt = entry.updatedAtMs ? Timestamp.fromMillis(entry.updatedAtMs) : createdAt;
+      const pinnedAt = entry.pinned
+        ? (entry.pinnedAtMs ? Timestamp.fromMillis(entry.pinnedAtMs) : createdAt)
+        : null;
+
+      batch.set(noteRef, {
+        uid,
+        title: entry.title,
+        category: entry.category,
+        categories: entry.categories,
+        tag: entry.tag,
+        tags: entry.tags,
+        keywords: entry.keywords,
+        body: entry.body,
+        images: entry.images,
+        pinned: entry.pinned,
+        pinnedAt,
+        locked: entry.locked,
+        links: extractWikiLinks(entry.body),
+        createdAt,
+        updatedAt,
+      });
+
+      entry.categories.forEach(c => affectedCats.add(c));
+      localBodyRows.push({
+        id: noteRef.id,
+        body: entry.body,
+        locked: entry.locked,
+        updatedMs: updatedAt.toMillis(),
+      });
+    }
+
+    await batch.commit();
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+
+  if (localBodyRows.length > 0) {
+    upsertNoteBodiesToLocalDb(uid, localBodyRows).catch(() => {});
+  }
+
+  for (const catId of affectedCats) {
+    await rebuildCategoryIndex(catId);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+  await setDoc(metaRefOf(uid), { totalNotesCount: existingIds.size }, { merge: true });
+
+  return {
+    totalInFile: entries.length,
+    importedCount: toImport.length,
+    skippedExistingCount,
+  };
 }

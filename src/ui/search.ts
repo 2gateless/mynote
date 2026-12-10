@@ -1,6 +1,15 @@
 import { appState, SearchIndexEntry } from '../state';
 import { CATEGORIES, getNoteCategories, getNoteTags } from '../services/database';
-import { escHtml, matchesSearchToken, parseMarkdownBody } from '../utils/formatter';
+import {
+  escHtml,
+  matchesSearchToken,
+  parseMarkdownBody,
+  toMillis,
+  scoreKoreanTitleMatch,
+  highlightKoreanTitleMatch,
+  expandKoreanSearchQueryGroups,
+  buildKwicSnippet
+} from '../utils/formatter';
 import { getCachedPlainBodyLower } from '../services/notesCache';
 import { showToast } from '../utils/toast';
 import { currentScreen, showAppScreen } from '../pwa';
@@ -16,7 +25,12 @@ export interface SearchModuleDeps {
   releaseSearchMemoryCaches?: () => void;
   getSearchIndex: () => SearchIndexEntry[];
   isNotesLoaded: () => boolean;
-  openNoteById: (noteId: string, from: string, pushCurrentToHistory?: boolean) => Promise<void>;
+  openNoteById: (
+    noteId: string,
+    from: string,
+    pushCurrentToHistory?: boolean,
+    highlightQuery?: string
+  ) => Promise<void>;
   setDetailFrom: (from: string) => void;
   clearDetailHistory: () => void;
   setSavedSearchScrollY: (y: number) => void;
@@ -194,6 +208,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       searchResults.style.display = 'none';
       searchResults.innerHTML = '';
     }
+    renderRecentSearchBar(searchWrap ? searchWrap.style.display !== 'none' : false);
     setHomeListVisible(true);
   }
 
@@ -271,7 +286,86 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   }
 
   const AI_AUTO_RAG_KEY = 'mynote_ai_auto_rag_v1';
+  const RECENT_SEARCH_STORAGE_KEY = 'mynote_recent_searches_v1';
+  const MAX_RECENT_SEARCHES = 8;
+  const searchRecentBar = $('search-recent-bar');
   let pendingRagContext: { queryText: string; results: any[]; token: number } | null = null;
+
+  function loadRecentSearches(): string[] {
+    try {
+      const raw = localStorage.getItem(RECENT_SEARCH_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, MAX_RECENT_SEARCHES)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function recordRecentSearchQuery(query: string) {
+    const q = (query || '').trim();
+    if (q.length < 2) return;
+    try {
+      const prev = loadRecentSearches().filter(item => item.toLowerCase() !== q.toLowerCase());
+      const next = [q, ...prev].slice(0, MAX_RECENT_SEARCHES);
+      localStorage.setItem(RECENT_SEARCH_STORAGE_KEY, JSON.stringify(next));
+    } catch {}
+  }
+
+  function clearRecentSearches() {
+    try {
+      localStorage.removeItem(RECENT_SEARCH_STORAGE_KEY);
+    } catch {}
+    renderRecentSearchBar(false);
+  }
+
+  function renderRecentSearchBar(visible: boolean) {
+    if (!searchRecentBar) return;
+    if (!visible || (searchInput && searchInput.value.trim().length > 0)) {
+      searchRecentBar.style.display = 'none';
+      searchRecentBar.innerHTML = '';
+      return;
+    }
+    const items = loadRecentSearches();
+    if (items.length === 0) {
+      searchRecentBar.style.display = 'none';
+      searchRecentBar.innerHTML = '';
+      return;
+    }
+    searchRecentBar.style.display = 'flex';
+    searchRecentBar.innerHTML =
+      `<span class="search-recent-label">최근 검색</span>` +
+      items
+        .map(
+          q =>
+            `<button type="button" class="search-recent-chip" data-recent-query="${escHtml(q)}">${escHtml(q)}</button>`
+        )
+        .join('') +
+      `<button type="button" class="search-recent-clear-all" data-clear-recent="1">지우기</button>`;
+  }
+
+  if (searchRecentBar) {
+    searchRecentBar.addEventListener('click', e => {
+      const target = e.target as HTMLElement;
+      if (target.closest('[data-clear-recent]')) {
+        clearRecentSearches();
+        return;
+      }
+      const chip = target.closest('[data-recent-query]') as HTMLElement | null;
+      const q = chip?.dataset.recentQuery;
+      if (q && searchInput) {
+        searchInput.value = q;
+        lastValidSearchInputRaw = q;
+        if (searchClear) searchClear.style.display = 'block';
+        renderRecentSearchBar(false);
+        deps.ensureSearchIndexReady();
+        deps.ensureAllNotesCache();
+        doSearch(q);
+      }
+    });
+  }
 
   function getAutoRagEnabled(): boolean {
     try {
@@ -326,7 +420,8 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       await ai.hydrateTopSearchResults(results, signal, 500);
       if (token !== aiSearchSessionToken || signal.aborted) return;
 
-      const unlockedRefCount = Math.min(4, results.filter(r => !r.note.locked).length);
+      const unlockedRefs = results.filter(r => !r.note.locked && r.note.id).slice(0, 4);
+      const unlockedRefCount = unlockedRefs.length;
 
       let lastStreamRenderAt = 0;
       let streamRenderPending = false;
@@ -373,6 +468,19 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       if (token !== aiSearchSessionToken || signal.aborted) return;
 
       if (aiRagContainer) {
+        const sourcesHtml =
+          unlockedRefs.length > 0
+            ? `<div class="ai-rag-sources">
+                <span style="font-size:11.5px;color:var(--text-light);font-weight:700">참조 메모:</span>
+                ${unlockedRefs
+                  .map(r => {
+                    const c = CATEGORIES[r.note.category];
+                    const icon = c ? c.icon : '📝';
+                    return `<button type="button" class="ai-rag-source-chip" data-source-id="${escHtml(r.note.id)}"><span>${icon}</span><span>${escHtml(r.note.title || '제목 없음')}</span></button>`;
+                  })
+                  .join('')}
+              </div>`
+            : '';
         aiRagContainer.innerHTML = `
           <div class="ai-rag-card">
             <div class="ai-rag-header">
@@ -385,7 +493,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
                 </label>
               </div>
             </div>
-            <div class="ai-rag-body">${renderedHtml}</div>
+            <div class="ai-rag-body">${renderedHtml}${sourcesHtml}</div>
           </div>
         `;
       }
@@ -440,6 +548,8 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     pendingRagContext = null;
     isAiSearchActive = true;
     lastSearchedQuery = queryText;
+    recordRecentSearchQuery(queryText);
+    renderRecentSearchBar(false);
     imeEnterLockedRaw = queryText;
     imeEnterLockUntil = Date.now() + 600;
     if (searchTimeout) clearTimeout(searchTimeout);
@@ -509,20 +619,24 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         <button id="search-home-btn" style="font-size:12px;padding:5px 12px;border-radius:8px;border:1.5px solid var(--border-color);background:transparent;color:var(--text);cursor:pointer;font-weight:600">${getSearchExitLabel()}</button>
       </div>`;
 
-      const searchTokens = queryText.toLowerCase().split(/\s+/).filter(Boolean);
-      const items = results.map(({ note, score, hasEmbedding }) => {
+      const { highlightTerms } = expandKoreanSearchQueryGroups(queryText);
+      const searchTokens = highlightTerms.length > 0
+        ? highlightTerms
+        : queryText.toLowerCase().split(/\s+/).filter(Boolean);
+      const items = results.map(({ note, score, hasEmbedding, bestChunkText }) => {
         const noteCats = getNoteCategories(note);
         const catBadgesHtml = noteCats.map(cid => {
           const c = CATEGORIES[cid];
           return c ? `<span class="detail-cat-badge">${c.icon} ${escHtml(c.name)}</span>` : '';
         }).join('');
         const simPct = Math.round(score * 100);
-        const simBadge = `<span class="ai-sim-badge">${hasEmbedding ? `🎯 유사도 ${simPct}%` : `키워드 매칭`}</span>`;
-        const snippet = (note.body || '')
-          .replace(/!\[[^\]]*\]\([^)]*\)/g, '🖼️ ')
-          .replace(/\s+/g, ' ')
-          .trim()
-          .substring(0, 120);
+        const simBadge = `<span class="ai-sim-badge">${hasEmbedding ? `🎯 관련도 ${simPct}%` : `키워드 매칭`}</span>`;
+        const snippet = buildKwicSnippet(
+          note.body || '',
+          bestChunkText || (note.id ? getCachedPlainBodyLower(note.id) : undefined),
+          searchTokens,
+          145
+        );
         const titleHtml = note.locked
           ? '🔒 ' + escHtml(note.title || '제목 없음')
           : highlightKeywords(note.title || '제목 없음', searchTokens);
@@ -592,9 +706,16 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   const SEARCH_RENDER_LIMIT = 40;
   let lastKeywordResults: NoteIndexItem[] = [];
   let lastKeywordTerms: string[] = [];
+  let lastKeywordRawQuery = '';
+  let lastKeywordIsChoseong = false;
   let lastKeywordShownCount = 0;
 
-  function renderKeywordCardHtml(note: NoteIndexItem, keywords: string[]): string {
+  function renderKeywordCardHtml(
+    note: NoteIndexItem,
+    keywords: string[],
+    isChoseong = false,
+    rawQuery = ''
+  ): string {
     const noteCats = getNoteCategories(note);
     const catBadgesHtml = noteCats.map(cid => {
       const c = CATEGORIES[cid];
@@ -602,14 +723,16 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     }).join('');
     const titleHtml = note.locked
       ? '🔒 ' + escHtml(note.title || '제목 없음')
-      : highlightKeywords(note.title || '제목 없음', keywords);
-    const rawSnippet = (note.snippet || '')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '🖼️ ')
-      .replace(/\s+/g, ' ')
-      .trim();
+      : isChoseong
+        ? highlightKoreanTitleMatch(note.title || '제목 없음', rawQuery)
+        : highlightKeywords(note.title || '제목 없음', keywords);
+    const fullBodyLower = note.locked ? undefined : getCachedPlainBodyLower(note.id);
+    const kwicSnippet = buildKwicSnippet(note.snippet || '', fullBodyLower, keywords, 145);
     const snippetHtml = note.locked
       ? '🔒 잠긴 메모입니다'
-      : highlightKeywords(rawSnippet, keywords);
+      : isChoseong
+        ? escHtml(kwicSnippet)
+        : highlightKeywords(kwicSnippet, keywords);
 
     return `<div class="search-result-item" data-id="${escHtml(note.id)}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
       <div class="search-result-title">${titleHtml}</div>
@@ -625,7 +748,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     const nextEnd = Math.min(lastKeywordShownCount + SEARCH_RENDER_LIMIT, lastKeywordResults.length);
     const chunkHtml = lastKeywordResults
       .slice(lastKeywordShownCount, nextEnd)
-      .map(n => renderKeywordCardHtml(n, lastKeywordTerms))
+      .map(n => renderKeywordCardHtml(n, lastKeywordTerms, lastKeywordIsChoseong, lastKeywordRawQuery))
       .join('');
     lastKeywordShownCount = nextEnd;
     if (moreBtn) {
@@ -641,6 +764,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
   function doSearch(keyword: string, fromCacheSync = false) {
     if (!searchResults) return;
+    renderRecentSearchBar(false);
     if (!fromCacheSync) {
       abortActiveAiSearch();
       resetAiSearchButton();
@@ -655,7 +779,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     deps.ensureSearchIndexReady();
     try {
       lastSearchedQuery = keyword;
-      const keywords = keyword.toLowerCase().split(/\s+/).filter(Boolean);
+      const { groups, highlightTerms, isChoseongQuery } = expandKoreanSearchQueryGroups(keyword);
       const searchIdx = deps.getSearchIndex();
 
       if (searchIdx.length === 0 && !deps.isNotesLoaded()) {
@@ -673,46 +797,95 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         : searchIdx;
 
       const cleanQueryLower = keyword.trim().toLowerCase();
-      const matchedScored = scopedIdx
-        .filter(entry => {
-          const fullBodyLower = entry.note.locked ? '' : (getCachedPlainBodyLower(entry.note.id) || '');
-          return keywords.every(kw =>
-            matchesSearchToken(entry.text, kw) ||
-            (fullBodyLower ? matchesSearchToken(fullBodyLower, kw) : false)
-          );
-        })
-        .map(entry => {
+      let isPartialOrFallback = false;
+
+      let matchedScored: { note: NoteIndexItem; rank: number; latestMs: number }[] = [];
+
+      if (isChoseongQuery) {
+        // 초성 전용 검색(예: ㅅㅁㄹ, ㅇㅈㅇㅎ): 제목 초성·연음 매칭 점수 순 정렬
+        for (const entry of scopedIdx) {
+          const score = scoreKoreanTitleMatch(entry.note.title || '', keyword);
+          if (score > 0) {
+            const latestMs = Math.max(toMillis(entry.note.updatedAt), toMillis(entry.note.createdAt));
+            matchedScored.push({ note: entry.note, rank: score, latestMs });
+          }
+        }
+      } else {
+        const scoreCandidate = (entry: SearchIndexEntry, matchedGroups: number) => {
           const n = entry.note;
           const titleLower = (n.title || '').toLowerCase();
           const metaLower = `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
           const fullBodyLower = n.locked ? '' : (getCachedPlainBodyLower(n.id) || '');
-          let rank = 0;
+          let rank = matchedGroups * 50;
           if (titleLower.trim() === cleanQueryLower) {
-            rank += 200;
+            rank += 220;
           }
-          for (const kw of keywords) {
-            if (matchesSearchToken(titleLower, kw, true)) rank += 120;
-            else if (matchesSearchToken(titleLower, kw)) rank += 90;
-            else if (matchesSearchToken(metaLower, kw, true)) rank += 60;
-            else if (matchesSearchToken(metaLower, kw)) rank += 45;
-            else if (matchesSearchToken(entry.text, kw, true) || (fullBodyLower && matchesSearchToken(fullBodyLower, kw, true))) rank += 20;
-            else rank += 10;
+          for (const group of groups) {
+            let groupBest = 0;
+            for (const variant of group) {
+              if (matchesSearchToken(titleLower, variant, true)) groupBest = Math.max(groupBest, 120);
+              else if (matchesSearchToken(titleLower, variant)) groupBest = Math.max(groupBest, 90);
+              else if (matchesSearchToken(metaLower, variant, true)) groupBest = Math.max(groupBest, 60);
+              else if (matchesSearchToken(metaLower, variant)) groupBest = Math.max(groupBest, 45);
+              else if (
+                matchesSearchToken(entry.text, variant, true) ||
+                (fullBodyLower && matchesSearchToken(fullBodyLower, variant, true))
+              ) {
+                groupBest = Math.max(groupBest, 22);
+              } else if (
+                matchesSearchToken(entry.text, variant) ||
+                (fullBodyLower && matchesSearchToken(fullBodyLower, variant))
+              ) {
+                groupBest = Math.max(groupBest, 10);
+              }
+            }
+            rank += groupBest;
           }
-          return { note: n, rank };
-        });
+          const latestMs = Math.max(toMillis(n.updatedAt), toMillis(n.createdAt));
+          return { note: n, rank, latestMs };
+        };
 
-      matchedScored.sort((a, b) => b.rank - a.rank);
+        const partialCandidates: { entry: SearchIndexEntry; count: number }[] = [];
+        for (const entry of scopedIdx) {
+          const fullBodyLower = entry.note.locked ? '' : (getCachedPlainBodyLower(entry.note.id) || '');
+          let matchedGroupCount = 0;
+          for (const group of groups) {
+            const groupHit = group.some(
+              variant =>
+                matchesSearchToken(entry.text, variant) ||
+                (fullBodyLower ? matchesSearchToken(fullBodyLower, variant) : false)
+            );
+            if (groupHit) matchedGroupCount++;
+          }
+          if (matchedGroupCount === groups.length && groups.length > 0) {
+            matchedScored.push(scoreCandidate(entry, matchedGroupCount));
+          } else if (matchedGroupCount > 0 && groups.length >= 2) {
+            partialCandidates.push({ entry, count: matchedGroupCount });
+          }
+        }
+
+        // 모든 어근이 동시에 들어간 메모가 0건일 때 일부 어근이 일치하는 후보를 부분 일치로 제시
+        if (matchedScored.length === 0 && partialCandidates.length > 0) {
+          isPartialOrFallback = true;
+          matchedScored = partialCandidates.map(c => scoreCandidate(c.entry, c.count));
+        }
+      }
+
+      // 동점 시 최근 수정·작성 메모가 먼저 보이도록 2차 정렬
+      matchedScored.sort((a, b) => b.rank - a.rank || b.latestMs - a.latestMs);
       const results = matchedScored.map(item => item.note);
 
       // DOM 과부하 방지: 상위 SEARCH_RENDER_LIMIT(40건)만 우선 시그니처 비교 및 렌더링
       const visibleSlice = results.slice(0, SEARCH_RENDER_LIMIT);
-      const signature = `${scopeCatId || 'ALL'}::${keyword}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}`).join(';;')}`;
+      const signature = `${scopeCatId || 'ALL'}::${keyword}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}`).join(';;')}`;
       if (fromCacheSync && signature === lastRenderedSearchSignature) {
         return;
       }
       lastRenderedSearchSignature = signature;
       lastKeywordResults = results;
-      lastKeywordTerms = keywords;
+      lastKeywordTerms = highlightTerms;
+      lastKeywordRawQuery = keyword;
+      lastKeywordIsChoseong = isChoseongQuery;
       lastKeywordShownCount = visibleSlice.length;
 
       if (results.length === 0) {
@@ -726,11 +899,19 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
 
       const prevScrollY = window.scrollY;
-      const header = `<div style="display:flex;align-items:center;justify-content:space-between;padding:0 4px 10px">
-        <span style="font-size:12px;color:var(--text-light)">${scopeLabel ? `${escHtml(scopeLabel)} 내 ` : ''}${results.length}개 검색됨</span>
-        <button id="search-home-btn" style="font-size:12px;padding:5px 12px;border-radius:8px;border:1.5px solid var(--border-color);background:transparent;color:var(--text);cursor:pointer;font-weight:600">${getSearchExitLabel()}</button>
+      const countLabel = isPartialOrFallback
+        ? `부분 일치 ${results.length}개`
+        : `${results.length}개 검색됨`;
+      const header = `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:0 4px 10px">
+        <span style="font-size:12px;color:var(--text-light)">${scopeLabel ? `${escHtml(scopeLabel)} 내 ` : ''}${countLabel}</span>
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" data-run-ai-search="1" style="font-size:11.5px;padding:5px 10px;border-radius:8px;border:1px solid #C7D2FE;background:#EEF2FF;color:#4338CA;cursor:pointer;font-weight:700">✨ AI 의미 검색</button>
+          <button id="search-home-btn" style="font-size:12px;padding:5px 12px;border-radius:8px;border:1.5px solid var(--border-color);background:transparent;color:var(--text);cursor:pointer;font-weight:600">${getSearchExitLabel()}</button>
+        </div>
       </div>`;
-      const items = visibleSlice.map(note => renderKeywordCardHtml(note, keywords)).join('');
+      const items = visibleSlice
+        .map(note => renderKeywordCardHtml(note, highlightTerms, isChoseongQuery, keyword))
+        .join('');
       const remaining = results.length - visibleSlice.length;
       const moreBtnHtml = remaining > 0
         ? `<button type="button" id="btn-search-more" style="width:100%;margin-top:6px;padding:10px;border-radius:10px;border:1.5px solid var(--border-color);background:var(--white);color:var(--text);font-size:13px;font-weight:600;cursor:pointer">더 보기 (남은 ${remaining}건)</button>`
@@ -764,9 +945,12 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     if (searchTimeout) clearTimeout(searchTimeout);
 
     try {
+      if (lastSearchedQuery) {
+        recordRecentSearchQuery(lastSearchedQuery);
+      }
       deps.setSavedSearchScrollY(window.scrollY);
       deps.clearDetailHistory();
-      await deps.openNoteById(id, 'search');
+      await deps.openNoteById(id, 'search', false, lastSearchedQuery);
     } finally {
       isSelectingSearchResult = false;
     }
@@ -789,7 +973,17 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     const v = raw.trim();
     lockAndBlurSearchInput(raw);
     if (!v) return;
-    runAiSemanticSearch(v);
+    if (searchTimeout) {
+      clearTimeout(searchTimeout);
+      searchTimeout = null;
+    }
+    recordRecentSearchQuery(v);
+    deps.ensureSearchIndexReady();
+    deps.ensureAllNotesCache();
+    // Enter(모바일 키보드 '검색' 키)는 전체 키워드 결과를 축소시키거나 설정 모달을 강제로 띄우지 않고 즉시 키워드 검색을 확정
+    if (!isAiSearchActive) {
+      doSearch(v);
+    }
   }
 
   // 이벤트 바인딩
@@ -803,6 +997,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         mountSearchPanelTo('home');
         syncSearchInputPlaceholder();
         searchWrap.style.display = 'block';
+        renderRecentSearchBar(true);
         deps.warmFullBodySearchCache?.();
         searchInput?.focus();
       } else {
@@ -853,9 +1048,11 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           searchResults.style.display = 'none';
           searchResults.innerHTML = '';
         }
+        renderRecentSearchBar(true);
         setHomeListVisible(true);
         return;
       }
+      renderRecentSearchBar(false);
       if (v === lastSearchedQuery && ((searchResults && searchResults.style.display !== 'none') || isAiSearchActive)) {
         return;
       }
@@ -987,6 +1184,16 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         runRagAnswerForContext(queryText, results, token).catch(() => {});
         return;
       }
+      const sourceChip = target.closest('.ai-rag-source-chip[data-source-id]') as HTMLElement | null;
+      if (sourceChip?.dataset.sourceId) {
+        e.preventDefault();
+        e.stopPropagation();
+        deps.setSavedSearchScrollY(window.scrollY);
+        deps.clearDetailHistory();
+        deps.setDetailFrom('search');
+        deps.openNoteById(sourceChip.dataset.sourceId, 'search', false, lastSearchedQuery);
+        return;
+      }
       const linkEl = target.closest('.note-link') as HTMLElement | null;
       if (linkEl && linkEl.dataset.noteId) {
         e.preventDefault();
@@ -994,7 +1201,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         deps.setSavedSearchScrollY(window.scrollY);
         deps.clearDetailHistory();
         deps.setDetailFrom('search');
-        deps.openNoteById(linkEl.dataset.noteId, 'search');
+        deps.openNoteById(linkEl.dataset.noteId, 'search', false, lastSearchedQuery);
       }
     });
 
@@ -1229,9 +1436,10 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         aiRagContainer.style.display = 'block';
       }
       setHomeListVisible(false);
-      showAppScreen(targetScreen);
       const scrollY = deps.getSavedSearchScrollY();
+      showAppScreen(targetScreen, { preserveScroll: scrollY > 0 });
       if (scrollY > 0) {
+        window.scrollTo(0, scrollY);
         requestAnimationFrame(() => window.scrollTo(0, scrollY));
       }
       return true;
@@ -1248,6 +1456,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       mountSearchPanelTo(mode);
       syncSearchInputPlaceholder();
       if (searchWrap) searchWrap.style.display = 'block';
+      renderRecentSearchBar(true);
       const listSearchBtn = $('btn-list-search');
       if (listSearchBtn) listSearchBtn.classList.toggle('active', mode === 'list');
       if (searchInput) {
