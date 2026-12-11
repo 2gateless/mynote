@@ -1,5 +1,5 @@
 import { stopAllVideos } from './utils/formatter';
-import { isDialogOpen } from './ui/dom';
+import { isDialogOpen, ensureHistoryGuard } from './ui/dom';
 import { showToast } from './utils/toast';
 
 export function currentScreen(): string {
@@ -23,6 +23,9 @@ type ActiveViewTransition = {
 let activeViewTransition: ActiveViewTransition | null = null;
 
 export function showAppScreen(name: string, options?: { preserveScroll?: boolean }) {
+  if (name !== 'home') {
+    ensureHistoryGuard();
+  }
   if (name !== 'detail') {
     stopAllVideos();
     // 상세 화면 이탈 시 숨겨진 고해상도 이미지 DOM의 디코딩 비트맵 메모리를 즉시 반환
@@ -93,8 +96,8 @@ export function initPwaNavigation(onNavigateBack: (screen: string) => void) {
     const screen = currentScreen();
     onNavigateBack(screen);
   });
-  // 초기 히스토리 엔트리 생성
-  history.pushState(null, '', location.href);
+  // 초기 히스토리 가드 엔트리 생성
+  ensureHistoryGuard();
 }
 
 // 프로덕션 환경에서 오프라인 앱 셸 캐싱 및 새 배포 감지·청크 자동 복구를 위한 서비스 워커 등록

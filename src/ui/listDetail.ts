@@ -43,7 +43,7 @@ export interface ListDetailDeps {
   resetSearchUI: () => void;
   onCacheNoteDeleted: (noteId: string, detailFrom: string) => void;
   onCacheNoteRestored?: (restoredIndexItem: NoteIndexItem, restoredFullNote: Note) => void;
-  onCacheNoteUpdated?: (noteId: string, updated: Partial<NoteIndexItem> & { body?: string; locked?: boolean; title?: string }, detailFrom: string) => void;
+  onCacheNoteUpdated?: (noteId: string, updated: Partial<Omit<NoteIndexItem, 'tag'>> & { tag?: string | null; body?: string; locked?: boolean; title?: string }, detailFrom: string) => void;
   onInvalidateEmbeddingPipeline: (noteId: string) => void;
 }
 
@@ -74,7 +74,19 @@ export interface ListDetailApi {
   releaseDetailMemoryCache: () => void;
   protectLockedDetailOnBackground: () => void;
   flushPendingDeleteImmediate: () => Promise<void>;
-  syncListFromAllNotesCache: (notes: NoteIndexItem[]) => void;
+  resumeInterruptedDeletes: () => Promise<void>;
+  syncListFromAllNotesCache: (notes: NoteIndexItem[], forceSync?: boolean) => void;
+}
+
+const PENDING_DELETE_STORAGE_KEY = 'mynote_pending_delete_v1';
+
+interface PersistedPendingDelete {
+  uid: string;
+  id: string;
+  category: string;
+  categories: string[];
+  imagePaths: string[];
+  savedAt: number;
 }
 
 export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
@@ -983,7 +995,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         note.updatedAt = savedRes.updatedAt;
         appState.currentNote = note;
         if (!note.locked) rememberDetailCache(note);
-        deps.onCacheNoteUpdated?.(note.id, { body: toggled.body, updatedAt: savedRes.updatedAt }, detailFrom);
+        if (note.id) {
+          deps.onCacheNoteUpdated?.(note.id, { body: toggled.body, updatedAt: savedRes.updatedAt }, detailFrom);
+        }
         showToast(toggled.checked ? '할 일을 완료했어요 ☑️' : '할 일 체크를 해제했어요 ☐');
       } catch (err: any) {
         cb.checked = !desiredChecked;
@@ -1121,6 +1135,77 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const delCancel = $('del-cancel');
   if (delCancel) delCancel.onclick = () => closeDialog('del-modal');
 
+  function savePersistedPendingDelete(id: string, target: Note) {
+    const uid = appState.currentUser?.uid || target.uid || '';
+    if (!uid || !id) return;
+    const payload: PersistedPendingDelete = {
+      uid,
+      id,
+      category: target.category || '',
+      categories: getNoteCategories(target),
+      // 잠금 메모 본문 평문은 localStorage에 남기지 않고 삭제할 Storage 경로 목록만 보관
+      imagePaths: collectImagePaths(target),
+      savedAt: Date.now(),
+    };
+    try {
+      localStorage.setItem(PENDING_DELETE_STORAGE_KEY, JSON.stringify(payload));
+    } catch {}
+  }
+
+  function clearPersistedPendingDelete(expectedId?: string) {
+    try {
+      if (expectedId) {
+        const raw = localStorage.getItem(PENDING_DELETE_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<PersistedPendingDelete>;
+          if (parsed?.id && parsed.id !== expectedId) return;
+        }
+      }
+      localStorage.removeItem(PENDING_DELETE_STORAGE_KEY);
+    } catch {}
+  }
+
+  async function resumeInterruptedDeletes() {
+    const uid = appState.currentUser?.uid;
+    if (!uid) return;
+    let persisted: PersistedPendingDelete | null = null;
+    try {
+      const raw = localStorage.getItem(PENDING_DELETE_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as PersistedPendingDelete;
+      if (!parsed?.id || parsed.uid !== uid) return;
+      if (pendingDeleteTask?.id === parsed.id) return;
+      persisted = parsed;
+    } catch {
+      clearPersistedPendingDelete();
+      return;
+    }
+    if (!persisted) return;
+
+    hiddenPendingDeleteIds.add(persisted.id);
+    noteDetailCache.delete(persisted.id);
+    listNotesCache = listNotesCache.filter(n => n.id !== persisted!.id);
+    deps.onCacheNoteDeleted(persisted.id, 'list');
+    try {
+      deps.onInvalidateEmbeddingPipeline(persisted.id);
+      await deleteNoteWithIndex(persisted.id, {
+        id: persisted.id,
+        uid: persisted.uid,
+        category: persisted.category,
+        categories: persisted.categories,
+      });
+      clearPersistedPendingDelete(persisted.id);
+      deps.getAi().then(ai => ai.removeVectorNoteCache(persisted!.id)).catch(() => {});
+      if (Array.isArray(persisted.imagePaths) && persisted.imagePaths.length > 0) {
+        deps.getImage().then(m => m.deleteImagesFromStorage(persisted!.imagePaths)).catch(console.error);
+      }
+    } catch (err) {
+      console.warn('이전 세션 미완료 삭제 재실행 보류:', err);
+    } finally {
+      hiddenPendingDeleteIds.delete(persisted.id);
+    }
+  }
+
   async function commitPendingDeleteNow() {
     if (!pendingDeleteTask) return;
     const task = pendingDeleteTask;
@@ -1129,6 +1214,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     try {
       deps.onInvalidateEmbeddingPipeline(task.id);
       await deleteNoteWithIndex(task.id, task.target);
+      clearPersistedPendingDelete(task.id);
       deps.getAi().then(ai => ai.removeVectorNoteCache(task.id)).catch(() => {});
       const paths = collectImagePaths(task.target);
       if (paths.length) {
@@ -1146,6 +1232,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const task = pendingDeleteTask;
     pendingDeleteTask = null;
     clearTimeout(task.timer);
+    clearPersistedPendingDelete(task.id);
     hiddenPendingDeleteIds.delete(task.id);
     if (!task.target.locked) {
       rememberDetailCache(task.target);
@@ -1196,6 +1283,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           const timer = setTimeout(() => {
             commitPendingDeleteNow();
           }, 5200);
+          savePersistedPendingDelete(id, target);
           pendingDeleteTask = {
             id,
             target,
@@ -1279,14 +1367,15 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       }
     },
     flushPendingDeleteImmediate: commitPendingDeleteNow,
-    syncListFromAllNotesCache: (notes: NoteIndexItem[]) => {
+    resumeInterruptedDeletes,
+    syncListFromAllNotesCache: (notes: NoteIndexItem[], forceSync = false) => {
       if (currentScreen() === 'detail' && appState.currentNote) {
         const slot = $('detail-backlinks-slot');
         if (slot && slot.childElementCount === 0) {
           renderBacklinksForCurrentNote(appState.currentNote, detailRenderToken);
         }
       }
-      if (!listCatId || listUnsubscribe) return;
+      if (!listCatId || (listUnsubscribe && !forceSync)) return;
       listNotesCache = notes.filter(n => !hiddenPendingDeleteIds.has(n.id) && getNoteCategories(n).includes(listCatId!));
       if (currentScreen() === 'list') {
         renderList();

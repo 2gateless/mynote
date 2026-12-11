@@ -1,9 +1,9 @@
 import { CATEGORIES } from '../services/database';
 import { appState } from '../state';
 
-// Lazy loading marked & DOMPurify module
-let markedModule: any = null;
-let purifyModule: any = null;
+// Lazy loading marked & DOMPurify module (내장 공식 타입 사용)
+let markedModule: typeof import('marked').marked | null = null;
+let purifyModule: typeof import('dompurify').default | null = null;
 
 async function loadMarkdownModules() {
   if (markedModule && purifyModule) return;
@@ -11,8 +11,8 @@ async function loadMarkdownModules() {
     import('marked'),
     import('dompurify')
   ]);
-  markedModule = m.marked || (m as any).default || m;
-  purifyModule = p.default || p;
+  markedModule = m.marked;
+  purifyModule = p.default || (p as unknown as typeof import('dompurify').default);
 }
 
 // Lazy loading KaTeX module
@@ -205,7 +205,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   if (codeBlocks.length > 0) {
     processed = processed.replace(/MYNOTEPHCODE(\d+)END/g, (_, i) => codeBlocks[parseInt(i, 10)]);
   }
-  const rawHtml: string = markedModule.parse(processed, { breaks: true });
+  const rawHtml = markedModule.parse(processed, { breaks: true, async: false }) as string;
 
   // ⑤ 1차 DOMPurify 살균 (사용자 원본 마크다운의 악성 스크립트 제거)
   let parsedBody: string = purifyModule.sanitize(rawHtml, {
@@ -258,7 +258,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
 
   // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (ID 및 제목→메모 Map으로 O(1) 조회)
   if (noteLinkRefs.length > 0) {
-    const titleMap: Map<string, any> | undefined =
+    const titleMap: Map<string, any> | null | undefined =
       typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
     const allCached = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
     parsedBody = parsedBody.replace(/MYNOTEPHLINK(\d+)END/g, (_: string, i: string) => {

@@ -1394,12 +1394,16 @@ export function parseBackupNotesJson(rawJsonText: string): ParsedBackupNoteEntry
 
   for (const item of rawItems) {
     if (!item || typeof item !== 'object') continue;
-    const title = String(item.title ?? '').trim().slice(0, 500) || '제목 없음';
+    // firestore.rules 스키마 상한(title <= 200자, categories <= 20개, tag/tags 항목 <= 100자·최대 50개) 준수
+    const title = String(item.title ?? '').trim().slice(0, 200) || '제목 없음';
     const body = typeof item.body === 'string' ? item.body.slice(0, 500000) : '';
     const validCats = getNoteCategories(item).filter(c => c in CATEGORIES);
-    const categories = validCats.length > 0 ? validCats : [fallbackCat];
+    const categories = (validCats.length > 0 ? validCats : [fallbackCat]).slice(0, 20);
     const category = categories[0];
-    const tags = getNoteTags({ ...item, category, categories }).slice(0, 50);
+    const tags = getNoteTags({ ...item, category, categories })
+      .map(t => t.slice(0, 100))
+      .filter(Boolean)
+      .slice(0, 50);
     const tag = tags[0] || null;
     const keywords = typeof item.keywords === 'string' ? item.keywords.slice(0, 500) : '';
     const images = Array.isArray(item.images)
@@ -1488,6 +1492,13 @@ export async function importNotesFromBackupJson(rawJsonText: string): Promise<{
         ? (entry.pinnedAtMs ? Timestamp.fromMillis(entry.pinnedAtMs) : createdAt)
         : null;
 
+      const safeLinks = entry.locked
+        ? []
+        : extractWikiLinks(entry.body)
+            .map(l => l.slice(0, 250))
+            .filter(Boolean)
+            .slice(0, 500);
+
       batch.set(noteRef, {
         uid,
         title: entry.title,
@@ -1501,7 +1512,7 @@ export async function importNotesFromBackupJson(rawJsonText: string): Promise<{
         pinned: entry.pinned,
         pinnedAt,
         locked: entry.locked,
-        links: extractWikiLinks(entry.body),
+        links: safeLinks,
         createdAt,
         updatedAt,
       });

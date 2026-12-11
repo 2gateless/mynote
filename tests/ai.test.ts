@@ -20,9 +20,13 @@ import {
   encryptAiConfigWithPin,
   decryptAiConfigWithPin,
   parseSuggestedMetaJson,
+  upsertVectorNoteCache,
+  findRelatedNotesByLocalVector,
+  releaseVectorMemoryCache,
   EMBEDDING_VERSION,
   EMBEDDING_DIM
 } from '../src/services/ai';
+import { appState } from '../src/state';
 
 describe('ai 서비스 순수 함수', () => {
   it('cosineSimilarity는 동일 벡터에서 1, 직교 벡터에서 0, 길이가 다르면 0을 반환해야 한다', () => {
@@ -140,5 +144,82 @@ describe('ai 서비스 순수 함수', () => {
     const parsed = parseSuggestedMetaJson(raw, ['물리', '수학', '화학']);
     expect(parsed.tags).toEqual(['물리', '수학']);
     expect(parsed.keywords).toEqual(['양자역학', '슈뢰딩거', '파동함수']);
+  });
+
+  it('findRelatedNotesByLocalVector는 인메모리 정규화 벡터(normVec) 상태에서도 유사한 비잠금 메모를 정상 반환해야 한다', async () => {
+    releaseVectorMemoryCache();
+    appState.currentUser = { uid: 'u_test_vec' } as any;
+
+    const baseVec = new Array<number>(EMBEDDING_DIM).fill(0);
+    baseVec[0] = 0.9;
+    baseVec[1] = 0.4;
+
+    const similarVec = new Array<number>(EMBEDDING_DIM).fill(0);
+    similarVec[0] = 0.88;
+    similarVec[1] = 0.45;
+
+    const orthogonalVec = new Array<number>(EMBEDDING_DIM).fill(0);
+    orthogonalVec[2] = 1.0;
+
+    // 먼저 초기 캐시 맵을 열기 위해 1회 호출 후 upsertVectorNoteCache로 normVec(embedding=[]) 레코드 적재
+    appState.allNotesCache = [
+      { id: 'n_target', title: '기준 메모', category: 'ref_science', tag: '물리', snippet: '', locked: false },
+      { id: 'n_sim', title: '유사 메모', category: 'ref_science', tag: '물리', snippet: '', locked: false },
+      { id: 'n_locked', title: '잠금 유사 메모', category: 'ref_science', tag: '물리', snippet: '', locked: true },
+      { id: 'n_diff', title: '무관한 메모', category: 'memory', tag: '', snippet: '', locked: false },
+    ];
+
+    await findRelatedNotesByLocalVector('n_target', 5);
+
+    upsertVectorNoteCache({
+      id: 'n_target',
+      uid: 'u_test_vec',
+      title: '기준 메모',
+      category: 'ref_science',
+      tag: '물리',
+      body: '양자역학 슈뢰딩거 방정식',
+      embedding: baseVec,
+      embeddingModel: EMBEDDING_VERSION,
+    });
+    upsertVectorNoteCache({
+      id: 'n_sim',
+      uid: 'u_test_vec',
+      title: '유사 메모',
+      category: 'ref_science',
+      tag: '물리',
+      body: '양자역학 파동함수 해석',
+      embedding: similarVec,
+      embeddingModel: EMBEDDING_VERSION,
+    });
+    upsertVectorNoteCache({
+      id: 'n_locked',
+      uid: 'u_test_vec',
+      title: '잠금 유사 메모',
+      category: 'ref_science',
+      tag: '물리',
+      body: '',
+      locked: true,
+      embedding: similarVec,
+      embeddingModel: EMBEDDING_VERSION,
+    });
+    upsertVectorNoteCache({
+      id: 'n_diff',
+      uid: 'u_test_vec',
+      title: '무관한 메모',
+      category: 'memory',
+      tag: '',
+      body: '장보기 목록',
+      embedding: orthogonalVec,
+      embeddingModel: EMBEDDING_VERSION,
+    });
+
+    const related = await findRelatedNotesByLocalVector('n_target', 5);
+    expect(related.length).toBe(1);
+    expect(related[0].note.id).toBe('n_sim');
+    expect(related[0].similarity).toBeGreaterThan(0.95);
+
+    releaseVectorMemoryCache();
+    appState.allNotesCache = [];
+    appState.currentUser = null;
   });
 });

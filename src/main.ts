@@ -37,7 +37,7 @@ import {
   removeNoteBodiesFromLocalDb,
   upsertNoteBodiesToLocalDb
 } from './services/notesCache';
-import { $, openDialog, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
+import { $, openDialog, closeDialog, renderUserBar, renderFoldersList, ensureHistoryGuard } from './ui/dom';
 import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
 import { initNoteModalModule, NoteModalApi, NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX } from './ui/noteModal';
@@ -411,6 +411,7 @@ function clearAuthCache() {
     localStorage.removeItem('mynote_ai_proxy_url');
     localStorage.removeItem('mynote_ai_cloud_sync_enabled');
     localStorage.removeItem('mynote_has_cloud_encrypted_ai_cfg');
+    localStorage.removeItem('mynote_pending_delete_v1');
     sessionStorage.removeItem('mynote_query_embed_cache_v1');
     localStorage.removeItem(NOTE_DRAFT_KEY);
     Object.keys(localStorage).forEach(k => {
@@ -492,10 +493,16 @@ listDetailApi = initListDetailModule({
       appState.allNotesCache = appState.allNotesCache.filter(n => n.id !== noteId);
       isSearchIndexDirty = true;
       isNotesByTitleDirty = true;
+      appState.searchIndex = null;
+      appState.notesByTitle = null;
       appState.sortedNotesByTitle = null;
-      if (!notesUnsubscribe) {
-        schedulePersistSearchCache(appState.allNotesCache);
-      }
+      lastCounts = computeCountsFromNotes(appState.allNotesCache);
+      try {
+        localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
+      } catch {}
+      applyCounts(lastCounts);
+      schedulePersistSearchCache(appState.allNotesCache);
+      listDetailApi.syncListFromAllNotesCache(appState.allNotesCache, true);
     }
     syncHomeQuickPanelUI();
     searchApi.syncSearchResultOnNoteDeleted(noteId, detailFrom);
@@ -518,10 +525,16 @@ listDetailApi = initListDetailModule({
       ];
       isSearchIndexDirty = true;
       isNotesByTitleDirty = true;
+      appState.searchIndex = null;
+      appState.notesByTitle = null;
       appState.sortedNotesByTitle = null;
-      if (!notesUnsubscribe) {
-        schedulePersistSearchCache(appState.allNotesCache);
-      }
+      lastCounts = computeCountsFromNotes(appState.allNotesCache);
+      try {
+        localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
+      } catch {}
+      applyCounts(lastCounts);
+      schedulePersistSearchCache(appState.allNotesCache);
+      listDetailApi.syncListFromAllNotesCache(appState.allNotesCache, true);
     }
     syncHomeQuickPanelUI();
   },
@@ -531,9 +544,37 @@ listDetailApi = initListDetailModule({
   onInvalidateEmbeddingPipeline: (noteId) => noteModalApi.invalidateEmbeddingPipeline(noteId),
 });
 
+function handleCacheNoteCreated(newIndexItem: NoteIndexItem) {
+  hasNotesLoaded = true;
+  isSearchIndexReady = true;
+  const base = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
+  appState.allNotesCache = [newIndexItem, ...base.filter(n => n.id !== newIndexItem.id)];
+  isSearchIndexDirty = true;
+  isNotesByTitleDirty = true;
+  appState.searchIndex = null;
+  appState.notesByTitle = null;
+  appState.sortedNotesByTitle = null;
+
+  lastCounts = computeCountsFromNotes(appState.allNotesCache);
+  try {
+    localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
+  } catch {}
+  applyCounts(lastCounts);
+
+  schedulePersistSearchCache(appState.allNotesCache);
+  noteModalApi?.refreshNoteLinkListIfOpen();
+  listDetailApi?.syncListFromAllNotesCache(appState.allNotesCache, true);
+  syncHomeQuickPanelUI();
+
+  const queryToSync = searchApi?.shouldSyncSearchOnCacheUpdate();
+  if (queryToSync) {
+    searchApi.doSearch(queryToSync, true);
+  }
+}
+
 function handleCacheNoteUpdated(
   noteId: string,
-  updated: Partial<NoteIndexItem> & { body?: string; locked?: boolean; title?: string },
+  updated: Partial<Omit<NoteIndexItem, 'tag'>> & { tag?: string | null; body?: string; locked?: boolean; title?: string },
   detailFrom: string
 ) {
   if (Array.isArray(appState.allNotesCache)) {
@@ -545,7 +586,7 @@ function handleCacheNoteUpdated(
         title: updated.title ?? prev.title,
         category: updated.category ?? prev.category,
         categories: updated.categories ?? prev.categories,
-        tag: updated.tag ?? prev.tag,
+        tag: updated.tag !== undefined ? (updated.tag || '') : prev.tag,
         tags: updated.tags ?? prev.tags,
         keywords: updated.keywords ?? prev.keywords,
         pinned: updated.pinned ?? prev.pinned,
@@ -557,10 +598,16 @@ function handleCacheNoteUpdated(
       };
       isSearchIndexDirty = true;
       isNotesByTitleDirty = true;
+      appState.searchIndex = null;
+      appState.notesByTitle = null;
       appState.sortedNotesByTitle = null;
-      if (!notesUnsubscribe) {
-        schedulePersistSearchCache(appState.allNotesCache);
-      }
+      lastCounts = computeCountsFromNotes(appState.allNotesCache);
+      try {
+        localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
+      } catch {}
+      applyCounts(lastCounts);
+      schedulePersistSearchCache(appState.allNotesCache);
+      listDetailApi?.syncListFromAllNotesCache(appState.allNotesCache, true);
     }
   }
   searchApi.syncSearchResultOnNoteUpdated(noteId, updated, detailFrom);
@@ -578,6 +625,9 @@ noteModalApi = initNoteModalModule({
   openDetail: (note, from) => listDetailApi.openDetail(note, from),
   getDetailFrom: () => listDetailApi.getDetailFrom(),
   openAiConfigModal: () => { searchApi.openAiConfigModal(); },
+  onCacheNoteCreated: (newIndexItem) => {
+    handleCacheNoteCreated(newIndexItem);
+  },
   onCacheNoteUpdated: (noteId, updated, detailFrom) => {
     handleCacheNoteUpdated(noteId, updated, detailFrom);
   },
@@ -939,6 +989,7 @@ initAuthListener(
     renderUserBar(user);
     showRootScreen('app');
     loadAllCounts();
+    listDetailApi.resumeInterruptedDeletes().catch(() => {});
     flushOfflineCategoryIndexes().catch(() => {});
 
     const targetCat = listDetailApi.getPendingListCat() || (currentScreen() === 'list' ? appState.currentCat : null);
@@ -1022,67 +1073,67 @@ initPinModal();
 initPwaNavigation((screen) => {
   if (screen === 'ai-config-modal') {
     searchApi.closeAiConfigModal();
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'export-modal') {
     closeDialog('export-modal');
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'pin-modal') {
     closePinModalByBack();
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'img-crop-modal' || screen === 'img-source-modal') {
     noteModalApi.closeImageSubModals();
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'img-viewer') {
     appState.closeImageViewer?.();
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'note-link-modal') {
     noteModalApi.closeNoteLinkModal();
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'modal') {
     noteModalApi.requestCloseModal(false);
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'del-modal') {
     closeDialog(screen);
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'detail') {
     listDetailApi.goBackFromDetail();
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
   if (screen === 'home') {
     if (searchApi.isSearchVisibleOnHome() || searchApi.isSearchWrapOpen()) {
       searchApi.exitSearchAndReturn();
-      history.pushState(null, '', location.href);
+      ensureHistoryGuard();
       return;
     }
   }
   if (screen === 'list') {
     if (searchApi.isSearchVisibleOnHome() || searchApi.isSearchWrapOpen()) {
       searchApi.exitSearchAndReturn();
-      history.pushState(null, '', location.href);
+      ensureHistoryGuard();
       return;
     }
     appState.searchReturnTarget = null;
     listDetailApi.stopListSubscription();
     searchApi.resetSearchUI();
     showAppScreen('home');
-    history.pushState(null, '', location.href);
+    ensureHistoryGuard();
     return;
   }
 });

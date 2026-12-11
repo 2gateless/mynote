@@ -10,6 +10,7 @@ import {
   updateNoteWithIndex,
   updateNoteIndexEmbeddingMeta,
   propagateNoteTitleRename,
+  toIndexItem,
   NoteConflictError
 } from '../services/database';
 import {
@@ -25,12 +26,23 @@ import { collectImagePaths } from '../utils/imagePaths';
 import { formatImageUploadError, snapshotImageInputToBlob } from '../utils/imageFileReader';
 import { showToast } from '../utils/toast';
 import { openPinModal, syncPinFromUserMeta, getStoredLockPin, requestVerifiedPin } from './pinModal';
-import { Note, NoteIndexItem } from '../types';
+import { Note, NoteImage, NoteIndexItem } from '../types';
 import { $, insertAtCursor, openDialog, closeDialog, isDialogOpen } from './dom';
 import { createBodyInsertStateController, LiveBodySelectionInput } from './bodyInsertState';
+import {
+  scrollTextareaCaretIntoView,
+  ensureActiveFieldVisibleInModal,
+  releaseCaretMirror
+} from './caretScroll';
+import { createVoiceInputController } from './voiceInput';
+import {
+  NOTE_DRAFT_KEY,
+  NOTE_EDIT_DRAFT_PREFIX,
+  NoteFormSnapshot,
+  createNoteDraftController
+} from './noteDraft';
 
-export const NOTE_DRAFT_KEY = 'mynote_new_note_draft_v1';
-export const NOTE_EDIT_DRAFT_PREFIX = 'mynote_edit_draft_v1_';
+export { NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX };
 
 export interface NoteModalDeps {
   getAi: () => Promise<typeof import('../services/ai')>;
@@ -43,9 +55,10 @@ export interface NoteModalDeps {
   openDetail: (note: Note, from?: string) => Promise<void>;
   getDetailFrom: () => string;
   openAiConfigModal?: () => void;
+  onCacheNoteCreated?: (newIndexItem: NoteIndexItem) => void;
   onCacheNoteUpdated: (
     noteId: string,
-    updated: Partial<NoteIndexItem> & { body?: string; locked?: boolean; title?: string },
+    updated: Partial<Omit<NoteIndexItem, 'tag'>> & { tag?: string | null; body?: string; locked?: boolean; title?: string },
     detailFrom: string
   ) => void;
 }
@@ -63,19 +76,6 @@ export interface NoteModalApi {
   refreshNoteLinkListIfOpen: () => void;
   clearDraftTimer: () => void;
   invalidateEmbeddingPipeline: (noteId: string) => void;
-}
-
-interface NoteFormSnapshot {
-  title: string;
-  body: string;
-  keywords: string;
-  pinned: boolean;
-  locked: boolean;
-  categories: string[];
-  tags: string[];
-  savedAt?: number;
-  baseUpdatedMs?: number;
-  uploadedImages?: { url: string; path: string }[];
 }
 
 export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
@@ -100,10 +100,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const btnKeywordAppend = $('btn-keyword-append') as HTMLButtonElement | null;
   const btnAiSuggestMeta = $('btn-ai-suggest-meta') as HTMLButtonElement | null;
   const mdQuickBar = $('md-quick-bar') as HTMLElement | null;
-  const draftRecoveryBanner = $('draft-recovery-banner') as HTMLElement | null;
-  const draftRecoveryMsg = $('draft-recovery-msg') as HTMLElement | null;
-  const btnDraftRestore = $('btn-draft-restore') as HTMLButtonElement | null;
-  const btnDraftDiscard = $('btn-draft-discard') as HTMLButtonElement | null;
   const LAST_CAT_STORAGE_KEY = 'mynote_last_used_cat_v1';
 
   let noteLinkRenderLimit = 80;
@@ -118,17 +114,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     selectionEnd: number;
   } | null = null;
   let triggeredLinkByDoubleBracket = false;
-  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
   let modalSessionToken = 0;
   let initialNoteFormSnapshot: NoteFormSnapshot | null = null;
   let editingBaseUpdatedMs = 0;
-  let pendingRecoveryDraft: {
-    key: string;
-    draft: NoteFormSnapshot;
-    fallbackCats: string[];
-    isEdit: boolean;
-    isStale: boolean;
-  } | null = null;
   let sessionUploadedInlineImages: { url: string; path: string }[] = [];
   let activeImageUploadCount = 0; // 연속 붙여넣기/업로드 시 버튼 상태 경합 방지 카운터
   let imagePastePlaceholderSeq = 0;
@@ -168,8 +156,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const isAnySubDialogOpen = () =>
     isDialogOpen(noteLinkModal) || isDialogOpen(imgSourceModal) || isDialogOpen('img-crop-modal');
   let isSaving = false;
-  let recognition: any = null;
-  let isRecording = false;
 
   const embeddingPipelineSeqMap = new Map<string, number>();
   const deletedNoteIds = new Set<string>();
@@ -366,103 +352,45 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     return isSnapshotDirty(takeCurrentFormSnapshot());
   }
 
-  function getActiveDraftKey(noteId?: string | null): string {
-    const targetId = noteId !== undefined ? noteId : appState.editingNoteId;
-    return targetId ? `${NOTE_EDIT_DRAFT_PREFIX}${targetId}` : NOTE_DRAFT_KEY;
-  }
-
-  function pruneOldEditDrafts(keepKey?: string) {
-    try {
-      const editEntries = Object.keys(localStorage)
-        .filter(k => k.startsWith(NOTE_EDIT_DRAFT_PREFIX) && k !== keepKey)
-        .map(k => {
-          let savedAt = 0;
-          try {
-            const parsed = JSON.parse(localStorage.getItem(k) || '{}');
-            savedAt = typeof parsed?.savedAt === 'number' ? parsed.savedAt : 0;
-          } catch {}
-          return { key: k, savedAt };
-        })
-        .sort((a, b) => a.savedAt - b.savedAt);
-      if (editEntries.length > 4) {
-        for (const entry of editEntries.slice(0, editEntries.length - 4)) {
-          localStorage.removeItem(entry.key);
+  const draftCtrl = createNoteDraftController({
+    takeCurrentFormSnapshot,
+    isSnapshotDirty,
+    getEditingBaseUpdatedMs: () => editingBaseUpdatedMs,
+    getSessionUploadedImages: () => sessionUploadedInlineImages,
+    onApplyRestoredDraft: ({ draft, safeCats, isEdit }) => {
+      fillNoteForm(
+        draft.title || '',
+        draft.body || '',
+        draft.keywords || '',
+        isEdit ? '메모 수정 (임시저장 복구)' : '새 메모 (임시저장 복구)'
+      );
+      renderCategorySelect(safeCats);
+      renderTagOptions(safeCats, Array.isArray(draft.tags) ? draft.tags : []);
+      setPinToggleUI(!!draft.pinned);
+      setLockToggleUI(!!draft.locked);
+      if (Array.isArray(draft.uploadedImages) && draft.uploadedImages.length > 0) {
+        const knownUrls = new Set(sessionUploadedInlineImages.map(i => i.url));
+        for (const img of draft.uploadedImages) {
+          if (img?.url && !knownUrls.has(img.url)) {
+            sessionUploadedInlineImages.push({ url: img.url, path: img.path || img.url });
+            knownUrls.add(img.url);
+          }
         }
       }
-    } catch {}
-  }
-
-  function clearDraft(noteId?: string | null) {
-    if (draftSaveTimer) {
-      clearTimeout(draftSaveTimer);
-      draftSaveTimer = null;
-    }
-    try {
-      localStorage.removeItem(getActiveDraftKey(noteId));
-    } catch {}
-  }
-
-  function flushDraftNow() {
-    if (draftSaveTimer) {
-      clearTimeout(draftSaveTimer);
-      draftSaveTimer = null;
-    }
-    const modal = $('note-modal');
-    if (!modal || !isDialogOpen(modal)) return;
-    try {
-      const key = getActiveDraftKey();
-      const snap = takeCurrentFormSnapshot();
-      // 잠금 메모는 보안을 위해 로컬 임시저장에 남기지 않음
-      if (snap.locked) {
-        localStorage.removeItem(key);
-        return;
-      }
-      if (appState.editingNoteId) {
-        if (isSnapshotDirty(snap)) {
-          pruneOldEditDrafts(key);
-          const baseUpdatedMs =
-            editingBaseUpdatedMs ||
-            toMillis(appState.currentNote?.updatedAt) ||
-            0;
-          localStorage.setItem(
-            key,
-            JSON.stringify({
-              ...snap,
-              savedAt: Date.now(),
-              baseUpdatedMs,
-              uploadedImages: sessionUploadedInlineImages,
-            })
-          );
-          hideDraftRecoveryBanner();
-        } else if (!pendingRecoveryDraft) {
-          localStorage.removeItem(key);
-        }
-      } else {
-        if (snap.title || snap.body || snap.keywords) {
-          localStorage.setItem(
-            key,
-            JSON.stringify({
-              ...snap,
-              savedAt: Date.now(),
-              uploadedImages: sessionUploadedInlineImages,
-            })
-          );
-          hideDraftRecoveryBanner();
-        } else if (!pendingRecoveryDraft) {
-          localStorage.removeItem(key);
-        }
-      }
-    } catch {}
-  }
-
-  function scheduleSaveDraft() {
-    if (draftSaveTimer) clearTimeout(draftSaveTimer);
-    // 타이핑 중 동기 localStorage 쓰기 빈도를 대폭 줄여 모바일 입력/스크롤 60fps 유지
-    draftSaveTimer = setTimeout(() => {
-      draftSaveTimer = null;
-      flushDraftNow();
-    }, 2500);
-  }
+    },
+    deleteOrphanImages: (paths) => {
+      deps.getImage().then(m => m.deleteImagesFromStorage(paths)).catch(console.error);
+    },
+  });
+  const {
+    getActiveDraftKey,
+    clearDraft,
+    flushDraftNow,
+    scheduleSaveDraft,
+    hideDraftRecoveryBanner,
+    showDraftRecoveryBanner,
+  } = draftCtrl;
+  draftCtrl.bindBannerButtons();
 
   let lastFocusedFieldId: string | null = null;
   let lastModalPointerDownAt = 0;
@@ -664,97 +592,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     { passive: true }
   );
 
-  // 미러 엘리먼트를 사용해 textarea 내 특정 문자 인덱스의 정확한 픽셀 Y좌표·줄 높이를 측정
-  let caretMirrorEl: HTMLDivElement | null = null;
-  function getTextareaCaretMetrics(ta: HTMLTextAreaElement, charIndex: number): { top: number; lineHeight: number } {
-    if (typeof document === 'undefined' || typeof window === 'undefined') {
-      return { top: 0, lineHeight: 24 };
-    }
-    if (!caretMirrorEl) {
-      caretMirrorEl = document.createElement('div');
-      caretMirrorEl.setAttribute('aria-hidden', 'true');
-      caretMirrorEl.style.position = 'fixed';
-      caretMirrorEl.style.top = '-9999px';
-      caretMirrorEl.style.left = '-9999px';
-      caretMirrorEl.style.visibility = 'hidden';
-      caretMirrorEl.style.pointerEvents = 'none';
-      caretMirrorEl.style.whiteSpace = 'pre-wrap';
-      caretMirrorEl.style.wordWrap = 'break-word';
-      caretMirrorEl.style.overflowWrap = 'break-word';
-      document.body.appendChild(caretMirrorEl);
-    }
-    const cs = window.getComputedStyle(ta);
-    caretMirrorEl.style.boxSizing = cs.boxSizing;
-    caretMirrorEl.style.width = `${ta.clientWidth}px`;
-    caretMirrorEl.style.padding = cs.padding;
-    caretMirrorEl.style.border = 'none';
-    caretMirrorEl.style.font = cs.font;
-    caretMirrorEl.style.fontSize = cs.fontSize;
-    caretMirrorEl.style.fontFamily = cs.fontFamily;
-    caretMirrorEl.style.fontWeight = cs.fontWeight;
-    caretMirrorEl.style.lineHeight = cs.lineHeight;
-    caretMirrorEl.style.letterSpacing = cs.letterSpacing;
-
-    const safeIdx = Math.max(0, Math.min(charIndex, ta.value.length));
-    caretMirrorEl.textContent = ta.value.slice(0, safeIdx);
-    const marker = document.createElement('span');
-    marker.textContent = ta.value.slice(safeIdx, safeIdx + 1) || '\u200b';
-    caretMirrorEl.appendChild(marker);
-
-    const parsedLh = parseFloat(cs.lineHeight);
-    const lineHeight = Number.isFinite(parsedLh) && parsedLh > 0 ? parsedLh : (marker.offsetHeight || 24);
-    const top = marker.offsetTop;
-    caretMirrorEl.textContent = '';
-    return { top, lineHeight };
-  }
-
-  /**
-   * 390px 이상인 #note-body 전체를 scrollIntoView('center')로 튀게 하지 않고,
-   * 실제 커서(caret) 줄이 가시 영역 밖일 때만 필요한 만큼만 정밀 스크롤합니다.
-   */
-  function scrollTextareaCaretIntoView(
-    modalBox: HTMLElement,
-    ta: HTMLTextAreaElement,
-    caretPos: number,
-    restoreScroll?: { modalScrollTop: number; textareaScrollTop: number } | null
-  ) {
-    if (restoreScroll) {
-      modalBox.scrollTop = restoreScroll.modalScrollTop;
-      ta.scrollTop = restoreScroll.textareaScrollTop;
-    }
-
-    const { top: caretTop, lineHeight } = getTextareaCaretMetrics(ta, caretPos);
-
-    // 1) textarea 자체 내부 스크롤 보정
-    if (ta.scrollHeight > ta.clientHeight + 2) {
-      const pad = 12;
-      if (caretTop < ta.scrollTop + pad) {
-        ta.scrollTop = Math.max(0, caretTop - pad);
-      } else if (caretTop + lineHeight > ta.scrollTop + ta.clientHeight - pad) {
-        ta.scrollTop = Math.max(0, caretTop + lineHeight - ta.clientHeight + pad);
-      }
-    }
-
-    // 2) 모달 스크롤 보정 (커서 줄이 이미 화면 안에 보이면 0px 이동 — 화면 점프 방지)
-    const boxRect = modalBox.getBoundingClientRect();
-    const taRect = ta.getBoundingClientRect();
-    const footerEl = $('note-modal-footer');
-    const footerHeight = footerEl ? footerEl.offsetHeight : 76;
-    const visibleTop = boxRect.top + 18;
-    const visibleBottom = boxRect.bottom - footerHeight - 14;
-
-    if (visibleBottom <= visibleTop) return;
-
-    const caretViewportTop = taRect.top + (caretTop - ta.scrollTop);
-    const caretViewportBottom = caretViewportTop + lineHeight;
-
-    if (caretViewportBottom > visibleBottom) {
-      modalBox.scrollTop += (caretViewportBottom - visibleBottom) + 18;
-    } else if (caretViewportTop < visibleTop) {
-      modalBox.scrollTop = Math.max(0, modalBox.scrollTop - (visibleTop - caretViewportTop) - 18);
-    }
-  }
-
   function captureModalEditPosition() {
     if (isAnySubDialogOpen() || isAwaitingExternalPicker || Date.now() < suppressFocusRestoreUntil) return;
     const overlay = $('note-modal');
@@ -784,45 +621,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       selectionEnd: selEnd,
       textareaScrollTop: noteBodyEl ? noteBodyEl.scrollTop : 0
     };
-  }
-
-  function ensureActiveFieldVisibleInModal(modalBox: HTMLElement, fieldEl: HTMLElement, preferEnd = false) {
-    // 본문(#note-body)처럼 긴 멀티라인 에디터는 커서 줄 기준으로만 최소 이동
-    if (fieldEl instanceof HTMLTextAreaElement && fieldEl.id === 'note-body') {
-      const pos = preferEnd ? fieldEl.value.length : (fieldEl.selectionEnd ?? fieldEl.value.length);
-      scrollTextareaCaretIntoView(modalBox, fieldEl, pos);
-      return;
-    }
-
-    // 제목(#note-title) · 검색용 키워드(#note-keywords) 등 상단 폼 필드:
-    // scrollIntoView('nearest')는 하단 고정 바(#note-modal-footer) 높이를 무시하여 키보드/푸터 뒤에 가려지므로
-    // 실제 가시 영역(visibleTop ~ visibleBottom) 기준으로 modalBox.scrollTop을 직접 정밀 보정
-    const boxRect = modalBox.getBoundingClientRect();
-    const fieldRect = fieldEl.getBoundingClientRect();
-    const footerEl = $('note-modal-footer');
-    const footerHeight = footerEl ? footerEl.offsetHeight : 96;
-    const visibleTop = boxRect.top + 16;
-    const visibleBottom = boxRect.bottom - footerHeight - 16;
-
-    if (visibleBottom <= visibleTop) return;
-
-    // 키워드 필드는 아래쪽 키워드 칩 프리뷰까지 함께 보이도록 그룹 하단을 우선 고려
-    const groupEl = fieldEl.id === 'note-keywords'
-      ? (fieldEl.closest('.form-group') as HTMLElement | null)
-      : null;
-    const targetBottom = groupEl ? Math.min(groupEl.getBoundingClientRect().bottom, fieldRect.bottom + 44) : fieldRect.bottom;
-    const targetTop = groupEl ? groupEl.getBoundingClientRect().top : fieldRect.top - 24;
-
-    if (targetBottom > visibleBottom) {
-      const minNeeded = (targetBottom - visibleBottom) + 16;
-      const idealTopAlign = targetTop - (boxRect.top + 14);
-      // 라벨이 화면 위로 잘리지 않는 선에서 입력창과 커서를 가시 영역 상단으로 시원하게 끌어올림
-      const delta = idealTopAlign > minNeeded ? Math.min(idealTopAlign, minNeeded + 48) : minNeeded;
-      modalBox.scrollTop += Math.max(0, delta);
-    } else if (fieldRect.top < visibleTop) {
-      const topTarget = Math.min(fieldRect.top, targetTop);
-      modalBox.scrollTop = Math.max(0, modalBox.scrollTop - (visibleTop - topTarget) - 12);
-    }
   }
 
   function restoreModalEditPosition() {
@@ -926,7 +724,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       captureModalEditPosition();
-      if (draftSaveTimer) {
+      if (draftCtrl.hasPendingSaveTimer()) {
         flushDraftNow();
       }
     } else if (document.visibilityState === 'visible') {
@@ -953,27 +751,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     inlineImgBtn.disabled = true;
   }
 
-  function stopRecording() {
-    if (recognition) {
-      try {
-        recognition.onresult = null;
-        recognition.onerror = null;
-        recognition.onend = null;
-        if (typeof recognition.abort === 'function') {
-          recognition.abort();
-        } else {
-          recognition.stop();
-        }
-      } catch {}
-      recognition = null;
-    }
-    isRecording = false;
-    const vb = $('voice-btn');
-    if (vb) {
-      vb.textContent = '음성';
-      vb.classList.remove('recording');
-    }
-  }
+  const voiceCtrl = createVoiceInputController({
+    getBodyTextarea: () => $('note-body') as HTMLTextAreaElement | null,
+    getModalSessionToken: () => modalSessionToken,
+    syncBodySelectionBeforeStart: () => {
+      if (noteBodyEl && document.activeElement === noteBodyEl) {
+        syncBodySelectionSnapshot(true);
+      }
+    },
+    resolveInsertRange: () => resolveBodyInsertRange(),
+    setExplicitSelection: (sel) => bodyInsertState.setExplicitSelection(sel),
+    onTextChanged: () => scheduleSaveDraft(),
+  });
+  const { stopRecording } = voiceCtrl;
 
   let lastAppliedVvHeight = 0;
   let lastAppliedVvOffsetTop = -1;
@@ -1125,10 +915,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     galleryPickNeedsCrop = false;
     closeImageSubModals();
     appState.sortedNotesByTitle = null;
-    if (caretMirrorEl) {
-      caretMirrorEl.remove();
-      caretMirrorEl = null;
-    }
+    releaseCaretMirror();
     closeDialog('note-modal');
     resetNoteModalViewportStyle();
     stopRecording();
@@ -1138,110 +925,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       sessionUploadedInlineImages = [];
       deps.getImage().then(m => m.deleteImagesFromStorage(pathsToDelete)).catch(console.error);
     }
-  }
-
-  function hideDraftRecoveryBanner() {
-    pendingRecoveryDraft = null;
-    if (draftRecoveryBanner) {
-      draftRecoveryBanner.style.display = 'none';
-    }
-  }
-
-  function showDraftRecoveryBanner(params: {
-    key: string;
-    draft: NoteFormSnapshot;
-    fallbackCats: string[];
-    isEdit: boolean;
-    isStale: boolean;
-  }) {
-    pendingRecoveryDraft = params;
-    if (!draftRecoveryBanner || !draftRecoveryMsg) return;
-    if (params.isEdit && params.isStale) {
-      draftRecoveryMsg.textContent =
-        '⚠️ 다른 기기에서 수정된 최신 메모입니다. 이 기기의 이전 임시저장본도 남아 있어요.';
-      if (btnDraftRestore) btnDraftRestore.textContent = '임시본 불러오기';
-    } else if (params.isEdit) {
-      draftRecoveryMsg.textContent = '💾 저장되지 않은 이전 수정 임시저장본이 있습니다.';
-      if (btnDraftRestore) btnDraftRestore.textContent = '복구';
-    } else {
-      draftRecoveryMsg.textContent = '💾 이전에 작성 중이던 임시저장 메모가 있습니다.';
-      if (btnDraftRestore) btnDraftRestore.textContent = '복구';
-    }
-    draftRecoveryBanner.style.display = 'flex';
-  }
-
-  if (btnDraftRestore) {
-    btnDraftRestore.addEventListener('click', () => {
-      if (!pendingRecoveryDraft) return;
-      const { draft, fallbackCats, isEdit } = pendingRecoveryDraft;
-      hideDraftRecoveryBanner();
-      const draftCats =
-        Array.isArray(draft.categories) && draft.categories.length > 0
-          ? draft.categories.filter(c => c in CATEGORIES)
-          : fallbackCats;
-      const safeCats = draftCats.length > 0 ? draftCats : fallbackCats;
-      fillNoteForm(
-        draft.title || '',
-        draft.body || '',
-        draft.keywords || '',
-        isEdit ? '메모 수정 (임시저장 복구)' : '새 메모 (임시저장 복구)'
-      );
-      renderCategorySelect(safeCats);
-      renderTagOptions(safeCats, Array.isArray(draft.tags) ? draft.tags : []);
-      setPinToggleUI(!!draft.pinned);
-      setLockToggleUI(!!draft.locked);
-      if (Array.isArray(draft.uploadedImages) && draft.uploadedImages.length > 0) {
-        const knownUrls = new Set(sessionUploadedInlineImages.map(i => i.url));
-        for (const img of draft.uploadedImages) {
-          if (img?.url && !knownUrls.has(img.url)) {
-            sessionUploadedInlineImages.push({ url: img.url, path: img.path || img.url });
-            knownUrls.add(img.url);
-          }
-        }
-      }
-      showToast('임시저장 내용을 복구했어요 ✅');
-    });
-  }
-
-  if (btnDraftDiscard) {
-    btnDraftDiscard.addEventListener('click', () => {
-      if (!pendingRecoveryDraft) return;
-      const snapshotToDiscard = pendingRecoveryDraft;
-      const rawBackup = localStorage.getItem(snapshotToDiscard.key);
-      localStorage.removeItem(snapshotToDiscard.key);
-      hideDraftRecoveryBanner();
-
-      let undone = false;
-      const orphanImgs = Array.isArray(snapshotToDiscard.draft.uploadedImages)
-        ? snapshotToDiscard.draft.uploadedImages.map(i => i.path || i.url).filter(Boolean)
-        : [];
-      const cleanupTimer = orphanImgs.length > 0
-        ? setTimeout(() => {
-            if (!undone) {
-              deps.getImage().then(m => m.deleteImagesFromStorage(orphanImgs)).catch(console.error);
-            }
-          }, 5500)
-        : null;
-
-      showToast('임시저장본을 비웠어요 🗑️', {
-        actionLabel: '↩ 실행 취소',
-        durationMs: 5200,
-        onAction: () => {
-          undone = true;
-          if (cleanupTimer) clearTimeout(cleanupTimer);
-          if (rawBackup) {
-            try {
-              localStorage.setItem(snapshotToDiscard.key, rawBackup);
-            } catch {}
-          }
-          const modal = $('note-modal');
-          if (modal && isDialogOpen(modal)) {
-            showDraftRecoveryBanner(snapshotToDiscard);
-          }
-          showToast('임시저장본을 다시 살렸어요 ✅');
-        },
-      });
-    });
   }
 
   function requestCloseModal(saved = false): boolean {
@@ -1860,6 +1543,62 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     })();
   }
 
+  /**
+   * 충돌 사본 생성 시 원본 메모(oldNote)와 공유되는 Storage 이미지를 별도 객체로 복제하여
+   * 추후 어느 한쪽 메모를 삭제·편집하더라도 반대쪽 메모의 이미지가 깨지지 않도록 격리합니다.
+   */
+  async function cloneSharedImagesForConflictCopy(
+    rawBody: string,
+    images: NoteImage[],
+    oldNote: Note
+  ): Promise<{ body: string; images: NoteImage[] }> {
+    const oldUrls = new Set<string>();
+    for (const img of oldNote.images || []) {
+      if (img?.url) oldUrls.add(img.url);
+    }
+    const bodyStorageMatches = (oldNote.body || '').match(/https:\/\/[^\s)"'<]*firebasestorage[^\s)"'<]+/g) || [];
+    for (const u of bodyStorageMatches) oldUrls.add(u);
+
+    const urlsToClone = Array.from(oldUrls).filter(
+      u => rawBody.includes(u) || images.some(img => img?.url === u)
+    );
+    if (urlsToClone.length === 0) {
+      return { body: rawBody, images };
+    }
+
+    try {
+      const imgMod = await deps.getImage();
+      const urlMap = new Map<string, NoteImage>();
+      for (const srcUrl of urlsToClone) {
+        if (!imgMod.isFirebaseStorageUrl(srcUrl)) continue;
+        try {
+          const blob = await imgMod.fetchImageBlobSafe(srcUrl);
+          const uploaded = await imgMod.uploadImageToStorage(
+            blob,
+            imgMod.imageFileName('conflict_copy', blob)
+          );
+          urlMap.set(srcUrl, uploaded);
+        } catch (cloneErr) {
+          console.warn('충돌 사본 이미지 개별 복제 건너뜀 (원본 URL 유지):', cloneErr);
+        }
+      }
+      if (urlMap.size === 0) {
+        return { body: rawBody, images };
+      }
+      let nextBody = rawBody;
+      for (const [oldUrl, cloned] of urlMap.entries()) {
+        nextBody = nextBody.split(oldUrl).join(cloned.url);
+      }
+      const nextImages = images.map(img => {
+        const cloned = img?.url ? urlMap.get(img.url) : undefined;
+        return cloned ? { url: cloned.url, path: cloned.path } : img;
+      });
+      return { body: nextBody, images: nextImages };
+    } catch {
+      return { body: rawBody, images };
+    }
+  }
+
   async function saveNote() {
     if (isSaving) return;
     if (activeImageUploadCount > 0) {
@@ -1961,19 +1700,23 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
               );
               if (saveAsCopy) {
                 const copyTitle = `(충돌 사본) ${title}`.slice(0, 60);
+                const isolated = await cloneSharedImagesForConflictCopy(body, allImages, oldNote);
                 await createNoteWithIndex({
                   category,
                   categories,
                   tag,
                   tags,
                   title: copyTitle,
-                  body,
-                  images: allImages,
+                  body: isolated.body,
+                  images: isolated.images,
                   pinned: false,
                   pinnedAt: null,
                   locked,
                   keywords,
                 });
+                if (unusedSessionInlinePaths.length > 0) {
+                  deps.getImage().then(m => m.deleteImagesFromStorage(unusedSessionInlinePaths)).catch(console.error);
+                }
                 if (saveSessionToken === modalSessionToken) {
                   sessionUploadedInlineImages = [];
                   clearDraft(editingIdSnapshot);
@@ -2085,6 +1828,16 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           embeddingUpdatedAt: precomputedUpdatedAt
         };
         const newNoteId = await createNoteWithIndex(newNotePayload);
+        const createdIdxItem = toIndexItem(
+          newNoteId,
+          {
+            ...newNotePayload,
+            uid: appState.currentUser?.uid || '',
+            createdAt: Timestamp.now(),
+          },
+          category
+        );
+        deps.onCacheNoteCreated?.(createdIdxItem);
 
         if (precomputedEmbedding && precomputedModel && precomputedUpdatedAt) {
           try {
@@ -2335,7 +2088,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       }
     });
 
-    noteKeywordsEl.addEventListener('keydown', (e: KeyboardEvent) => {
+    noteKeywordsEl.addEventListener('keydown', (evt: Event) => {
+      const e = evt as KeyboardEvent;
       if (e.key === 'Enter' && !e.isComposing) {
         e.preventDefault();
         insertCommaSeparator();
@@ -3081,102 +2835,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
   }
 
-  const voiceBtn = $('voice-btn');
-  if (voiceBtn) {
-    // 음성 버튼 터치/클릭 시 본문(#note-body) 포커스 해제 전 커서 위치를 보존
-    const syncBodyBeforeVoice = () => {
-      if (noteBodyEl && document.activeElement === noteBodyEl) {
-        syncBodySelectionSnapshot(true);
-      }
-    };
-    voiceBtn.addEventListener('touchstart', syncBodyBeforeVoice, { passive: true });
-    voiceBtn.addEventListener('pointerdown', syncBodyBeforeVoice, { passive: true });
-    voiceBtn.addEventListener('mousedown', e => e.preventDefault());
-
-    voiceBtn.onclick = () => {
-      if (isRecording) { stopRecording(); return; }
-      const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      if (!SR) { showToast('이 브라우저는 음성 입력을 지원하지 않아요'); return; }
-      const bodyTa = $('note-body') as HTMLTextAreaElement | null;
-      if (!bodyTa) return;
-      const sessionTokenAtStart = modalSessionToken;
-      const targetRange = resolveBodyInsertRange();
-
-      // 음성 인식 구간(voiceSpanStart ~ voiceSpanEnd)만 부분 교체하여 녹음 중 키보드 편집이나 이미지 첨부 내용 보존
-      const initialBefore = bodyTa.value.slice(0, targetRange.start);
-      const initialAfter = bodyTa.value.slice(targetRange.end);
-      const leadPad = initialBefore && !/\s$/.test(initialBefore) ? ' ' : '';
-      const trailPad = initialAfter && !/^\s/.test(initialAfter) ? ' ' : '';
-      if (leadPad || trailPad || targetRange.start !== targetRange.end) {
-        bodyTa.value = initialBefore + leadPad + trailPad + initialAfter;
-      }
-      let voiceSpanStart = initialBefore.length + leadPad.length;
-      let voiceSpanEnd = voiceSpanStart;
-      let lastInjectedSpoken = '';
-      let finalText = '';
-
-      const rec = new SR();
-      recognition = rec;
-      rec.lang = 'ko-KR';
-      rec.continuous = true;
-      rec.interimResults = true;
-      rec.onresult = (e: any) => {
-        if (recognition !== rec || sessionTokenAtStart !== modalSessionToken) return;
-        let interim = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
-          else interim += e.results[i][0].transcript;
-        }
-        const spoken = finalText + interim;
-        const currentVal = bodyTa.value;
-        // 사용자가 녹음 중 앞쪽을 직접 수정해 인덱스가 밀렸다면 직전 음성 문자열 위치를 재탐색해 안전하게 치환
-        if (lastInjectedSpoken && currentVal.slice(voiceSpanStart, voiceSpanEnd) !== lastInjectedSpoken) {
-          const foundIdx = currentVal.indexOf(lastInjectedSpoken);
-          if (foundIdx !== -1) {
-            voiceSpanStart = foundIdx;
-            voiceSpanEnd = foundIdx + lastInjectedSpoken.length;
-          } else {
-            const cur = resolveBodyInsertRange();
-            voiceSpanStart = cur.start;
-            voiceSpanEnd = cur.end;
-          }
-        } else if (!lastInjectedSpoken) {
-          voiceSpanStart = Math.min(voiceSpanStart, currentVal.length);
-          voiceSpanEnd = Math.min(Math.max(voiceSpanStart, voiceSpanEnd), currentVal.length);
-        }
-
-        bodyTa.value = currentVal.slice(0, voiceSpanStart) + spoken + currentVal.slice(voiceSpanEnd);
-        voiceSpanEnd = voiceSpanStart + spoken.length;
-        lastInjectedSpoken = spoken;
-        const caret = voiceSpanEnd;
-        bodyInsertState.setExplicitSelection({
-          start: caret,
-          end: caret,
-          scrollTop: bodyTa.scrollTop
-        });
-        try {
-          if (document.activeElement === bodyTa) {
-            bodyTa.setSelectionRange(caret, caret);
-          }
-          const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
-          if (modalBox) scrollTextareaCaretIntoView(modalBox, bodyTa, caret);
-        } catch {}
-        scheduleSaveDraft();
-      };
-      rec.onerror = () => {
-        if (recognition !== rec) return;
-        stopRecording();
-        showToast('음성 인식 오류');
-      };
-      rec.onend = () => {
-        if (recognition === rec && isRecording) stopRecording();
-      };
-      rec.start();
-      isRecording = true;
-      voiceBtn.textContent = '녹음중';
-      voiceBtn.classList.add('recording');
-    };
-  }
+  voiceCtrl.bindVoiceButton();
 
   const noteLockedCb = $('note-locked') as HTMLInputElement | null;
   if (noteLockedCb) {
@@ -3258,10 +2917,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       }
     },
     clearDraftTimer: () => {
-      if (draftSaveTimer) {
-        clearTimeout(draftSaveTimer);
-        draftSaveTimer = null;
-      }
+      draftCtrl.clearDraftTimer();
     },
     invalidateEmbeddingPipeline,
   };

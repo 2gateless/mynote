@@ -14,7 +14,7 @@ import { getCachedPlainBodyLower } from '../services/notesCache';
 import { showToast } from '../utils/toast';
 import { currentScreen, showAppScreen } from '../pwa';
 import { NoteIndexItem } from '../types';
-import { $, openDialog, closeDialog } from './dom';
+import { $, openDialog, closeDialog, ensureHistoryGuard } from './dom';
 import { requestVerifiedPin } from './pinModal';
 
 export interface SearchModuleDeps {
@@ -51,7 +51,7 @@ export interface SearchModuleApi {
   shouldSyncSearchOnCacheUpdate: () => string | null;
   syncSearchResultOnNoteUpdated: (
     noteId: string,
-    updated: Partial<NoteIndexItem> & { body?: string; locked?: boolean; title?: string },
+    updated: Partial<Omit<NoteIndexItem, 'tag'>> & { tag?: string | null; body?: string; locked?: boolean; title?: string },
     detailFrom: string
   ) => void;
   syncSearchResultOnNoteDeleted: (noteId: string, detailFrom: string) => void;
@@ -993,6 +993,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       deps.ensureAllNotesCache();
       const isHidden = searchWrap.style.display === 'none';
       if (isHidden) {
+        ensureHistoryGuard();
         appState.searchReturnTarget = null;
         mountSearchPanelTo('home');
         syncSearchInputPlaceholder();
@@ -1450,6 +1451,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     ),
     isSearchWrapOpen: () => Boolean(searchWrap && searchWrap.style.display !== 'none'),
     openSearchWrapAndFocus: (mode: 'home' | 'list' = 'home') => {
+      ensureHistoryGuard();
       deps.ensureSearchIndexReady();
       deps.ensureAllNotesCache();
       deps.warmFullBodySearchCache?.();

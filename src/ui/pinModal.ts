@@ -1,6 +1,8 @@
 // ── 4자리 숫자 Lock 암호 설정(최초 1회 입력 + 1회 확인) 및 잠금 메모 열람 인증 모달 모듈
-// ※ 보안: 암호(PIN)는 평문으로 저장하거나 메모리에 보관하지 않으며, Web Crypto SHA-256 + 솔트로 해시화하여 이 기기(localStorage)에만 보관합니다.
-// ※ Brute-force 방어: 5회 이상 연속 오류 시 24시간 동안 입력이 차단되며 2gateless@gmail.com으로 보안 경고 메일이 발송됩니다.
+// ※ 보안 범위: PIN 잠금은 기기 공유·타인 화면 노출을 막기 위한 인앱 열람 보호 및 인덱스 스니펫·외부 AI 전송 제외 장치입니다
+//   (서버 저장 데이터 접근 제어는 Google OAuth 및 Firestore Security Rules가 담당하며, AI API 키 동기화는 PIN 기반 AES-GCM으로 종단간 암호화됩니다).
+// ※ 암호(PIN)는 평문으로 저장하거나 메모리에 상시 보관하지 않으며, Web Crypto PBKDF2(100,000회) + 솔트 해시로만 검증합니다.
+// ※ Brute-force 방어: 5회 이상 연속 오류 시 24시간 동안 입력이 차단되며 지정된 알림 이메일로 보안 경고가 기록·통지됩니다.
 import { doc, getDoc, setDoc, collection, addDoc, Timestamp } from 'firebase/firestore';
 import { db } from '../services/firebase';
 import { appState } from '../state';
@@ -260,6 +262,28 @@ export function clearPinMetaSyncState(clearLocalStorageKeys = false) {
 }
 
 /**
+ * 원격 user_meta의 실패 횟수(pinFailCount)를 로컬에 복원해야 하는지 판별합니다.
+ * - 원격 24시간 잠금이 이미 만료된 경우(remoteUntil > 0 && remoteUntil <= nowMs)에는
+ *   만료된 과거 실패 횟수(5회)가 로컬에 복원되어 첫 1회 오입력에 즉시 재잠금되는 버그를 차단합니다.
+ */
+export function shouldRestoreRemotePinFailCount(params: {
+  remoteFails: number;
+  localFails: number;
+  remoteUntil: number;
+  localUntil: number;
+  nowMs?: number;
+}): boolean {
+  const now = params.nowMs ?? Date.now();
+  if (params.remoteFails <= params.localFails) return false;
+  // 원격 잠금이 설정되었으나 이미 24시간이 경과해 만료된 상태면 과거 실패 카운트를 무시
+  if (params.remoteUntil > 0 && params.remoteUntil <= now) return false;
+  // 현재 원격 잠금이 활성 상태이면 복원
+  if (params.remoteUntil > now) return true;
+  // 잠금 전 단계(1~4회 실패, remoteUntil === 0)이고 로컬 잠금도 없을 때만 동기화
+  return params.remoteUntil === 0 && params.localUntil === 0 && params.remoteFails < MAX_FAIL_COUNT;
+}
+
+/**
  * subscribeUserMeta(onSnapshot)로 이미 수신한 user_meta 문서를 재사용하여
  * 추가 getDoc 네트워크 호출 없이 PIN 해시·솔트·24시간 잠금 상태를 동기화합니다.
  */
@@ -278,11 +302,19 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
     } catch {}
   }
 
+  const now = Date.now();
   const remoteUntil = data.pinLockoutUntil
     ? (typeof data.pinLockoutUntil.toMillis === 'function' ? data.pinLockoutUntil.toMillis() : Number(data.pinLockoutUntil) || 0)
     : 0;
-  const localUntil = Number(localStorage.getItem(LOCK_PIN_LOCKOUT_UNTIL_KEY) || 0);
-  if (remoteUntil > Date.now() && remoteUntil > localUntil) {
+  let localUntil = Number(localStorage.getItem(LOCK_PIN_LOCKOUT_UNTIL_KEY) || 0);
+  if (localUntil > 0 && localUntil <= now) {
+    try {
+      localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
+      localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
+    } catch {}
+    localUntil = 0;
+  }
+  if (remoteUntil > now && remoteUntil > localUntil) {
     try {
       localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(remoteUntil));
     } catch {}
@@ -290,7 +322,22 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
 
   const remoteFails = Number(data.pinFailCount || 0);
   const localFails = Number(localStorage.getItem(LOCK_PIN_FAIL_COUNT_KEY) || 0);
-  if (remoteFails > localFails && (remoteUntil > Date.now() || localUntil === 0)) {
+  if (remoteUntil > 0 && remoteUntil <= now && remoteFails > 0) {
+    // 만료된 원격 잠금 잔여 카운트는 서버에서도 정리하여 다음 세션 혼선 방지
+    setDoc(
+      doc(db, 'user_meta', uid),
+      { pinFailCount: 0, pinLockoutUntil: null },
+      { merge: true }
+    ).catch(() => {});
+  } else if (
+    shouldRestoreRemotePinFailCount({
+      remoteFails,
+      localFails,
+      remoteUntil,
+      localUntil,
+      nowMs: now,
+    })
+  ) {
     try {
       localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
     } catch {}
@@ -365,11 +412,19 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
       }
 
       // 2) 24시간 잠금 만료 시각 & 실패 횟수 복원
+      const now = Date.now();
       const remoteUntil = data.pinLockoutUntil
         ? (typeof data.pinLockoutUntil.toMillis === 'function' ? data.pinLockoutUntil.toMillis() : Number(data.pinLockoutUntil) || 0)
         : 0;
-      const localUntil = Number(localStorage.getItem(LOCK_PIN_LOCKOUT_UNTIL_KEY) || 0);
-      if (remoteUntil > Date.now() && remoteUntil > localUntil) {
+      let localUntil = Number(localStorage.getItem(LOCK_PIN_LOCKOUT_UNTIL_KEY) || 0);
+      if (localUntil > 0 && localUntil <= now) {
+        try {
+          localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
+          localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
+        } catch {}
+        localUntil = 0;
+      }
+      if (remoteUntil > now && remoteUntil > localUntil) {
         try {
           localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(remoteUntil));
         } catch { }
@@ -377,7 +432,17 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
 
       const remoteFails = Number(data.pinFailCount || 0);
       const localFails = Number(localStorage.getItem(LOCK_PIN_FAIL_COUNT_KEY) || 0);
-      if (remoteFails > localFails && (remoteUntil > Date.now() || localUntil === 0)) {
+      if (remoteUntil > 0 && remoteUntil <= now && remoteFails > 0) {
+        setDoc(metaRef, { pinFailCount: 0, pinLockoutUntil: null }, { merge: true }).catch(() => {});
+      } else if (
+        shouldRestoreRemotePinFailCount({
+          remoteFails,
+          localFails,
+          remoteUntil,
+          localUntil,
+          nowMs: now,
+        })
+      ) {
         try {
           localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
         } catch { }
@@ -627,12 +692,29 @@ export async function changeLockPinFlow(): Promise<boolean> {
     if (!verified) return false;
   }
   const changed = await openPinModal('setup', true);
+  const newPinOnce = changed ? lastVerifiedPinOnce : null;
   lastVerifiedPinOnce = null;
   if (changed) {
     const uid = appState.currentUser?.uid || null;
     if (uid) {
       pinVerifiedSessionUid = uid;
       pinVerifiedSessionUntil = Date.now() + PIN_SESSION_GRACE_MS;
+    }
+    // 클라우드 암호화 동기화 중인 AI API 키가 로컬에 있으면 새 PIN으로 즉시 재암호화하여 타 기기 복호화 불일치 방지
+    if (newPinOnce && appState.currentUser) {
+      try {
+        if (localStorage.getItem('mynote_ai_cloud_sync_enabled') === '1') {
+          import('../services/ai')
+            .then(async ai => {
+              const key = ai.getGeminiApiKey();
+              const proxy = ai.getAiProxyUrl();
+              if (key || proxy) {
+                await ai.saveAiConfig(key, proxy, true, newPinOnce);
+              }
+            })
+            .catch(err => console.warn('PIN 변경 후 AI 설정 재암호화 동기화 오류:', err));
+        }
+      } catch {}
     }
     showToast('잠금 암호(PIN)가 변경되었어요 🔑');
   }

@@ -5,7 +5,6 @@ import {
   getDoc,
   getDocs,
   query,
-  setDoc,
   updateDoc,
   where,
   writeBatch,
@@ -22,16 +21,66 @@ import {
 } from './database';
 import { getCachedPlainBodyLower } from './notesCache';
 import { yieldToMain } from '../ui/dom';
-import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, matchesSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
-import { Note, NoteIndexItem, EncryptedAiConfigPayload } from '../types';
+import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
+import { Note, NoteIndexItem } from '../types';
+import {
+  STORAGE_KEY_API,
+  STORAGE_KEY_PROXY,
+  STORAGE_KEY_CLOUD_SYNC_ENABLED,
+  STORAGE_KEY_HAS_CLOUD_ENC_CFG,
+  bytesToBase64,
+  encryptAiConfigWithPin,
+  decryptAiConfigWithPin,
+  getGeminiApiKey,
+  getAiProxyUrl,
+  isAiCloudSyncEnabled,
+  hasPendingCloudEncryptedAiConfig,
+  hasAiCredentials,
+  requireApiKey,
+  saveAiConfig,
+  syncAiConfigFromUserMeta
+} from './aiConfig';
+import {
+  cleanTextForEmbedding,
+  extractQueryTermGroups,
+  buildNoteEmbeddingInput,
+  toNormalizedFloat32,
+  dotProductNormalized,
+  cosineSimilarity,
+  computeHybridWeights,
+  computeBm25Scores,
+  splitTextIntoSearchChunks,
+  computeTimeDecayBonus,
+  computeProximityRerankBonus,
+  buildRagBodyExcerpt,
+  parseSuggestedMetaJson
+} from './aiScoring';
+
+export {
+  encryptAiConfigWithPin,
+  decryptAiConfigWithPin,
+  getGeminiApiKey,
+  getAiProxyUrl,
+  isAiCloudSyncEnabled,
+  hasPendingCloudEncryptedAiConfig,
+  hasAiCredentials,
+  saveAiConfig,
+  syncAiConfigFromUserMeta,
+  cleanTextForEmbedding,
+  extractQueryTermGroups,
+  buildNoteEmbeddingInput,
+  cosineSimilarity,
+  computeHybridWeights,
+  computeBm25Scores,
+  splitTextIntoSearchChunks,
+  computeTimeDecayBonus,
+  computeProximityRerankBonus,
+  parseSuggestedMetaJson
+};
 
 // ─────────────────────────────────────────────
 // 상수 및 스토리지 키 정의
 // ─────────────────────────────────────────────
-const STORAGE_KEY_API = 'mynote_gemini_api_key';
-const STORAGE_KEY_PROXY = 'mynote_ai_proxy_url';
-const STORAGE_KEY_CLOUD_SYNC_ENABLED = 'mynote_ai_cloud_sync_enabled';
-const STORAGE_KEY_HAS_CLOUD_ENC_CFG = 'mynote_has_cloud_encrypted_ai_cfg';
 // v2: 임베딩 모델 교체(gemini-embedding-001@768)에 따라 기기별 초기 동기화를 1회 다시 수행
 const BOOTSTRAP_FLAG_PREFIX = 'mynote_ai_vec_init_v2_';
 
@@ -362,359 +411,8 @@ async function deleteVectorsFromIdb(noteIds: string[]): Promise<void> {
 }
 
 // ─────────────────────────────────────────────
-// 1. 안전한 API 키 / 프록시 설정 관리 (PIN 기반 Web Crypto AES-GCM 종단간 암호화 동기화)
+// 2. Gemini 임베딩 API 호출 (텍스트 전처리 및 설정 관리는 aiScoring.ts / aiConfig.ts로 분리)
 // ─────────────────────────────────────────────
-
-const AI_CFG_CRYPTO_VER = 1;
-const AI_CFG_PBKDF2_ITERATIONS = 100000;
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.trim();
-  const out = new Uint8Array(Math.floor(clean.length / 2));
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
-  }
-  return out;
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-async function deriveAiConfigAesKey(pin: string, uid: string, saltBytes: Uint8Array): Promise<CryptoKey> {
-  const enc = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(`${uid}:${pin}:mynote_ai_cfg_aes_v1`),
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: saltBytes as BufferSource,
-      iterations: AI_CFG_PBKDF2_ITERATIONS,
-      hash: 'SHA-256'
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-/**
- * 사용자의 4자리 PIN과 UID로부터 파생된 AES-GCM-256 키로 Gemini API 설정을 암호화합니다.
- * Firestore에는 평문 키 대신 암호문(cipherText), 솔트(salt), 초기화 벡터(iv)만 저장됩니다.
- */
-export async function encryptAiConfigWithPin(
-  config: { geminiApiKey: string; aiProxyUrl: string },
-  pin: string,
-  uid: string
-): Promise<EncryptedAiConfigPayload> {
-  const salt = new Uint8Array(16);
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(salt);
-  crypto.getRandomValues(iv);
-  const aesKey = await deriveAiConfigAesKey(pin, uid, salt);
-  const plainBytes = new TextEncoder().encode(JSON.stringify(config));
-  const encryptedBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    plainBytes
-  );
-  return {
-    ver: AI_CFG_CRYPTO_VER,
-    salt: bytesToHex(salt),
-    iv: bytesToHex(iv),
-    cipherText: bytesToBase64(new Uint8Array(encryptedBuf))
-  };
-}
-
-/**
- * Firestore에 저장된 AES-GCM 암호화 페이로드를 사용자의 4자리 PIN으로 복호화합니다.
- */
-export async function decryptAiConfigWithPin(
-  payload: EncryptedAiConfigPayload,
-  pin: string,
-  uid: string
-): Promise<{ geminiApiKey: string; aiProxyUrl: string }> {
-  if (!payload || !payload.salt || !payload.iv || !payload.cipherText) {
-    throw new Error('암호화된 AI 설정 형식이 올바르지 않습니다.');
-  }
-  const salt = hexToBytes(payload.salt);
-  const iv = hexToBytes(payload.iv);
-  const cipherBytes = base64ToBytes(payload.cipherText);
-  const aesKey = await deriveAiConfigAesKey(pin, uid, salt);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    aesKey,
-    cipherBytes as BufferSource
-  );
-  const parsed = JSON.parse(new TextDecoder().decode(plainBuf));
-  return {
-    geminiApiKey: typeof parsed?.geminiApiKey === 'string' ? parsed.geminiApiKey.trim() : '',
-    aiProxyUrl: typeof parsed?.aiProxyUrl === 'string' ? parsed.aiProxyUrl.trim() : ''
-  };
-}
-
-export function getGeminiApiKey(): string {
-  try {
-    const envKey = (import.meta as any).env?.VITE_GEMINI_API_KEY;
-    if (envKey && typeof envKey === 'string' && envKey.trim()) {
-      return envKey.trim();
-    }
-    return (localStorage.getItem(STORAGE_KEY_API) || '').trim();
-  } catch {
-    return '';
-  }
-}
-
-export function getAiProxyUrl(): string {
-  try {
-    const envProxy = (import.meta as any).env?.VITE_AI_PROXY_URL;
-    if (envProxy && typeof envProxy === 'string' && envProxy.trim()) {
-      return envProxy.trim();
-    }
-    return (localStorage.getItem(STORAGE_KEY_PROXY) || '').trim();
-  } catch {
-    return '';
-  }
-}
-
-export function isAiCloudSyncEnabled(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_KEY_CLOUD_SYNC_ENABLED) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function hasPendingCloudEncryptedAiConfig(): boolean {
-  try {
-    return localStorage.getItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function hasAiCredentials(): boolean {
-  return Boolean(getAiProxyUrl() || getGeminiApiKey());
-}
-
-export async function saveAiConfig(
-  apiKey: string,
-  proxyUrl = '',
-  syncToCloud = false,
-  pinForEncryption?: string | null
-): Promise<void> {
-  const cleanKey = apiKey.trim();
-  const cleanProxy = proxyUrl.trim();
-  const shouldSync = Boolean(syncToCloud && (cleanKey || cleanProxy));
-
-  try {
-    if (cleanKey) localStorage.setItem(STORAGE_KEY_API, cleanKey);
-    else localStorage.removeItem(STORAGE_KEY_API);
-
-    if (cleanProxy) localStorage.setItem(STORAGE_KEY_PROXY, cleanProxy);
-    else localStorage.removeItem(STORAGE_KEY_PROXY);
-
-    if (shouldSync) {
-      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-    } else {
-      localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
-      localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
-    }
-  } catch (e) {
-    console.warn('로컬 스토리지 AI 설정 저장 오류:', e);
-  }
-
-  if (appState.currentUser) {
-    const uid = appState.currentUser.uid;
-    try {
-      if (shouldSync) {
-        if (!pinForEncryption) {
-          throw new Error('클라우드 암호화 동기화를 위해 4자리 PIN 확인이 필요합니다.');
-        }
-        const encryptedPayload = await encryptAiConfigWithPin(
-          { geminiApiKey: cleanKey, aiProxyUrl: cleanProxy },
-          pinForEncryption,
-          uid
-        );
-        // 보안: 암호화된 페이로드만 저장하고 구버전 평문 API 키 필드는 완전히 삭제(null 처리)
-        await setDoc(
-          doc(db, 'user_meta', uid),
-          {
-            encryptedAiConfig: encryptedPayload,
-            geminiApiKey: null,
-            aiProxyUrl: null
-          },
-          { merge: true }
-        );
-        try {
-          localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
-        } catch {}
-      } else {
-        // 클라우드 동기화를 끈 경우 암호화 페이로드 및 평문 API 키 필드를 모두 파기
-        await setDoc(
-          doc(db, 'user_meta', uid),
-          {
-            encryptedAiConfig: null,
-            geminiApiKey: null,
-            aiProxyUrl: null
-          },
-          { merge: true }
-        );
-      }
-    } catch (e) {
-      console.warn('Firestore AI 설정 암호화 동기화 오류:', e);
-      throw e;
-    }
-  }
-}
-
-export async function syncAiConfigFromUserMeta(
-  pinProvider?: () => Promise<string | null>
-): Promise<boolean> {
-  if (!appState.currentUser) return false;
-  if (getGeminiApiKey() || getAiProxyUrl()) return true;
-  const uid = appState.currentUser.uid;
-  try {
-    const snap = await getDoc(doc(db, 'user_meta', uid));
-    if (!snap.exists()) return false;
-    const data = snap.data();
-
-    // 1) AES-GCM 암호화 설정이 존재하는 경우
-    if (data.encryptedAiConfig && typeof data.encryptedAiConfig.cipherText === 'string') {
-      try {
-        localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
-        localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-      } catch {}
-
-      if (!pinProvider) {
-        // 앱 초기 부팅 시에는 PIN 모달을 강제로 띄우지 않고, 실제 AI 기능 사용 시점에 복호화
-        return false;
-      }
-
-      const pin = await pinProvider();
-      if (!pin) return false;
-      const decrypted = await decryptAiConfigWithPin(data.encryptedAiConfig as EncryptedAiConfigPayload, pin, uid);
-      if (decrypted.geminiApiKey) localStorage.setItem(STORAGE_KEY_API, decrypted.geminiApiKey);
-      if (decrypted.aiProxyUrl) localStorage.setItem(STORAGE_KEY_PROXY, decrypted.aiProxyUrl);
-      return Boolean(decrypted.geminiApiKey || decrypted.aiProxyUrl);
-    }
-
-    // 2) 레거시 평문 설정 호환 복원 (복원 후 다음 저장 시 AES-GCM 암호화로 전환)
-    let restoredLegacy = false;
-    if (typeof data.geminiApiKey === 'string' && data.geminiApiKey.trim()) {
-      localStorage.setItem(STORAGE_KEY_API, data.geminiApiKey.trim());
-      restoredLegacy = true;
-    }
-    if (typeof data.aiProxyUrl === 'string' && data.aiProxyUrl.trim()) {
-      localStorage.setItem(STORAGE_KEY_PROXY, data.aiProxyUrl.trim());
-      restoredLegacy = true;
-    }
-    if (restoredLegacy) {
-      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-    }
-    return restoredLegacy;
-  } catch (e) {
-    console.warn('AI 설정 복원 실패:', e);
-    return false;
-  }
-}
-
-// ─────────────────────────────────────────────
-// 2. 텍스트 전처리 및 Gemini 임베딩 API 호출
-// ─────────────────────────────────────────────
-
-// gemini-embedding-001의 입력 한도(2,048 토큰)를 고려하여 4,200자까지 수용하되,
-// 긴 메모의 경우 앞부분(75%)과 뒷부분 결론/요약(25%)이 모두 반영되도록 축약
-export function cleanTextForEmbedding(raw: string, maxChars = 4200): string {
-  if (!raw) return '';
-  const cleaned = raw
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/https?:\/\/\S+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  const headLen = Math.floor(maxChars * 0.75);
-  const tailLen = maxChars - headLen - 5;
-  return `${cleaned.slice(0, headLen)} ... ${cleaned.slice(cleaned.length - tailLen)}`;
-}
-
-// 한국어 자연어 질문에서 문장부호를 제거하고 핵심 어근(조사/어미 제거본 포함) 그룹을 추출
-const KO_SUFFIX_RE =
-  /(?:이라서|이라고|이라는|이라도|이라며|인가요|할까요|일까요|였나요|였는지|인지요|에서부터|으로부터|에게서|한테서|에서는|으로는|에게는|한테는|이라도|이지만|이니까|이므로|이라|이란|이나|이며|이고|이야|이지|인가|인지|였지|였나|는데|은데|던데|나요|가요|까요|어요|아요|해요|세요|줘요|해줘|알려줘|찾아줘|정리해줘|비교해줘|요약해줘|에서|에게|한테|으로|부터|까지|처럼|같이|보다|마다|조차|마저|밖에|대로|만큼|은|는|이|가|을|를|의|에|로|와|과|도|만|란|나|며|고|야|지)$/;
-
-export function extractQueryTermGroups(query: string): string[][] {
-  const cleaned = query
-    .toLowerCase()
-    .replace(/[?!.,;:'"“”‘’()\[\]{}<>~`@#$%^&*+=|/\\]+/g, ' ')
-    .trim();
-  if (!cleaned) return [];
-
-  const rawWords = cleaned.split(/\s+/).filter(Boolean);
-  const groups: string[][] = [];
-  const seen = new Set<string>();
-
-  // 불용어(의문사/일반 서술어 등 단독 매칭 가치가 낮은 단어) 제외
-  const stopWords = new Set([
-    '뭐야', '뭔가', '무엇', '어디', '언제', '어떻게', '얼마', '누구',
-    '있나', '있어', '없는', '없어', '알려', '찾아', '정리', '메모', '내용', '관련', '대한', '대해'
-  ]);
-
-  for (const word of rawWords) {
-    if (word.length < 2) continue;
-    const stripped = word.replace(KO_SUFFIX_RE, '');
-    const stem = stripped.length >= 2 ? stripped : word;
-    if (stopWords.has(word) && stopWords.has(stem)) continue;
-
-    const key = stem;
-    if (seen.has(key)) continue;
-    seen.add(key);
-
-    const variants = stem !== word ? [stem, word] : [word];
-    groups.push(variants);
-  }
-  return groups;
-}
-
-export function buildNoteEmbeddingInput(noteData: Partial<Note>): string {
-  const title = (noteData.title || '').trim();
-  const cats = getNoteCategories(noteData)
-    .map(cid => CATEGORIES[cid]?.name || cid)
-    .filter(Boolean)
-    .join(', ');
-  const tags = getNoteTags(noteData).join(', ');
-  const keywords = (noteData.keywords || '').trim();
-  // 잠금 메모(locked: true)는 외부 AI API에 본문을 전송하지 않고 제목/카테고리/태그/키워드로만 임베딩 생성 (보안 강화)
-  const isLocked = Boolean(noteData.locked);
-  const body = isLocked ? '' : cleanTextForEmbedding(noteData.body || '');
-
-  const parts: string[] = [];
-  if (title) parts.push(`제목: ${title}`);
-  if (cats) parts.push(`카테고리: ${cats}`);
-  if (tags) parts.push(`태그: ${tags}`);
-  if (keywords) parts.push(`키워드: ${keywords}`);
-  if (body) parts.push(`내용: ${body}`);
-
-  return parts.join('\n').trim();
-}
 
 type EmbedTaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
@@ -827,14 +525,6 @@ async function embedViaProxy(cleaned: string, taskType: EmbedTaskType, title?: s
   }
   const data = await res.json();
   return assertEmbeddingValues(data?.embedding?.values || data?.values);
-}
-
-function requireApiKey(): string {
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) {
-    throw new Error('AI 기능을 사용하려면 먼저 Gemini API 키를 설정해주세요.');
-  }
-  return apiKey;
 }
 
 // 질문 LRU 캐시 적중률 향상을 위해 대소문자, 문장 끝 문장부호, 중복 공백을 정규화
@@ -963,25 +653,8 @@ export async function tryGenerateNoteEmbedding(noteData: Partial<Note>): Promise
 }
 
 // ─────────────────────────────────────────────
-// 3. 코사인 유사도 (L2 정규화 Float32Array 고속 내적) & 최소 읽기(Delta Sync + 로컬 캐시) 벡터 검색
+// 3. 최소 읽기(Delta Sync + 로컬 캐시) 하이브리드 벡터 검색
 // ─────────────────────────────────────────────
-
-// 벡터를 단위 벡터(L2 정규화) Float32Array로 변환하여 유사도 계산 시 나눗셈·제곱근 연산 제거 및 메모리 절감
-function toNormalizedFloat32(vec: ArrayLike<number>): Float32Array {
-  const len = vec.length;
-  const out = new Float32Array(len);
-  let normSq = 0;
-  for (let i = 0; i < len; i++) {
-    const v = vec[i];
-    normSq += v * v;
-  }
-  if (normSq === 0) return out;
-  const invNorm = 1 / Math.sqrt(normSq);
-  for (let i = 0; i < len; i++) {
-    out[i] = vec[i] * invNorm;
-  }
-  return out;
-}
 
 function getRecordNormVec(rec: LocalVectorRecord): Float32Array {
   if (!rec.normVec || rec.normVec.length !== EMBEDDING_DIM) {
@@ -990,16 +663,6 @@ function getRecordNormVec(rec: LocalVectorRecord): Float32Array {
     rec.embedding = [];
   }
   return rec.normVec;
-}
-
-function dotProductNormalized(vecA: Float32Array, vecB: Float32Array): number {
-  const len = vecA.length;
-  if (len === 0 || len !== vecB.length) return 0;
-  let dot = 0;
-  for (let i = 0; i < len; i++) {
-    dot += vecA[i] * vecB[i];
-  }
-  return dot;
 }
 
 // 하이브리드 어근 매칭용 소문자 캐시 (인덱스 항목 객체 참조가 바뀌면 자동 GC 및 갱신)
@@ -1016,27 +679,6 @@ function getIndexLexicalEntry(item: NoteIndexItem): { titleLower: string; metaLo
     indexLexicalCache.set(item, cached);
   }
   return cached;
-}
-
-export function cosineSimilarity(vecA?: number[] | null, vecB?: number[] | null): number {
-  if (!Array.isArray(vecA) || !Array.isArray(vecB)) return 0;
-  if (vecA.length === 0 || vecA.length !== vecB.length) return 0;
-
-  let dotProduct = 0;
-  let normA = 0;
-  let normB = 0;
-
-  for (let i = 0; i < vecA.length; i++) {
-    const a = vecA[i];
-    const b = vecB[i];
-    dotProduct += a * b;
-    normA += a * a;
-    normB += b * b;
-  }
-
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  if (denom === 0) return 0;
-  return dotProduct / denom;
 }
 
 /**
@@ -1063,8 +705,13 @@ export function upsertVectorNoteCache(note: Note) {
     model: EMBEDDING_VERSION,
   };
 
+  if (!memoryVectorMap && typeof indexedDB === 'undefined') {
+    memoryVectorMap = new Map();
+    memoryVectorUid = uid;
+  }
   if (memoryVectorMap && memoryVectorUid === uid) {
     setInMemoryVectorRecord(memoryVectorMap, rec);
+    scheduleVectorMemoryEviction();
   }
   checkedNonCurrentIds.delete(note.id);
   putVectorsToIdb([rec]).catch(() => {});
@@ -1386,128 +1033,6 @@ export async function hydrateTopSearchResults(
     })
     .catch(() => {});
   throwIfAborted(signal);
-}
-
-/**
- * txtai 하이브리드 검색 가이드 기반 동적 가중치 계산 ([denseWeight, sparseWeight]):
- * - 영문·숫자/코드 쿼리: 정확한 토큰 매칭(BM25) 비중을 높여 다국어 임베딩 노이즈 억제 (0.35 / 0.65)
- * - 짧은 키워드형 쿼리(1~2단어): 의미 검색과 BM25 키워드 검색의 균형 유지 (0.52 / 0.48)
- * - 자연어 질문/긴 문장형 쿼리: 유의어·문맥 추론(Dense) 비중 강화 (0.78 / 0.22)
- */
-export function computeHybridWeights(
-  cleanQuery: string,
-  termGroupCount: number,
-  isAlnumQuery: boolean
-): { denseWeight: number; sparseWeight: number } {
-  if (isAlnumQuery) {
-    return { denseWeight: 0.35, sparseWeight: 0.65 };
-  }
-  const isQuestionLike =
-    /[?？]$/.test(cleanQuery) ||
-    /(?:뭐야|뭔가|무엇|어디|언제|어떻게|왜|얼마|누구|알려|찾아|요약|정리|비교|인가요|할까요|일까요|나요|가요|까요)$/.test(cleanQuery);
-  if (isQuestionLike || termGroupCount >= 3) {
-    return { denseWeight: 0.78, sparseWeight: 0.22 };
-  }
-  return { denseWeight: 0.52, sparseWeight: 0.48 };
-}
-
-/**
- * Okapi BM25 기반 Sparse 점수 계산 (필드 가중치 + IDF 희귀도 + 문서 길이 정규화).
- */
-export function computeBm25Scores(
-  docs: Array<{ docLen: number; termTfs: number[] }>,
-  docFreqs: number[],
-  k1 = 1.2,
-  b = 0.75
-): { rawScores: number[]; maxScore: number } {
-  const N = docs.length;
-  if (N === 0 || docFreqs.length === 0) {
-    return { rawScores: docs.map(() => 0), maxScore: 0 };
-  }
-  let totalLen = 0;
-  for (const d of docs) totalLen += d.docLen;
-  const avgLen = Math.max(1, totalLen / N);
-
-  const idfs = docFreqs.map(df => Math.log(1 + (N - df + 0.5) / (df + 0.5)));
-  const rawScores: number[] = new Array(N).fill(0);
-  let maxScore = 0;
-
-  for (let i = 0; i < N; i++) {
-    const d = docs[i];
-    const normFactor = 1 - b + b * (d.docLen / avgLen);
-    let sum = 0;
-    for (let t = 0; t < docFreqs.length; t++) {
-      const tf = d.termTfs[t] || 0;
-      if (tf <= 0) continue;
-      sum += idfs[t] * ((tf * (k1 + 1)) / (tf + k1 * normFactor));
-    }
-    rawScores[i] = sum;
-    if (sum > maxScore) maxScore = sum;
-  }
-
-  return { rawScores, maxScore };
-}
-
-/**
- * 긴 메모 본문을 600자 단위(100자 오버랩)로 청킹하여
- * 장문 중간에 포함된 짧은 핵심 문장도 길이 페널티 없이 포착할 수 있게 합니다.
- */
-export function splitTextIntoSearchChunks(textLower: string, chunkSize = 600, overlap = 100): string[] {
-  if (!textLower) return [];
-  if (textLower.length <= chunkSize + 100) return [textLower];
-  const chunks: string[] = [];
-  const step = Math.max(100, chunkSize - overlap);
-  for (let start = 0; start < textLower.length; start += step) {
-    chunks.push(textLower.slice(start, start + chunkSize));
-    if (start + chunkSize >= textLower.length) break;
-  }
-  return chunks;
-}
-
-/**
- * 최근 수정/작성된 메모에 완만한 시간 감쇠(Time Decay) 보너스를 부여합니다.
- * (최근 7일 이내 최대 +0.045, ~45일 반감기로 자연스럽게 감쇠)
- */
-export function computeTimeDecayBonus(latestMs: number, nowMs = Date.now()): number {
-  if (!latestMs || latestMs <= 0 || nowMs <= latestMs) {
-    return latestMs > 0 ? 0.045 : 0;
-  }
-  const ageDays = (nowMs - latestMs) / (1000 * 60 * 60 * 24);
-  return 0.045 * Math.exp(-ageDays / 45);
-}
-
-/**
- * 2단계 로컬 경량 리랭커:
- * 상위 후보에 대해 ① 연속 구문 일치 여부와 ② 동일 청크 내 다중 키워드 근접 동시 출현(Co-occurrence)을
- * 검사하여 1~3위 정밀도를 높입니다 (네트워크 지연 0ms).
- */
-export function computeProximityRerankBonus(
-  cleanQueryLower: string,
-  titleLower: string,
-  metaLower: string,
-  bestChunkLower: string,
-  queryTermGroups: string[][]
-): number {
-  let bonus = 0;
-  if (queryTermGroups.length >= 2 && cleanQueryLower.length >= 3) {
-    if (titleLower.includes(cleanQueryLower) || metaLower.includes(cleanQueryLower)) {
-      bonus += 0.05;
-    } else if (bestChunkLower && bestChunkLower.includes(cleanQueryLower)) {
-      bonus += 0.035;
-    }
-  }
-  if (queryTermGroups.length >= 2 && bestChunkLower) {
-    let coOccurringGroups = 0;
-    for (const variants of queryTermGroups) {
-      if (variants.some(v => matchesSearchToken(bestChunkLower, v))) {
-        coOccurringGroups++;
-      }
-    }
-    if (coOccurringGroups === queryTermGroups.length) {
-      bonus += 0.03;
-    }
-  }
-  return bonus;
 }
 
 /**
@@ -1851,40 +1376,6 @@ export async function semanticSearchNotes(
     totalNotesCount: indexItems.length,
     embeddedNotesCount
   };
-}
-
-// 긴 메모 본문에서 질문 키워드가 등장하는 구간을 놓치지 않도록 컨텍스트 발췌
-function buildRagBodyExcerpt(rawBody: string, queryTermGroups: string[][], maxChars = 3200): string {
-  const cleaned = (rawBody || '')
-    .replace(/!\[[^\]]*\]\([^)]+\)/g, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  if (cleaned.length <= maxChars) return cleaned;
-
-  const lower = cleaned.toLowerCase();
-  const terms = queryTermGroups.flat();
-  let matchIdx = -1;
-  for (const t of terms) {
-    const pos = lower.indexOf(t);
-    if (pos >= Math.floor(maxChars * 0.6)) {
-      matchIdx = pos;
-      break;
-    }
-  }
-
-  // 키워드가 본문 중·후반부에 등장하면 앞부분 요약 + 매칭 구간 주변을 결합
-  if (matchIdx !== -1) {
-    const headLen = Math.floor(maxChars * 0.45);
-    const windowLen = maxChars - headLen - 15;
-    const start = Math.max(headLen, matchIdx - Math.floor(windowLen * 0.35));
-    const end = Math.min(cleaned.length, start + windowLen);
-    return `${cleaned.slice(0, headLen)}\n\n...(중략)...\n\n${cleaned.slice(start, end)}`;
-  }
-
-  // 기본적으로 앞부분(75%) + 뒷부분 결론(25%) 결합
-  const headLen = Math.floor(maxChars * 0.75);
-  const tailLen = maxChars - headLen - 15;
-  return `${cleaned.slice(0, headLen)}\n\n...(중략)...\n\n${cleaned.slice(cleaned.length - tailLen)}`;
 }
 
 // ─────────────────────────────────────────────
@@ -2580,50 +2071,6 @@ export async function backfillMissingEmbeddings(
 // 6. AI 작성 보조: 자동 하위 태그·검색용 키워드 추천 & 문서 사진 OCR 텍스트 추출
 // ─────────────────────────────────────────────
 
-/**
- * Gemini JSON 응답에서 허용된 하위 태그 목록과 정제된 검색 키워드 배열을 안전하게 파싱합니다.
- */
-export function parseSuggestedMetaJson(
-  rawText: string,
-  allowedTags: string[]
-): { tags: string[]; keywords: string[] } {
-  if (!rawText) return { tags: [], keywords: [] };
-  const cleaned = rawText
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-  const match = cleaned.match(/\{[\s\S]*\}/);
-  const jsonCandidate = match ? match[0] : cleaned;
-  try {
-    const parsed = JSON.parse(jsonCandidate);
-    const allowedSet = new Set(allowedTags);
-    const rawTags: unknown[] = Array.isArray(parsed?.tags) ? parsed.tags : [];
-    const tags = Array.from(
-      new Set(
-        rawTags
-          .filter((t): t is string => typeof t === 'string')
-          .map(t => t.trim())
-          .filter(t => t && allowedSet.has(t))
-      )
-    ).slice(0, 3);
-
-    const rawKws: unknown[] = Array.isArray(parsed?.keywords) ? parsed.keywords : [];
-    const keywords = Array.from(
-      new Set(
-        rawKws
-          .filter((k): k is string => typeof k === 'string')
-          .flatMap(k => k.split(','))
-          .map(k => k.replace(/^#/, '').trim())
-          .filter(k => k.length >= 1 && k.length <= 24)
-      )
-    ).slice(0, 6);
-
-    return { tags, keywords };
-  } catch {
-    return { tags: [], keywords: [] };
-  }
-}
-
 async function callFastFlashText(
   systemInstruction: string,
   userParts: any[],
@@ -2828,21 +2275,34 @@ export async function findRelatedNotesByLocalVector(
   const uid = appState.currentUser?.uid;
   if (!uid || !noteId) return [];
 
-  // 상시 RAM 적재 금지 원칙 준수: 이미 열린 캐시가 있으면 재사용하고, 없으면 로컬 스코프에서만 일시 조회 후 즉시 GC 대상화
-  const localMap =
+  // 상시 RAM 적재 금지 원칙 준수: 이미 열린 캐시가 있으면 재사용하고, 없으면 로컬 IndexedDB에서 일시 조회
+  // (새 기기 등 로컬 벡터 DB가 아직 비어 있는 경우에만 1회 증분/부트스트랩 동기화 폴백)
+  let localMap =
     memoryVectorMap && memoryVectorUid === uid
       ? memoryVectorMap
       : await loadVectorsFromIdb(uid);
+  if (localMap.size === 0) {
+    try {
+      localMap = await ensureLocalVectorsSynced(true);
+    } catch {}
+  }
 
-  let targetVec: number[] | null = localMap.get(noteId)?.embedding || null;
+  // 인메모리 레코드는 메모리 절감을 위해 embedding=[] 대신 정규화 Float32Array(normVec)에 벡터를 보관하므로 normVec 우선 사용
+  let targetNormVec: Float32Array | null = null;
+  const targetRec = localMap.get(noteId);
   if (
-    !targetVec &&
+    targetRec &&
+    ((targetRec.normVec && targetRec.normVec.length === EMBEDDING_DIM) ||
+      targetRec.embedding.length === EMBEDDING_DIM)
+  ) {
+    targetNormVec = getRecordNormVec(targetRec);
+  } else if (
     appState.currentNote?.id === noteId &&
     isCurrentEmbedding(appState.currentNote.embeddingModel, appState.currentNote.embedding)
   ) {
-    targetVec = appState.currentNote.embedding || null;
+    targetNormVec = toNormalizedFloat32(appState.currentNote.embedding);
   }
-  if (!targetVec || targetVec.length === 0) return [];
+  if (!targetNormVec || targetNormVec.length !== EMBEDDING_DIM) return [];
 
   const allNotes = appState.allNotesCache || [];
   const candidates: { note: NoteIndexItem; similarity: number }[] = [];
@@ -2854,8 +2314,12 @@ export async function findRelatedNotesByLocalVector(
     const item = allNotes[i];
     if (!item?.id || item.id === noteId || item.locked) continue;
     const rec = localMap.get(item.id);
-    if (!rec?.embedding) continue;
-    const sim = cosineSimilarity(targetVec, rec.embedding);
+    if (!rec) continue;
+    const hasValidVec =
+      (rec.normVec && rec.normVec.length === EMBEDDING_DIM) ||
+      rec.embedding.length === EMBEDDING_DIM;
+    if (!hasValidVec) continue;
+    const sim = dotProductNormalized(targetNormVec, getRecordNormVec(rec));
     if (sim >= 0.54) {
       candidates.push({ note: item, similarity: sim });
     }

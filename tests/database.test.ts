@@ -118,5 +118,22 @@ describe('database 및 imagePaths 헬퍼', () => {
     const err = new NoteConflictError({ id: 'note_1', title: '서버 최신본' }, 1700000099000);
     expect(err.name).toBe('NoteConflictError');
     expect(err.serverUpdatedMs).toBe(1700000099000);
+
+    // firestore.rules 스키마 상한(title <= 200자, tag <= 100자) 준수 검증
+    const overLimitJson = JSON.stringify({
+      notes: [
+        {
+          id: 'note_long',
+          title: '가'.repeat(350),
+          category: 'memory',
+          tags: ['태그'.repeat(80)],
+          body: '본문',
+        },
+      ],
+    });
+    const parsedLong = parseBackupNotesJson(overLimitJson);
+    expect(parsedLong[0].title.length).toBe(200);
+    expect(parsedLong[0].tags[0].length).toBe(100);
+    expect(parsedLong[0].tag?.length).toBe(100);
   });
 });
