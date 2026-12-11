@@ -26,7 +26,15 @@ import {
   verifyLockPinForNote,
   changeLockPinFlow
 } from './ui/pinModal';
-import { showAppScreen, showRootScreen, initPwaNavigation, currentScreen, registerServiceWorker } from './pwa';
+import {
+  showAppScreen,
+  showRootScreen,
+  initPwaNavigation,
+  currentScreen,
+  getActiveAppScreen,
+  LogicalNavState,
+  registerServiceWorker
+} from './pwa';
 import { NoteIndexItem } from './types';
 import {
   saveNotesToLocalDb,
@@ -37,7 +45,7 @@ import {
   removeNoteBodiesFromLocalDb,
   upsertNoteBodiesToLocalDb
 } from './services/notesCache';
-import { $, openDialog, closeDialog, renderUserBar, renderFoldersList, ensureHistoryGuard } from './ui/dom';
+import { $, openDialog, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
 import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
 import { initNoteModalModule, NoteModalApi, NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX } from './ui/noteModal';
@@ -723,6 +731,9 @@ if (homeQuickPanel) {
     }
     const item = target.closest('[data-quick-note-id]') as HTMLElement | null;
     if (item?.dataset.quickNoteId) {
+      if (searchApi.isSearchWrapOpen() || searchApi.isSearchVisibleOnHome()) {
+        searchApi.closeSearchWrap();
+      }
       listDetailApi.clearDetailHistory();
       listDetailApi.openNoteById(item.dataset.quickNoteId, 'home');
     }
@@ -1069,74 +1080,102 @@ if ('requestIdleCallback' in window) {
 }
 initPinModal();
 
-// ── PWA 뒤로가기 & 서비스 워커 등록
-initPwaNavigation((screen) => {
-  if (screen === 'ai-config-modal') {
-    searchApi.closeAiConfigModal();
-    ensureHistoryGuard();
-    return;
+// ── PWA 다단계 뒤로가기 히스토리 스택 & 서비스 워커 등록
+function computeLogicalNavState(): LogicalNavState {
+  const baseScreen = getActiveAppScreen();
+  const isSearchActive = Boolean(
+    searchApi && (searchApi.isSearchWrapOpen() || searchApi.isSearchVisibleOnHome())
+  );
+
+  if (baseScreen === 'home') {
+    return isSearchActive
+      ? { step: 1, view: 'home-search' }
+      : { step: 0, view: 'home' };
   }
-  if (screen === 'export-modal') {
-    closeDialog('export-modal');
-    ensureHistoryGuard();
-    return;
+
+  if (baseScreen === 'list') {
+    return isSearchActive
+      ? { step: 2, view: 'list-search' }
+      : { step: 1, view: 'list' };
   }
-  if (screen === 'pin-modal') {
-    closePinModalByBack();
-    ensureHistoryGuard();
-    return;
+
+  // 상세(detail) 화면: 진입 경로(홈 최근메모 / 하부메뉴 목록 / 홈 검색 / 하부메뉴 내 검색)와 위키·백링크 누적 깊이를 합산
+  const from = listDetailApi ? listDetailApi.getDetailFrom() : 'list';
+  const stackDepth = listDetailApi ? listDetailApi.getDetailHistoryDepth() : 0;
+  if (from === 'home') {
+    return { step: 1 + stackDepth, view: `detail:home:${stackDepth}` };
   }
-  if (screen === 'img-crop-modal' || screen === 'img-source-modal') {
-    noteModalApi.closeImageSubModals();
-    ensureHistoryGuard();
-    return;
+  if (from === 'search' && appState.searchReturnTarget) {
+    return { step: 3 + stackDepth, view: `detail:list-search:${stackDepth}` };
   }
-  if (screen === 'img-viewer') {
-    appState.closeImageViewer?.();
-    ensureHistoryGuard();
-    return;
-  }
-  if (screen === 'note-link-modal') {
-    noteModalApi.closeNoteLinkModal();
-    ensureHistoryGuard();
-    return;
-  }
-  if (screen === 'modal') {
-    noteModalApi.requestCloseModal(false);
-    ensureHistoryGuard();
-    return;
-  }
-  if (screen === 'del-modal') {
-    closeDialog(screen);
-    ensureHistoryGuard();
-    return;
-  }
-  if (screen === 'detail') {
-    listDetailApi.goBackFromDetail();
-    ensureHistoryGuard();
-    return;
-  }
-  if (screen === 'home') {
-    if (searchApi.isSearchVisibleOnHome() || searchApi.isSearchWrapOpen()) {
-      searchApi.exitSearchAndReturn();
-      ensureHistoryGuard();
+  return { step: 2 + stackDepth, view: `detail:${from}:${stackDepth}` };
+}
+
+function returnToHomeFromList() {
+  appState.searchReturnTarget = null;
+  appState.currentCat = null;
+  appState.currentTag = null;
+  listDetailApi.clearDetailHistory();
+  listDetailApi.stopListSubscription();
+  searchApi.resetSearchUI();
+  showAppScreen('home');
+}
+
+initPwaNavigation(
+  (screen) => {
+    if (screen === 'ai-config-modal') {
+      searchApi.closeAiConfigModal();
       return;
     }
-  }
-  if (screen === 'list') {
-    if (searchApi.isSearchVisibleOnHome() || searchApi.isSearchWrapOpen()) {
-      searchApi.exitSearchAndReturn();
-      ensureHistoryGuard();
+    if (screen === 'export-modal') {
+      closeDialog('export-modal');
       return;
     }
-    appState.searchReturnTarget = null;
-    listDetailApi.stopListSubscription();
-    searchApi.resetSearchUI();
-    showAppScreen('home');
-    ensureHistoryGuard();
-    return;
-  }
-});
+    if (screen === 'pin-modal') {
+      closePinModalByBack();
+      return;
+    }
+    if (screen === 'img-crop-modal' || screen === 'img-source-modal') {
+      noteModalApi.closeImageSubModals();
+      return;
+    }
+    if (screen === 'img-viewer') {
+      appState.closeImageViewer?.();
+      return;
+    }
+    if (screen === 'note-link-modal') {
+      noteModalApi.closeNoteLinkModal();
+      return;
+    }
+    if (screen === 'modal') {
+      noteModalApi.requestCloseModal(false);
+      return;
+    }
+    if (screen === 'del-modal') {
+      closeDialog(screen);
+      return;
+    }
+    if (screen === 'detail') {
+      return listDetailApi.goBackFromDetail();
+    }
+    if (screen === 'home') {
+      if (searchApi.isSearchVisibleOnHome() || searchApi.isSearchWrapOpen()) {
+        searchApi.exitSearchAndReturn();
+        return;
+      }
+      return;
+    }
+    if (screen === 'list') {
+      if (searchApi.isSearchVisibleOnHome() || searchApi.isSearchWrapOpen()) {
+        searchApi.exitSearchAndReturn();
+        return;
+      }
+      returnToHomeFromList();
+      return;
+    }
+  },
+  computeLogicalNavState
+);
 
 registerServiceWorker();
 
@@ -1271,6 +1310,9 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
         searchApi.openSearchWrapAndFocus('list');
       } else {
         if (screen !== 'home') {
+          appState.currentCat = null;
+          appState.currentTag = null;
+          listDetailApi.clearDetailHistory();
           listDetailApi.stopListSubscription();
           showAppScreen('home');
         }
@@ -1333,6 +1375,9 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
     } else if ((screen === 'home' || screen === 'list') && (searchApi.isSearchWrapOpen() || searchApi.isSearchVisibleOnHome())) {
       e.preventDefault();
       searchApi.exitSearchAndReturn();
+    } else if (screen === 'list' && !isTypingInInput) {
+      e.preventDefault();
+      returnToHomeFromList();
     }
   }
 });

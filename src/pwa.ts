@@ -1,6 +1,295 @@
 import { stopAllVideos } from './utils/formatter';
-import { isDialogOpen, ensureHistoryGuard } from './ui/dom';
+import { isDialogOpen } from './ui/dom';
 import { showToast } from './utils/toast';
+
+export interface LogicalNavState {
+  step: number;
+  view: string;
+}
+
+export interface MyNoteHistoryState {
+  mynoteNav: true;
+  sessionId: string;
+  step: number;
+  view: string;
+}
+
+export interface HistoryAdapter {
+  readonly state: unknown;
+  pushState(data: unknown, unused: string, url?: string | URL | null): void;
+  replaceState(data: unknown, unused: string, url?: string | URL | null): void;
+  go(delta?: number): void;
+  getHref(): string;
+}
+
+export interface NavigationControllerOptions {
+  historyAdapter: HistoryAdapter;
+  getLogicalState: () => LogicalNavState;
+  onPopNavigateBack: () => void | Promise<void>;
+  scheduleMicrotask?: (cb: () => void) => void;
+  sessionId?: string;
+}
+
+export interface NavigationHistoryController {
+  init: () => void;
+  sync: () => void;
+  handlePopState: (eventState: unknown) => void;
+  getTrackedStep: () => number;
+}
+
+/**
+ * 다단계 화면 이동(홈 ↔ 하부메뉴 ↔ 메모 상세 ↔ 검색)과 브라우저 히스토리 스택을 1:1로 동기화하는 컨트롤러.
+ *
+ * 핵심 설계 원칙:
+ * 1. 첫화면(home, step: 0)에서는 pushState를 절대 호출하지 않고 replaceState만 유지하여,
+ *    언제나 첫화면에서 뒤로가기 시 1회 입력만으로 즉시 앱이 종료되도록 보장합니다.
+ * 2. 초기 부팅이나 popstate 콜백 내부(사용자 제스처 비활성 구간)에서 pushState를 호출하지 않습니다.
+ *    (Chromium/Android PWA의 History Manipulation Intervention이 비활성 pushState가 실행된
+ *     이전 엔트리를 skippable로 마킹하여 하부메뉴 단계를 건너뛰고 앱을 즉시 종료시키는 현상을 원천 차단합니다.)
+ * 3. 사용자 탭/클릭으로 하부메뉴(step 1) → 메모 상세(step 2+)로 전진할 때 실제 단계별 pushState를 적재하고,
+ *    앱 내 '←' 버튼 등 프로그래밍 방식 복귀 시에는 마이크로태스크 배칭으로 history.go(-diff)를 수행해 깊이를 일치시킵니다.
+ */
+export function createNavigationHistoryController(
+  options: NavigationControllerOptions
+): NavigationHistoryController {
+  const {
+    historyAdapter,
+    getLogicalState,
+    onPopNavigateBack,
+    scheduleMicrotask = (cb: () => void) => {
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(cb);
+      } else {
+        Promise.resolve().then(cb);
+      }
+    },
+  } = options;
+
+  const sessionId =
+    options.sessionId || `mn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  let trackedStep = 0;
+  let isInitialized = false;
+  let isHandlingPopstate = false;
+  let pendingSilentPopCount = 0;
+  let silentPopSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+  let unwindQueued = false;
+  let pendingPostPopSync = false;
+
+  function buildHistoryState(step: number, view: string): MyNoteHistoryState {
+    return {
+      mynoteNav: true,
+      sessionId,
+      step,
+      view,
+    };
+  }
+
+  function safeReplaceState(step: number, view: string) {
+    try {
+      historyAdapter.replaceState(buildHistoryState(step, view), '', historyAdapter.getHref());
+    } catch {}
+  }
+
+  function safePushState(step: number, view: string) {
+    try {
+      historyAdapter.pushState(buildHistoryState(step, view), '', historyAdapter.getHref());
+    } catch {}
+  }
+
+  function safeGo(delta: number) {
+    if (delta === 0) return;
+    try {
+      historyAdapter.go(delta);
+    } catch {}
+  }
+
+  function armSilentPop() {
+    pendingSilentPopCount++;
+    if (silentPopSafetyTimer) clearTimeout(silentPopSafetyTimer);
+    silentPopSafetyTimer = setTimeout(() => {
+      silentPopSafetyTimer = null;
+      if (pendingSilentPopCount > 0) {
+        pendingSilentPopCount = 0;
+        if (pendingPostPopSync) {
+          pendingPostPopSync = false;
+          sync();
+        }
+      }
+    }, 300);
+  }
+
+  function reconcileAfterPopstate() {
+    const latest = getLogicalState();
+    if (latest.step < trackedStep) {
+      const diff = trackedStep - latest.step;
+      trackedStep = latest.step;
+      armSilentPop();
+      safeGo(-diff);
+      return;
+    }
+    // popstate 직후에는 사용자 제스처가 없으므로 pushState를 절대 호출하지 않고 현재 엔트리 메타데이터만 갱신
+    safeReplaceState(trackedStep, latest.view);
+  }
+
+  function init() {
+    isInitialized = true;
+    const existing = historyAdapter.state as Partial<MyNoteHistoryState> | null;
+    if (
+      existing &&
+      existing.mynoteNav === true &&
+      typeof existing.step === 'number' &&
+      existing.step > 0
+    ) {
+      // 하위 화면에서 새로고침되어 홈(step: 0)으로 부팅된 경우 이전 세션의 잔여 히스토리 깊이를 바닥(0)으로 되감기
+      const staleSteps = existing.step;
+      trackedStep = 0;
+      armSilentPop();
+      safeGo(-staleSteps);
+      return;
+    }
+    trackedStep = 0;
+    const initial = getLogicalState();
+    safeReplaceState(0, initial.view);
+    if (initial.step > 0) {
+      sync();
+    }
+  }
+
+  function sync() {
+    if (!isInitialized) return;
+
+    if (isHandlingPopstate) {
+      return;
+    }
+
+    if (pendingSilentPopCount > 0) {
+      pendingPostPopSync = true;
+      return;
+    }
+
+    const target = getLogicalState();
+
+    if (target.step > trackedStep) {
+      while (trackedStep < target.step) {
+        trackedStep++;
+        safePushState(trackedStep, target.view);
+      }
+      return;
+    }
+
+    if (target.step === trackedStep) {
+      safeReplaceState(trackedStep, target.view);
+      return;
+    }
+
+    // target.step < trackedStep: 앱 내 '←' 버튼, 검색 닫기, 태그 이동 등 프로그래밍 방식 상위 화면 복귀
+    // 동일 이벤트 틱 내 연속 상태 변경(예: 검색 닫기 직후 목록 열기)으로 인한 불필요한 go(-1) 충돌을 막기 위해 마이크로태스크로 배칭
+    if (!unwindQueued) {
+      unwindQueued = true;
+      scheduleMicrotask(() => {
+        unwindQueued = false;
+        if (!isInitialized || isHandlingPopstate) return;
+        if (pendingSilentPopCount > 0) {
+          pendingPostPopSync = true;
+          return;
+        }
+        const latest = getLogicalState();
+        if (latest.step < trackedStep) {
+          const diff = trackedStep - latest.step;
+          trackedStep = latest.step;
+          armSilentPop();
+          safeGo(-diff);
+        } else if (latest.step > trackedStep) {
+          sync();
+        } else {
+          safeReplaceState(trackedStep, latest.view);
+        }
+      });
+    }
+  }
+
+  function handlePopState(eventState: unknown) {
+    if (!isInitialized) return;
+
+    if (pendingSilentPopCount > 0) {
+      pendingSilentPopCount--;
+      if (pendingSilentPopCount === 0 && silentPopSafetyTimer) {
+        clearTimeout(silentPopSafetyTimer);
+        silentPopSafetyTimer = null;
+      }
+      const latest = getLogicalState();
+      safeReplaceState(trackedStep, latest.view);
+      if (pendingSilentPopCount === 0 && pendingPostPopSync) {
+        pendingPostPopSync = false;
+        sync();
+      }
+      return;
+    }
+
+    const st = eventState as Partial<MyNoteHistoryState> | null;
+    if (st && st.mynoteNav === true && st.sessionId === sessionId && typeof st.step === 'number') {
+      if (st.step > trackedStep) {
+        // 브라우저 '앞으로가기(Forward)' 입력 시 현재 UI 화면 깊이와 어긋나지 않도록 즉시 되돌림
+        const diff = st.step - trackedStep;
+        armSilentPop();
+        safeGo(-diff);
+        return;
+      }
+      trackedStep = Math.max(0, st.step);
+    } else {
+      trackedStep = Math.max(0, trackedStep - 1);
+    }
+
+    isHandlingPopstate = true;
+    let isAsync = false;
+    try {
+      const res = onPopNavigateBack();
+      if (res && typeof (res as Promise<void>).then === 'function') {
+        isAsync = true;
+        (res as Promise<void>)
+          .catch(() => {})
+          .finally(() => {
+            isHandlingPopstate = false;
+            reconcileAfterPopstate();
+          });
+      }
+    } finally {
+      if (!isAsync) {
+        isHandlingPopstate = false;
+        reconcileAfterPopstate();
+      }
+    }
+  }
+
+  return {
+    init,
+    sync,
+    handlePopState,
+    getTrackedStep: () => trackedStep,
+  };
+}
+
+let activeAppScreenName: string | null = null;
+let navHistoryController: NavigationHistoryController | null = null;
+
+/**
+ * View Transition 비동기 캡처 중에도 지연 없이 현재 활성 기본 화면('home' | 'list' | 'detail')을 반환합니다.
+ */
+export function getActiveAppScreen(): string {
+  if (
+    activeAppScreenName &&
+    typeof document !== 'undefined' &&
+    document.getElementById('screen-' + activeAppScreenName)
+  ) {
+    return activeAppScreenName;
+  }
+  if (typeof document !== 'undefined') {
+    const active = document.querySelector('.screen.active');
+    if (active) return active.id.replace('screen-', '');
+  }
+  return 'home';
+}
 
 export function currentScreen(): string {
   if (isDialogOpen('pin-modal')) return 'pin-modal';
@@ -12,8 +301,11 @@ export function currentScreen(): string {
   if (isDialogOpen('note-link-modal')) return 'note-link-modal';
   if (isDialogOpen('note-modal')) return 'modal';
   if (isDialogOpen('del-modal')) return 'del-modal';
-  const active = document.querySelector('.screen.active');
-  return active ? active.id.replace('screen-', '') : 'home';
+  return getActiveAppScreen();
+}
+
+export function syncNavigationHistory() {
+  navHistoryController?.sync();
 }
 
 type ActiveViewTransition = {
@@ -23,9 +315,11 @@ type ActiveViewTransition = {
 let activeViewTransition: ActiveViewTransition | null = null;
 
 export function showAppScreen(name: string, options?: { preserveScroll?: boolean }) {
-  if (name !== 'home') {
-    ensureHistoryGuard();
-  }
+  const prevName = getActiveAppScreen();
+  activeAppScreenName = name;
+  // View Transition 비동기 콜백 대기 전, 사용자 클릭 이벤트 컨텍스트 안에서 즉시 히스토리 스택을 동기화
+  syncNavigationHistory();
+
   if (name !== 'detail') {
     stopAllVideos();
     // 상세 화면 이탈 시 숨겨진 고해상도 이미지 DOM의 디코딩 비트맵 메모리를 즉시 반환
@@ -50,8 +344,6 @@ export function showAppScreen(name: string, options?: { preserveScroll?: boolean
     activeViewTransition = null;
   }
 
-  const active = document.querySelector('.screen.active');
-  const prevName = active ? active.id.replace('screen-', '') : '';
   const prefersReducedMotion =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -90,14 +382,48 @@ export function showRootScreen(name: string) {
   });
 }
 
-// PWA의 뒤로가기 동작 및 팝스테이트 리스너 초기화
-export function initPwaNavigation(onNavigateBack: (screen: string) => void) {
-  window.addEventListener('popstate', () => {
-    const screen = currentScreen();
-    onNavigateBack(screen);
+// PWA의 다단계 뒤로가기 히스토리 스택 및 popstate 리스너 초기화
+export function initPwaNavigation(
+  onNavigateBack: (screen: string) => void | Promise<void>,
+  getLogicalState?: () => LogicalNavState
+) {
+  if (typeof window === 'undefined' || typeof history === 'undefined') return;
+
+  navHistoryController = createNavigationHistoryController({
+    historyAdapter: {
+      get state() {
+        return history.state;
+      },
+      pushState(data, unused, url) {
+        history.pushState(data, unused, url);
+      },
+      replaceState(data, unused, url) {
+        history.replaceState(data, unused, url);
+      },
+      go(delta) {
+        history.go(delta);
+      },
+      getHref() {
+        return location.href;
+      },
+    },
+    getLogicalState:
+      getLogicalState ||
+      (() => {
+        const scr = getActiveAppScreen();
+        return { step: scr === 'home' ? 0 : 1, view: scr };
+      }),
+    onPopNavigateBack: () => {
+      const screen = currentScreen();
+      return onNavigateBack(screen);
+    },
   });
-  // 초기 히스토리 가드 엔트리 생성
-  ensureHistoryGuard();
+
+  window.addEventListener('popstate', (e: PopStateEvent) => {
+    navHistoryController?.handlePopState(e.state);
+  });
+
+  navHistoryController.init();
 }
 
 // 프로덕션 환경에서 오프라인 앱 셸 캐싱 및 새 배포 감지·청크 자동 복구를 위한 서비스 워커 등록

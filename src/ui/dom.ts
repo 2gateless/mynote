@@ -10,27 +10,12 @@ export function setDisplay(id: string, value: string) {
 }
 
 /**
- * PWA / 모바일 브라우저에서 하위 화면이나 모달 진입 시 뒤로가기 히스토리 가드 엔트리가 소진되어 있으면 보충합니다.
- * 이미 가드 상태(history.state.mynoteGuard === true)인 경우 중복 pushState를 수행하지 않습니다.
- */
-export function ensureHistoryGuard() {
-  if (typeof history === 'undefined' || typeof location === 'undefined') return;
-  try {
-    const st = history.state as { mynoteGuard?: boolean } | null;
-    if (!st || !st.mynoteGuard) {
-      history.pushState({ mynoteGuard: true }, '', location.href);
-    }
-  } catch {}
-}
-
-/**
  * 네이티브 <dialog>를 Top Layer(showModal)로 안전하게 여는 헬퍼.
  * 구형 환경에서는 open 속성으로 폴백합니다.
  */
 export function openDialog(idOrEl: string | HTMLElement | null) {
   const el = typeof idOrEl === 'string' ? $(idOrEl) : idOrEl;
   if (!el) return;
-  ensureHistoryGuard();
   if (typeof HTMLDialogElement !== 'undefined' && el instanceof HTMLDialogElement) {
     if (!el.open) {
       if (typeof el.showModal === 'function') {

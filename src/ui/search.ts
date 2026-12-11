@@ -12,9 +12,9 @@ import {
 } from '../utils/formatter';
 import { getCachedPlainBodyLower } from '../services/notesCache';
 import { showToast } from '../utils/toast';
-import { currentScreen, showAppScreen } from '../pwa';
+import { currentScreen, showAppScreen, syncNavigationHistory } from '../pwa';
 import { NoteIndexItem } from '../types';
-import { $, openDialog, closeDialog, ensureHistoryGuard } from './dom';
+import { $, openDialog, closeDialog } from './dom';
 import { requestVerifiedPin } from './pinModal';
 
 export interface SearchModuleDeps {
@@ -993,11 +993,11 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       deps.ensureAllNotesCache();
       const isHidden = searchWrap.style.display === 'none';
       if (isHidden) {
-        ensureHistoryGuard();
         appState.searchReturnTarget = null;
         mountSearchPanelTo('home');
         syncSearchInputPlaceholder();
         searchWrap.style.display = 'block';
+        syncNavigationHistory();
         renderRecentSearchBar(true);
         deps.warmFullBodySearchCache?.();
         searchInput?.focus();
@@ -1451,13 +1451,13 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     ),
     isSearchWrapOpen: () => Boolean(searchWrap && searchWrap.style.display !== 'none'),
     openSearchWrapAndFocus: (mode: 'home' | 'list' = 'home') => {
-      ensureHistoryGuard();
       deps.ensureSearchIndexReady();
       deps.ensureAllNotesCache();
       deps.warmFullBodySearchCache?.();
       mountSearchPanelTo(mode);
       syncSearchInputPlaceholder();
       if (searchWrap) searchWrap.style.display = 'block';
+      syncNavigationHistory();
       renderRecentSearchBar(true);
       const listSearchBtn = $('btn-list-search');
       if (listSearchBtn) listSearchBtn.classList.toggle('active', mode === 'list');
@@ -1473,6 +1473,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       deps.releaseSearchMemoryCaches?.();
       syncSearchInputPlaceholder();
       mountSearchPanelTo('home');
+      syncNavigationHistory();
     },
     exitSearchAndReturn,
     shouldSyncSearchOnCacheUpdate: () => {

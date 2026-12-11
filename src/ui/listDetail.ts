@@ -25,7 +25,7 @@ import {
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
 import { verifyLockPinForNote } from './pinModal';
-import { currentScreen, showAppScreen } from '../pwa';
+import { currentScreen, showAppScreen, syncNavigationHistory } from '../pwa';
 import { Note, NoteIndexItem } from '../types';
 import { $, tagChipHtml, handleTagLink, openDialog, closeDialog, yieldToMain } from './dom';
 
@@ -67,6 +67,7 @@ export interface ListDetailApi {
   clearPendingListCat: () => void;
   getDetailFrom: () => string;
   setDetailFrom: (from: string) => void;
+  getDetailHistoryDepth: () => number;
   clearDetailHistory: () => void;
   setSavedSearchScrollY: (y: number) => void;
   getSavedSearchScrollY: () => number;
@@ -399,6 +400,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   function openList(catId: string, tag: string | null = null) {
     const cat = CATEGORIES[catId];
     if (!cat) return;
+    detailRenderToken++;
+    inFlightNoteId = null;
+    detailHistoryStack = [];
     deps.closeSearchWrapIfOpen?.();
     savedListScrollY = 0;
     appState.currentCat = catId;
@@ -784,7 +788,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   function goBackToList() {
     if (appState.currentCat && listCatId !== appState.currentCat) {
       openList(appState.currentCat, null);
-    } else {
+    } else if (appState.currentCat) {
       const targetScrollY = savedListScrollY;
       showAppScreen('list', { preserveScroll: true });
       window.scrollTo(0, targetScrollY);
@@ -793,6 +797,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           window.scrollTo(0, targetScrollY);
         }
       });
+    } else {
+      appState.currentTag = null;
+      showAppScreen('home');
     }
   }
 
@@ -800,15 +807,23 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (detailHistoryStack.length > 0) {
       const prev = detailHistoryStack.pop()!;
       await openNoteById(prev.noteId, prev.from);
+      syncNavigationHistory();
       return;
     }
+    // 상세 화면 이탈 시 지연 도착한 비동기 getSingleNote가 화면을 덮어쓰지 않도록 렌더 토큰 무효화
+    detailRenderToken++;
+    inFlightNoteId = null;
     if (detailFrom === 'home') {
+      appState.currentCat = null;
+      appState.currentTag = null;
       showAppScreen('home');
       return;
     }
     if (detailFrom === 'search') {
       if (deps.restoreSearchScreenIfHasContent()) return;
       deps.resetSearchUI();
+      appState.currentCat = null;
+      appState.currentTag = null;
       showAppScreen('home');
     } else {
       goBackToList();
@@ -875,8 +890,13 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const listBack = $('list-back');
   if (listBack) {
     listBack.onclick = () => {
+      detailRenderToken++;
+      inFlightNoteId = null;
+      detailHistoryStack = [];
       deps.closeSearchWrapIfOpen?.();
       appState.searchReturnTarget = null;
+      appState.currentCat = null;
+      appState.currentTag = null;
       stopListSubscription();
       showAppScreen('home');
     };
@@ -1350,6 +1370,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     clearPendingListCat: () => { pendingListCat = null; },
     getDetailFrom: () => detailFrom,
     setDetailFrom: (from) => { detailFrom = from; },
+    getDetailHistoryDepth: () => detailHistoryStack.length,
     clearDetailHistory: () => { detailHistoryStack = []; },
     setSavedSearchScrollY: (y) => { savedSearchScrollY = y; },
     getSavedSearchScrollY: () => savedSearchScrollY,
@@ -1358,12 +1379,21 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     protectLockedDetailOnBackground: () => {
       if (currentScreen() === 'detail' && appState.currentNote?.locked) {
         detailRenderToken++;
+        inFlightNoteId = null;
         appState.currentNote = null;
         isCurrentNotePartial = false;
         detailHistoryStack = [];
         const detailEl = $('detail-content');
         if (detailEl) detailEl.innerHTML = '';
-        showAppScreen(appState.currentCat ? 'list' : 'home');
+        if (detailFrom === 'home' || !appState.currentCat) {
+          appState.currentCat = null;
+          appState.currentTag = null;
+          showAppScreen('home');
+        } else if (detailFrom === 'search' && deps.restoreSearchScreenIfHasContent()) {
+          // 검색 결과 화면으로 복귀 완료
+        } else {
+          goBackToList();
+        }
       }
     },
     flushPendingDeleteImmediate: commitPendingDeleteNow,

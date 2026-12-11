@@ -45,6 +45,9 @@
 ### 5. 🌐 Modern Web 표준(`dialog`, `Popover`, `View Transitions`, A11y) & 하이브리드 AI 검색
 - **네이티브 Top Layer & 렌더링 최적화**:
   - 모든 모달과 뷰어에 네이티브 `<dialog>`(`showModal()`), 토스트·컨텍스트 메뉴에 **Popover API**, 화면 전환에 `document.startViewTransition()`, 대량 목록에 `content-visibility: auto`, 긴 작업에 `scheduler.yield()`(`yieldToMain`)를 적용했습니다.
+- **PWA 다단계 뒤로가기 히스토리 스택 & 첫화면 단독 종료 보장 (`pwa.ts`)**:
+  - 메모 상세(`detail`) → 소속 하부메뉴(`list`, 예: `🔬 과학`) → 초기 첫화면(`home`)으로 단계별 복귀하고 **언제나 초기 첫화면(`home`)에서 뒤로가기 할 때만 앱이 종료**되도록 `createNavigationHistoryController`로 실제 탐색 깊이와 브라우저 히스토리를 1:1 동기화합니다.
+  - 모바일(Android/Chromium PWA)의 History Manipulation Intervention으로 인한 하부메뉴 건너뛰기(조기 종료)를 막기 위해 초기 부팅 및 `popstate` 내부의 비활성 `history.pushState`를 배제하고, 사용자 탭 전진 시에만 단계별 엔트리를 적재하며 앱 내 `←` 버튼 복귀 시 마이크로태스크 배칭 `history.go(-diff)`로 깊이를 일치시킵니다.
 - **실시간 한글 IME 초성·연음 `[[메모링크]]` 검색**:
   - 모바일 키보드 가시 영역(`visualViewport`) 상단 고정 모달에서 엔터 없이 한글 조합·초성(`ㅇㅈㅇㅎ`)·연음 중간 단계(`양ㅈ`)까지 0ms로 매칭하여 위키 링크를 삽입합니다.
 - **실시간 한국어 어근·초성 검색 & 하이브리드 AI 의미 검색**:
@@ -75,7 +78,7 @@
 
 ## ⚠️ 모바일 메모리 관리 및 에디터 안정성 필수 수칙 (향후 개선 작업 시 필독)
 
-모바일(PWA/WebView) 환경에서 대량 메모 사용 시 **RAM 폭주로 인한 GC 프리징, 키보드 입력 지연, 편집 화면 스크롤 먹통·커서 초기화**가 재발하지 않도록, 향후 기능 추가·리팩토링 시 아래 6가지 원칙을 **예외 없이 준수**해야 합니다.
+모바일(PWA/WebView) 환경에서 대량 메모 사용 시 **RAM 폭주로 인한 GC 프리징, 키보드 입력 지연, 편집 화면 스크롤 먹통·커서 초기화, 뒤로가기 조기 종료**가 재발하지 않도록, 향후 기능 추가·리팩토링 시 아래 7가지 원칙을 **예외 없이 준수**해야 합니다.
 
 1. **전체 본문·임베딩 벡터의 상시(Permanent) RAM 적재 절대 금지**
    - 상시 메모리(`appState.allNotesCache`)에는 경량 인덱스 메타데이터(제목·카테고리·태그·키워드·200자 `snippet`·`links`)만 유지합니다.
@@ -94,6 +97,9 @@
 6. **커서 삽입 상태 머신(`bodyInsertState.ts`) 및 이미지 비트맵·스냅샷 즉시 해제 준수**
    - 비활성 창 클릭 복귀·외부 파일 피커·비동기 업로드 경유 시 커서 위치 계산은 임의 전역 변수 대신 `BodyInsertController`(`bodyInsertState.ts`)와 선삽입 플레이스홀더 치환 규약을 따르며, `tests/noteModalCursor.test.ts` 회귀 테스트를 항상 통과해야 합니다.
    - 모바일 파일 피커(`input[type="file"]`)의 `File` 객체는 비동기 모달을 열기 전에 `snapshotImageInputToBlob()`(`imageFileReader.ts`)으로 즉시 바이트 스냅샷을 확보하고, 크롭·압축용 `HTMLCanvasElement` / `ImageBitmap` / Object URL은 사용 직후 크기를 `0×0`으로 리셋 및 `revokeObjectURL`로 즉시 해제하세요.
+7. **초기 부팅 및 `popstate` 내부의 비활성 `history.pushState` 절대 금지 (`pwa.ts`)**
+   - Chromium / Android PWA는 사용자 제스처 없이(`popstate` 콜백이나 초기 로드 시) `history.pushState`를 호출한 히스토리 엔트리를 `skippable`로 마킹하여 다음 뒤로가기 시 하부메뉴를 건너뛰고 앱을 즉시 종료시킵니다.
+   - 첫화면(`home`)은 항상 `step: 0`(`replaceState`) 바닥 상태를 유지하고, 모든 화면·검색 깊이 동기화는 `createNavigationHistoryController`(`pwa.ts`)를 통해서만 수행하며 `tests/pwaNavigation.test.ts` 회귀 테스트를 항상 통과해야 합니다.
 
 ---
 
@@ -151,21 +157,26 @@ mynote/
 │   └── sw.js                   # 오프라인 앱 셸 및 정적 에셋 캐싱 서비스 워커
 ├── vite.config.js              # Vite 빌드 설정 및 벤더 청크 분할 (firebase, katex, markdown)
 ├── src/
-│   ├── main.ts                 # 앱 부트스트랩, 홈 최근 메모 패널, 로컬 백업 내보내기, 전역 단축키
-│   ├── pwa.ts                  # View Transitions 화면 전환, 다이얼로그 상태 판별, 서비스 워커 등록
+│   ├── main.ts                 # 앱 부트스트랩, 논리 네비게이션 깊이 계산, 홈 최근 메모 패널, 로컬 백업, 전역 단축키
+│   ├── pwa.ts                  # 다단계 뒤로가기 히스토리 스택 컨트롤러, View Transitions 전환, 서비스 워커 등록
 │   ├── state.ts                # 전역 상태 관리 (현재 메모, 사용자, 검색/목록 캐시 등)
 │   ├── style.css               # 디자인 시스템, Top Layer 애니메이션, 크롭/뷰어·반응형·접근성 스타일시트
 │   ├── services/
 │   │   ├── firebase.ts         # Firebase 앱, Auth, Firestore 오프라인 영구 캐시(persistentLocalCache)
 │   │   ├── notesCache.ts       # IndexedDB 기반 메모 인덱스 및 온디맨드 본문(note_bodies) 캐시 레이어
 │   │   ├── ai.ts               # Gemini 임베딩, 하이브리드 검색, RAG 스트리밍, AI 태그/키워드 추천 & OCR
+│   │   ├── aiConfig.ts         # Gemini API 키·프록시 설정 및 AES-GCM 클라우드 암호화 동기화
+│   │   ├── aiScoring.ts        # 벡터 코사인 유사도 및 Okapi BM25 하이브리드 랭킹 계산
 │   │   ├── auth.ts             # Google OAuth 인증 및 허용 계정 검증
 │   │   └── database.ts         # Firestore 트랜잭션 CRUD, 오버플로우 샤딩 및 레거시 태그 자동 마이그레이션
 │   ├── ui/
 │   │   ├── dom.ts              # 네이티브 <dialog> 헬퍼, scheduler.yield 래퍼, 스크롤 보존 커서 삽입
 │   │   ├── bodyInsertState.ts  # 본문 커서 추적 및 비동기 이미지 플레이스홀더 치환 순수 상태 머신
+│   │   ├── caretScroll.ts      # 에디터 커서 위치 가시성 및 모바일 소프트 키보드 스크롤 보정
 │   │   ├── listDetail.ts       # 카테고리 목록, 상세 뷰(인터랙티브 체크리스트/백링크/하이브리드 복사/삭제 Undo)
-│   │   ├── noteModal.ts        # 메모 작성·수정, 빠른 서식 바, AI 추천/OCR, 한글 메모링크, Caret 정밀 스크롤
+│   │   ├── noteDraft.ts        # 새 메모·편집 메모 비파괴 로컬 임시저장(Draft) 컨트롤러
+│   │   ├── noteModal.ts        # 메모 작성·수정, 빠른 서식 바, AI 추천/OCR, 한글 메모링크
+│   │   ├── voiceInput.ts       # Web Speech API 기반 연속 음성 입력 컨트롤러
 │   │   ├── imageCropModal.ts   # 카메라/문서 사진 자동 트림, 8방향 자유 자르기, 선명화, 90° 회전, OCR 연동
 │   │   ├── imageViewer.ts      # 멀티터치/명시적 줌, 드래그 팬, 모바일 안전 이미지 복사·저장·공유 뷰어
 │   │   ├── search.ts           # 실시간 키워드 검색, 폴더 내 검색, 하이브리드 검색 & 온디맨드 RAG UI
@@ -184,6 +195,8 @@ mynote/
 │   ├── formatter.test.ts       # 마크다운·체크리스트·위키 링크·한글 초성 매칭 테스트
 │   ├── imageFileReader.test.ts # 모바일 파일 스냅샷 및 NotReadableError 다단계 폴백 복구 테스트
 │   ├── imageViewer.test.ts     # 이미지 뷰어 터치/줌 제스처 및 상태 테스트
-│   └── noteModalCursor.test.ts # 에디터 커서 위치 보존 및 비동기 이미지 삽입 상태 머신 테스트
+│   ├── noteModalCursor.test.ts # 에디터 커서 위치 보존 및 비동기 이미지 삽입 상태 머신 테스트
+│   ├── pinModal.test.ts        # PIN 잠금 만료 동기화 및 허용 이메일 정규화 테스트
+│   └── pwaNavigation.test.ts   # 다단계 뒤로가기 히스토리 스택·Chromium 스킵 방지·첫화면 종료 회귀 테스트
 └── backups/                    # 서버 서비스 계정 기반 로컬 백업 전용 스크립트 (npx tsx backup.ts)
 ```
