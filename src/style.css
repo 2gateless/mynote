@@ -1145,9 +1145,19 @@
     box-shadow: 0 -8px 40px rgba(90,144,176,0.2);
     animation: slideUp 0.22s ease;
   }
+  /* 메모 추가·수정 모달은 더 넓은 작성·편집 공간을 제공 */
   #note-modal .modal {
-    padding: 20px 20px 0;
+    max-width: 760px;
+    max-height: 97vh;
+    max-height: 97dvh;
+    padding: 16px 18px 0;
     touch-action: pan-y;
+  }
+  #note-modal .modal-handle {
+    margin-bottom: 10px;
+  }
+  #note-modal h2 {
+    margin-bottom: 12px;
   }
   #note-modal .form-group {
     margin-bottom: 12px;
@@ -1184,7 +1194,7 @@
     font-size: 15px; color: var(--text); outline: none; transition: border-color 0.2s; font-family: inherit;
   }
   .form-input:focus, .form-textarea:focus { border-color: var(--sky-dark); background: white; }
-  .form-textarea { min-height: clamp(190px, 38dvh, 360px); resize: vertical; touch-action: pan-y; }
+  .form-textarea { min-height: clamp(240px, 48dvh, 480px); line-height: 1.55; resize: vertical; touch-action: pan-y; }
   .form-label-row {
     display: flex; align-items: center; justify-content: space-between;
     gap: 8px; margin-bottom: 7px;
@@ -1882,6 +1892,15 @@
     .modal, .del-modal, .pin-modal-box {
       border-radius: 24px; margin: auto; max-height: 85vh;
       animation: fadeIn 0.2s ease;
+    }
+    #note-modal .modal {
+      max-width: 760px;
+      max-height: 92vh;
+      max-height: 92dvh;
+      padding: 22px 24px 0;
+    }
+    #note-modal .form-textarea {
+      min-height: clamp(340px, 52dvh, 560px);
     }
     dialog#note-link-modal {
       align-items: flex-start;
