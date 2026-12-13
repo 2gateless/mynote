@@ -17,9 +17,14 @@ import {
   getNoteCategories,
   getNoteTags,
   getSingleNote,
-  batchUpdateNoteIndexEmbeddingMeta
+  batchUpdateNoteIndexEmbeddingMeta,
+  syncMissingNoteBodiesForSearch
 } from './database';
-import { getCachedPlainBodyLower } from './notesCache';
+import {
+  getCachedPlainBodyLower,
+  hydrateNoteBodiesFromLocalDb,
+  upsertNoteBodiesToLocalDb
+} from './notesCache';
 import { yieldToMain } from '../ui/dom';
 import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
 import { Note, NoteIndexItem } from '../types';
@@ -53,7 +58,11 @@ import {
   computeTimeDecayBonus,
   computeProximityRerankBonus,
   buildRagBodyExcerpt,
-  parseSuggestedMetaJson
+  parseSuggestedMetaJson,
+  isBroadSynthesisQuery,
+  buildContextualSearchQuery,
+  extractTemporalFilterHint,
+  TemporalFilterHint
 } from './aiScoring';
 
 export {
@@ -75,8 +84,12 @@ export {
   splitTextIntoSearchChunks,
   computeTimeDecayBonus,
   computeProximityRerankBonus,
-  parseSuggestedMetaJson
+  parseSuggestedMetaJson,
+  isBroadSynthesisQuery,
+  buildContextualSearchQuery,
+  extractTemporalFilterHint
 };
+export type { TemporalFilterHint };
 
 // ─────────────────────────────────────────────
 // 상수 및 스토리지 키 정의
@@ -728,8 +741,17 @@ export function removeVectorNoteCache(noteId: string) {
   deleteVectorFromIdb(noteId).catch(() => {});
 }
 
-// AI 검색 미사용 시 힙 메모리를 자동 반납하기 위한 유휴 해제 타이머 (2분)
-const VECTOR_EVICT_MS = 120_000;
+// AI 검색·챗봇 미사용 시 힙 메모리를 자동 반납하기 위한 적응형 유휴 해제 타이머 (모바일/저사양 45초, 데스크톱 90초)
+function getAdaptiveVectorEvictMs(): number {
+  if (typeof navigator !== 'undefined') {
+    const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    if (typeof devMem === 'number' && devMem <= 4) return 45_000;
+  }
+  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+    return 45_000;
+  }
+  return 90_000;
+}
 let vectorEvictTimer: ReturnType<typeof setTimeout> | null = null;
 
 function scheduleVectorMemoryEviction() {
@@ -737,7 +759,7 @@ function scheduleVectorMemoryEviction() {
   vectorEvictTimer = setTimeout(() => {
     vectorEvictTimer = null;
     releaseVectorMemoryCache();
-  }, VECTOR_EVICT_MS);
+  }, getAdaptiveVectorEvictMs());
 }
 
 /**
@@ -939,69 +961,128 @@ export interface SemanticSearchOptions {
   skipHydration?: boolean;
   categoryId?: string | null;
   signal?: AbortSignal;
+  broadMode?: boolean;
+  boostNoteIds?: Set<string>;
+  temporalHint?: TemporalFilterHint | null;
+  hydrateLimit?: number;
 }
 
 /**
- * 상위 일치 메모들 중 아직 로컬 캐시에 전체 본문이 없는 긴 메모만 단건 조회해 채워 넣습니다.
- * (검색 결과 카드 선(先) 렌더링 후 AI 종합 추론 직전에만 호출하여 체감 속도를 최적화합니다.)
+ * 상위 일치 메모들 중 아직 로컬 캐시에 전체 본문이 없는 긴 메모만 선별 조회해 채워 넣습니다.
+ * - 다수(4건 이상) 미스 시 Firestore 배치(`in` 쿼리)로 단일 RTT에 조회하고 로컬 본문 캐시에도 영속화합니다.
  */
 export async function hydrateTopSearchResults(
   topResults: SemanticSearchResult[],
   signal?: AbortSignal,
-  timeoutMs = 500
+  timeoutMs = 500,
+  maxHydrateCount = 4
 ): Promise<void> {
   throwIfAborted(signal);
   if (topResults.length === 0) return;
 
+  const sliceTargets = topResults.slice(0, Math.max(1, maxHydrateCount));
   const vectorMap = memoryVectorMap || (await ensureLocalVectorsSynced(true));
   throwIfAborted(signal);
 
   const updatedForIdb: LocalVectorRecord[] = [];
-  const hydrateAllPromise = Promise.all(
-    topResults.slice(0, 4).map(async (resItem) => {
-      if (signal?.aborted) return;
-      const n = resItem.note;
-      if (!n.id || n.locked) return;
-      const cachedRagBody = ragTopBodyCache.get(n.id);
-      if (cachedRagBody !== undefined) {
-        n.body = cachedRagBody;
-        return;
-      }
-      // 인덱스 스니펫이 200자 미만이면 잘린 부분이 없으므로 Firestore 조회 불필요
-      if ((n.body || '').length < 200) {
-        if (n.body) rememberRagTopBody(n.id, n.body);
-        return;
-      }
-      // 상위 매칭된 긴 메모만 단건 조회 (getSingleNote는 Firestore persistentLocalCache도 활용)
+  const uid = appState.currentUser?.uid || '';
+  const needFetchItems: SemanticSearchResult[] = [];
+
+  for (const resItem of sliceTargets) {
+    const n = resItem.note;
+    if (!n.id || n.locked) continue;
+    const cachedRagBody = ragTopBodyCache.get(n.id);
+    if (cachedRagBody !== undefined) {
+      n.body = cachedRagBody;
+      continue;
+    }
+    // 인덱스 스니펫이 200자 미만이면 잘린 부분이 없으므로 Firestore 조회 불필요
+    if ((n.body || '').length < 200) {
+      if (n.body) rememberRagTopBody(n.id, n.body);
+      continue;
+    }
+    needFetchItems.push(resItem);
+  }
+
+  const applyFetchedNote = (targetNote: Note, fullNote: Partial<Note> & { id: string }) => {
+    if (typeof fullNote.body !== 'string') return;
+    if (fullNote.locked) {
+      targetNote.locked = true;
+      targetNote.body = '';
+      ragTopBodyCache.delete(targetNote.id!);
+      return;
+    }
+    targetNote.body = fullNote.body;
+    rememberRagTopBody(targetNote.id!, fullNote.body);
+    if (!vectorMap.has(targetNote.id!) && isCurrentEmbedding(fullNote.embeddingModel, fullNote.embedding)) {
+      const newRec: LocalVectorRecord = {
+        id: targetNote.id!,
+        uid: fullNote.uid || uid,
+        embedding: fullNote.embedding,
+        embeddingUpdatedMs: toMillis(fullNote.embeddingUpdatedAt) || Date.now(),
+        model: EMBEDDING_VERSION,
+      };
+      updatedForIdb.push(newRec);
+      setInMemoryVectorRecord(vectorMap, newRec);
+    }
+  };
+
+  const hydrateAllPromise = (async () => {
+    if (needFetchItems.length === 0 || signal?.aborted) return;
+
+    // 4건 이상이고 로그인 UID가 있으면 단일 배치 쿼리로 RTT 최소화, 실패 시 단건 폴백
+    if (needFetchItems.length >= 4 && uid) {
       try {
-        const fullNote = await getSingleNote(n.id);
-        if (signal?.aborted) return;
-        if (fullNote && typeof fullNote.body === 'string') {
-          if (fullNote.locked) {
-            n.locked = true;
-            n.body = '';
-            ragTopBodyCache.delete(n.id);
-            return;
-          }
-          n.body = fullNote.body;
-          rememberRagTopBody(n.id, fullNote.body);
-          if (!vectorMap.has(n.id) && isCurrentEmbedding(fullNote.embeddingModel, fullNote.embedding)) {
-            const newRec: LocalVectorRecord = {
-              id: n.id,
-              uid: fullNote.uid || appState.currentUser?.uid || '',
-              embedding: fullNote.embedding,
-              embeddingUpdatedMs: toMillis(fullNote.embeddingUpdatedAt) || Date.now(),
-              model: EMBEDDING_VERSION,
-            };
-            updatedForIdb.push(newRec);
-            setInMemoryVectorRecord(vectorMap, newRec);
-          }
+        const idToTarget = new Map<string, Note>();
+        for (const item of needFetchItems) {
+          if (item.note.id) idToTarget.set(item.note.id, item.note);
         }
-      } catch (e) {
-        console.warn(`상위 메모 본문 단건 조회 실패 (${n.id}):`, e);
+        const ids = Array.from(idToTarget.keys()).slice(0, 30);
+        const qDocs = query(
+          collection(db, 'notes'),
+          where('uid', '==', uid),
+          where(documentId(), 'in', ids)
+        );
+        const snap = await getDocs(qDocs);
+        if (signal?.aborted) return;
+        const bodyCacheUpdates: Array<{ id: string; body: string; locked: boolean; updatedMs: number }> = [];
+        snap.docs.forEach(d => {
+          const target = idToTarget.get(d.id);
+          const data = d.data() as Partial<Note>;
+          if (target) {
+            applyFetchedNote(target, { id: d.id, ...data });
+          }
+          bodyCacheUpdates.push({
+            id: d.id,
+            body: typeof data.body === 'string' ? data.body : '',
+            locked: !!data.locked,
+            updatedMs: toMillis(data.updatedAt) || toMillis(data.createdAt) || Date.now(),
+          });
+        });
+        if (bodyCacheUpdates.length > 0) {
+          upsertNoteBodiesToLocalDb(uid, bodyCacheUpdates).catch(() => {});
+        }
+        return;
+      } catch {
+        // 배치 조회 실패 시 아래 단건 getSingleNote로 안전하게 폴백
       }
-    })
-  );
+    }
+
+    await Promise.all(
+      needFetchItems.map(async (resItem) => {
+        if (signal?.aborted) return;
+        const n = resItem.note;
+        if (!n.id) return;
+        try {
+          const fullNote = await getSingleNote(n.id);
+          if (signal?.aborted || !fullNote) return;
+          applyFetchedNote(n, { ...fullNote, id: n.id });
+        } catch (e) {
+          console.warn(`상위 메모 본문 단건 조회 실패 (${n.id}):`, e);
+        }
+      })
+    );
+  })();
 
   // 느린 네트워크/오프라인 환경에서 RAG 시작이 오래 지연되지 않도록 최대 timeoutMs까지만 대기
   if (timeoutMs > 0) {
@@ -1014,7 +1095,7 @@ export async function hydrateTopSearchResults(
   }
 
   // 타임아웃 또는 오프라인으로 200자 스니펫만 남은 경우 로컬 IndexedDB 본문 캐시(notesCache)로 즉시 보강
-  for (const resItem of topResults.slice(0, 4)) {
+  for (const resItem of sliceTargets) {
     const n = resItem.note;
     if (!n.id || n.locked) continue;
     if ((n.body || '').length <= 210) {
@@ -1085,8 +1166,12 @@ export async function semanticSearchNotes(
   const { denseWeight, sparseWeight } = computeHybridWeights(cleanQuery, queryTermGroups.length, isAlnumQuery);
 
   let embeddedNotesCount = 0;
-  const metaDocFreqs = new Array<number>(queryTermGroups.length).fill(0);
-  const bodyDocFreqs = new Array<number>(queryTermGroups.length).fill(0);
+  const termGroupCount = queryTermGroups.length;
+  const metaDocFreqs = new Array<number>(termGroupCount).fill(0);
+  const bodyDocFreqs = new Array<number>(termGroupCount).fill(0);
+  // 1,400+ 메모 순회 중 매 문서마다 new Set()을 할당하지 않기 위한 재사용 플래그 버퍼 (GC 스파이크 제거)
+  const bodyTermMatchedBuf = new Uint8Array(termGroupCount);
+  const EMPTY_TFS: number[] = new Array<number>(termGroupCount).fill(0);
 
   // 2) Pass 1: 서브인덱스 분리(① 제목·태그·키워드 vs ② 본문 청킹 Max-Sim) 및 DF 수집
   // 대량 메모에서도 메인 스레드가 멈추지 않도록 250건마다 yieldToMain() 양보 및 notesCache 정제 본문 재사용
@@ -1106,7 +1191,7 @@ export async function semanticSearchNotes(
     matchedGroupCount: number;
     titleExact: boolean;
     latestMs: number;
-  }> = [];
+  }> = new Array(indexItems.length);
 
   for (let docIdx = 0; docIdx < indexItems.length; docIdx++) {
     if (docIdx > 0 && docIdx % 250 === 0) {
@@ -1128,17 +1213,19 @@ export async function semanticSearchNotes(
     const denseScore = hasEmb ? Math.max(0, dotProductNormalized(queryNormVec, getRecordNormVec(vecRec!))) : 0;
     const { titleLower, metaLower, snippetLower } = getIndexLexicalEntry(idxItem);
 
-    // ① 제목·태그·키워드 서브인덱스 TF 집계
-    const metaTfs = new Array<number>(queryTermGroups.length).fill(0);
+    // ① 제목·태그·키워드 서브인덱스 TF 집계 (매칭이 0건이면 공유 EMPTY_TFS 재사용해 배열 할당 절약)
+    let metaTfs = EMPTY_TFS;
     let metaMatchedGroups = 0;
-    for (let t = 0; t < queryTermGroups.length; t++) {
+    for (let t = 0; t < termGroupCount; t++) {
       let metaBest = 0;
-      for (const v of queryTermGroups[t]) {
-        const mc = countSearchTokenOccurrences(metaLower, v, 8);
+      const variants = queryTermGroups[t];
+      for (let vIdx = 0; vIdx < variants.length; vIdx++) {
+        const mc = countSearchTokenOccurrences(metaLower, variants[vIdx], 8);
         if (mc > metaBest) metaBest = mc;
       }
-      metaTfs[t] = metaBest;
       if (metaBest > 0) {
+        if (metaTfs === EMPTY_TFS) metaTfs = new Array<number>(termGroupCount).fill(0);
+        metaTfs[t] = metaBest;
         metaDocFreqs[t]++;
         metaMatchedGroups++;
       }
@@ -1146,9 +1233,10 @@ export async function semanticSearchNotes(
 
     // ② 본문 서브인덱스: notesCache의 정제 소문자 본문이 있으면 정규식/소문자 재할당 없이 즉시 활용
     let bestChunkText = '';
-    let bestChunkTfs = new Array<number>(queryTermGroups.length).fill(0);
+    let bestChunkTfs = EMPTY_TFS;
     let bestChunkLen = 20;
-    const bodyMatchedSet = new Set<number>();
+    let hasAnyBodyMatch = false;
+    bodyTermMatchedBuf.fill(0);
 
     if (!isLocked) {
       const preCleanedLower = getCachedPlainBodyLower(idxItem.id);
@@ -1160,9 +1248,16 @@ export async function semanticSearchNotes(
         bestChunkLen = Math.min(600, Math.max(20, rawBody.length));
         const rawLowerQuick =
           rawBody === preCleanedLower || rawBody === snippetLower ? rawBody : rawBody.toLowerCase();
-        const hasAnyCandidateTerm = queryTermGroups.some(variants =>
-          variants.some(v => rawLowerQuick.includes(v))
-        );
+        let hasAnyCandidateTerm = false;
+        for (let t = 0; t < termGroupCount && !hasAnyCandidateTerm; t++) {
+          const variants = queryTermGroups[t];
+          for (let vIdx = 0; vIdx < variants.length; vIdx++) {
+            if (rawLowerQuick.includes(variants[vIdx])) {
+              hasAnyCandidateTerm = true;
+              break;
+            }
+          }
+        }
 
         if (hasAnyCandidateTerm) {
           const hayBody =
@@ -1172,19 +1267,23 @@ export async function semanticSearchNotes(
           const chunks = hayBody ? splitTextIntoSearchChunks(hayBody) : [];
           let bestChunkScore = -1;
 
-          for (const chunk of chunks) {
-            const chunkTfs = new Array<number>(queryTermGroups.length).fill(0);
+          for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+            const chunk = chunks[cIdx];
+            let chunkTfs: number[] | null = null;
             let matchedInChunk = 0;
             let totalInChunk = 0;
-            for (let t = 0; t < queryTermGroups.length; t++) {
+            for (let t = 0; t < termGroupCount; t++) {
               let best = 0;
-              for (const v of queryTermGroups[t]) {
-                const bc = countSearchTokenOccurrences(chunk, v, 12);
+              const variants = queryTermGroups[t];
+              for (let vIdx = 0; vIdx < variants.length; vIdx++) {
+                const bc = countSearchTokenOccurrences(chunk, variants[vIdx], 12);
                 if (bc > best) best = bc;
               }
-              chunkTfs[t] = best;
               if (best > 0) {
-                bodyMatchedSet.add(t);
+                if (!chunkTfs) chunkTfs = new Array<number>(termGroupCount).fill(0);
+                chunkTfs[t] = best;
+                bodyTermMatchedBuf[t] = 1;
+                hasAnyBodyMatch = true;
                 matchedInChunk++;
                 totalInChunk += Math.min(4, best);
               }
@@ -1192,7 +1291,7 @@ export async function semanticSearchNotes(
             const chunkRank = matchedInChunk * 10 + totalInChunk;
             if (chunkRank > bestChunkScore) {
               bestChunkScore = chunkRank;
-              bestChunkTfs = chunkTfs;
+              bestChunkTfs = chunkTfs || EMPTY_TFS;
               bestChunkText = chunk;
               bestChunkLen = Math.max(20, chunk.length);
             }
@@ -1201,8 +1300,16 @@ export async function semanticSearchNotes(
       }
     }
 
-    for (const t of bodyMatchedSet) {
-      bodyDocFreqs[t]++;
+    let unionMatchedCount = 0;
+    if (hasAnyBodyMatch || metaMatchedGroups > 0) {
+      for (let t = 0; t < termGroupCount; t++) {
+        if (bodyTermMatchedBuf[t] === 1) {
+          bodyDocFreqs[t]++;
+          unionMatchedCount++;
+        } else if (metaTfs[t] > 0) {
+          unionMatchedCount++;
+        }
+      }
     }
 
     const latestMs = Math.max(
@@ -1211,7 +1318,7 @@ export async function semanticSearchNotes(
       toMillis(idxItem.createdAt)
     );
 
-    prepDocs.push({
+    prepDocs[docIdx] = {
       idxItem,
       vecRec,
       isLocked,
@@ -1224,13 +1331,10 @@ export async function semanticSearchNotes(
       bodyDocLen: bestChunkLen,
       bodyTfs: bestChunkTfs,
       bestChunkText,
-      matchedGroupCount: new Set([
-        ...metaTfs.map((v, i) => (v > 0 ? i : -1)).filter(i => i >= 0),
-        ...bodyMatchedSet
-      ]).size || (metaMatchedGroups > 0 ? metaMatchedGroups : 0),
+      matchedGroupCount: unionMatchedCount,
       titleExact: titleLower.trim() === cleanQueryLower,
       latestMs
-    });
+    };
   }
 
   // Pass 2: 제목·태그 서브인덱스 BM25 + 본문 Max-Sim 청크 BM25 독립 산출 후 가중 결합
@@ -1282,9 +1386,21 @@ export async function semanticSearchNotes(
       score = Math.min(0.88, sparseScore * 0.82 + titleExactBonus);
     }
 
-    // ③ 시간 감쇠 가중치 반영 (관련도가 일정 기준 이상인 메모에만 최신성 보너스 가산)
-    if (score >= 0.35 && docItem.latestMs > 0) {
-      score = Math.min(0.999, score + computeTimeDecayBonus(docItem.latestMs, nowMs));
+    // ③ 시간 감쇠 및 기간 힌트·대화 맥락 연속성 가중치 반영
+    if (score >= 0.32 && docItem.latestMs > 0) {
+      const decayBonus = computeTimeDecayBonus(docItem.latestMs, nowMs);
+      score = Math.min(0.999, score + (options?.temporalHint?.preferRecent ? decayBonus * 1.5 : decayBonus));
+    }
+    if (options?.temporalHint && docItem.latestMs > 0 && score >= 0.30) {
+      const { afterMs, beforeMs } = options.temporalHint;
+      const inAfter = afterMs === undefined || docItem.latestMs >= afterMs;
+      const inBefore = beforeMs === undefined || docItem.latestMs <= beforeMs;
+      if (inAfter && inBefore && (afterMs !== undefined || beforeMs !== undefined)) {
+        score = Math.min(0.999, score + 0.055);
+      }
+    }
+    if (options?.boostNoteIds?.has(docItem.idxItem.id) && score >= 0.30) {
+      score = Math.min(0.999, score + 0.045);
     }
 
     return {
@@ -1300,12 +1416,12 @@ export async function semanticSearchNotes(
     };
   });
 
-  // ④ 2단계 경량 근접도·구문 리랭킹: 1차 정렬 후 상위 15개 후보의 순위를 정밀 보정
+  // ④ 2단계 경량 근접도·구문 리랭킹: 1차 정렬 후 상위 후보의 순위를 정밀 보정
   scored.sort((a, b) => b.score - a.score);
-  const rerankLimit = Math.min(15, scored.length);
+  const rerankLimit = Math.min(options?.broadMode ? 24 : 15, scored.length);
   for (let i = 0; i < rerankLimit; i++) {
     const item = scored[i];
-    if (item.score < 0.35 || item.isLocked) continue;
+    if (item.score < 0.33 || item.isLocked) continue;
     const proxBonus = computeProximityRerankBonus(
       cleanQueryLower,
       item.titleLower,
@@ -1320,15 +1436,19 @@ export async function semanticSearchNotes(
   scored.sort((a, b) => b.score - a.score);
 
   const bestScore = scored[0]?.score || 0;
-  // 최고점 대비 허용 낙폭(0.14)과 최소 하한선(0.45)을 결합하되, 키워드 직접 매칭이 있으면 0.38까지 허용
-  const adaptiveMinScore = bestScore >= 0.52 ? Math.max(0.45, bestScore - 0.14) : 0.40;
+  const isBroad = Boolean(options?.broadMode);
+  // 광범위 종합 질문("그동안 운동 루틴 요약해 줘" 등)일 때는 허용 낙폭을 넓혀 여러 메모를 폭넓게 포집
+  const dropMargin = isBroad ? 0.22 : 0.14;
+  const floorScore = isBroad ? 0.39 : 0.45;
+  const adaptiveMinScore = bestScore >= 0.52 ? Math.max(floorScore, bestScore - dropMargin) : (isBroad ? 0.36 : 0.40);
+  const hardMinScore = isBroad ? 0.33 : 0.35;
 
   const filteredCandidates = scored.filter((item, idx) => {
-    if (item.score < 0.35) return false;
-    // 최상위 1~2개는 최소 기준(0.38)만 넘으면 우선 포함
-    if (idx < 2 && item.score >= 0.38) return true;
+    if (item.score < hardMinScore) return false;
+    // 최상위 후보군은 최소 기준만 넘으면 우선 포함
+    if (idx < (isBroad ? 4 : 2) && item.score >= (isBroad ? 0.36 : 0.38)) return true;
     // 직접 키워드 매칭이 있는 경우 포함
-    if (item.lexicalMatched > 0 && item.score >= 0.38) return true;
+    if (item.lexicalMatched > 0 && item.score >= (isBroad ? 0.35 : 0.38)) return true;
     return item.score >= adaptiveMinScore;
   });
 
@@ -1368,7 +1488,7 @@ export async function semanticSearchNotes(
 
   // 4) 상위 일치 문서만 본문 최소 조회 (skipHydration=true인 경우 호출측에서 카드 선 렌더링 후 별도 호출)
   if (!options?.skipHydration) {
-    await hydrateTopSearchResults(topResults, signal);
+    await hydrateTopSearchResults(topResults, signal, 500, options?.hydrateLimit ?? 4);
   }
 
   return {
@@ -2327,4 +2447,521 @@ export async function findRelatedNotesByLocalVector(
 
   candidates.sort((a, b) => b.similarity - a.similarity);
   return candidates.slice(0, topK);
+}
+
+// ─────────────────────────────────────────────
+// 7. 내 메모 기반 멀티턴 챗봇 (Personal RAG — 1,400+ 전체 메모 대상)
+// ─────────────────────────────────────────────
+
+export interface PersonalRagChatSource {
+  id: string;
+  title: string;
+  category: string;
+  score: number;
+  dateStr: string;
+}
+
+export interface PersonalRagChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+  sources?: PersonalRagChatSource[];
+}
+
+export interface PersonalRagStageInfo {
+  phase: 'searching' | 'reading' | 'generating';
+  totalScanned: number;
+  matchedCount: number;
+}
+
+export function getNotesRagCoverageStats(categoryId?: string | null): {
+  totalNotesCount: number;
+  indexedEmbeddedCount: number;
+} {
+  const allItems = (appState.allNotesCache as NoteIndexItem[]) || [];
+  let totalNotesCount = 0;
+  let indexedEmbeddedCount = 0;
+  for (let i = 0; i < allItems.length; i++) {
+    const item = allItems[i];
+    if (!item?.id) continue;
+    if (categoryId && !getNoteCategories(item).includes(categoryId)) continue;
+    totalNotesCount++;
+    if (item.embeddingModel === EMBEDDING_VERSION && Boolean(toMillis(item.embeddingUpdatedAt))) {
+      indexedEmbeddedCount++;
+    }
+  }
+  return { totalNotesCount, indexedEmbeddedCount };
+}
+
+function buildMultiTurnGeminiContents(
+  history: PersonalRagChatTurn[],
+  finalUserPrompt: string
+): Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> {
+  // 메모리 및 토큰 절약을 위해 직전 최대 6개 메시지(3왕복)만 슬라이딩 윈도우로 반영
+  const recent = history.slice(-6);
+  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+
+  for (const turn of recent) {
+    const text = (turn.content || '').trim().slice(0, 1400);
+    if (!text) continue;
+    const geminiRole: 'user' | 'model' = turn.role === 'assistant' ? 'model' : 'user';
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === geminiRole) {
+      prev.parts[0].text += `\n\n${text}`;
+    } else {
+      contents.push({ role: geminiRole, parts: [{ text }] });
+    }
+  }
+
+  // Gemini API 멀티턴 규격: 첫 메시지는 반드시 'user'여야 함
+  while (contents.length > 0 && contents[0].role !== 'user') {
+    contents.shift();
+  }
+
+  const last = contents[contents.length - 1];
+  if (last && last.role === 'user') {
+    last.parts[0].text += `\n\n${finalUserPrompt}`;
+  } else {
+    contents.push({ role: 'user', parts: [{ text: finalUserPrompt }] });
+  }
+
+  return contents;
+}
+
+/**
+ * 1,400개 이상의 전체 메모(로컬 벡터 + 전체 본문 색인 + 기간/맥락 보강)를 탐색하여
+ * 사용자의 자연어 질문과 후속 대화에 스트리밍으로 답변하는 Personal RAG 챗봇 엔진입니다.
+ */
+export async function askPersonalRagChatbotStream(params: {
+  userQuery: string;
+  history?: PersonalRagChatTurn[];
+  categoryId?: string | null;
+  onStage?: (info: PersonalRagStageInfo) => void;
+  onChunk?: (accumulatedText: string) => void;
+  signal?: AbortSignal;
+}): Promise<{
+  answer: string;
+  sources: PersonalRagChatSource[];
+  totalNotesCount: number;
+  embeddedNotesCount: number;
+}> {
+  const { userQuery, history = [], categoryId = null, onStage, onChunk, signal } = params;
+  throwIfAborted(signal);
+
+  const cleanQuery = userQuery.trim();
+  if (!cleanQuery) {
+    throw new Error('질문 내용을 입력해 주세요.');
+  }
+
+  const uid = appState.currentUser?.uid || '';
+  if (uid) {
+    // 로컬 IndexedDB에 캐시된 전체 본문 검색 색인을 즉시 활성화하고 미동기화 본문은 백그라운드로 보충
+    await hydrateNoteBodiesFromLocalDb(uid).catch(() => false);
+    syncMissingNoteBodiesForSearch().catch(() => {});
+  }
+  throwIfAborted(signal);
+
+  // 직전 대화에서 사용자 질문들과 참조 메모 ID들을 추출해 후속 질문("그중에서...", "더 자세히...") 맥락 유지
+  const recentUserQueries = history
+    .filter(t => t.role === 'user' && t.content.trim().length > 0)
+    .map(t => t.content.trim());
+  const boostNoteIds = new Set<string>();
+  for (let i = history.length - 1; i >= 0 && boostNoteIds.size < 8; i--) {
+    const turn = history[i];
+    if (turn.role === 'assistant' && Array.isArray(turn.sources)) {
+      for (const s of turn.sources) {
+        if (s?.id) boostNoteIds.add(s.id);
+      }
+      break;
+    }
+  }
+
+  const effectiveSearchQuery = buildContextualSearchQuery(cleanQuery, recentUserQueries);
+  const isBroad = isBroadSynthesisQuery(cleanQuery) || isBroadSynthesisQuery(effectiveSearchQuery);
+  const temporalHint = extractTemporalFilterHint(cleanQuery);
+  const targetTopK = isBroad ? 10 : 6;
+
+  const allIndexItems = (appState.allNotesCache as NoteIndexItem[]) || [];
+  const scopedTotal = categoryId
+    ? allIndexItems.filter(n => getNoteCategories(n).includes(categoryId)).length
+    : allIndexItems.length;
+
+  onStage?.({ phase: 'searching', totalScanned: scopedTotal, matchedCount: 0 });
+
+  const searchRes = await semanticSearchNotes(effectiveSearchQuery, targetTopK, {
+    skipHydration: true,
+    categoryId,
+    broadMode: isBroad,
+    boostNoteIds: boostNoteIds.size > 0 ? boostNoteIds : undefined,
+    temporalHint,
+    signal,
+  });
+  throwIfAborted(signal);
+
+  const candidates: SemanticSearchResult[] = [...searchRes.results];
+  const existingIds = new Set(candidates.map(c => c.note.id).filter(Boolean) as string[]);
+
+  // 기간 전체 요약 질문("최근 한 달 메모 정리해 줘" 등)이나 직전 참조 메모 재가공("방금 내용 표로 정리해 줘") 보충
+  const scopedItems = categoryId
+    ? allIndexItems.filter(n => getNoteCategories(n).includes(categoryId))
+    : allIndexItems;
+
+  if (candidates.filter(c => !c.note.locked).length < 3 && boostNoteIds.size > 0) {
+    for (const item of scopedItems) {
+      if (!item?.id || item.locked || existingIds.has(item.id)) continue;
+      if (!boostNoteIds.has(item.id)) continue;
+      existingIds.add(item.id);
+      candidates.push({
+        note: {
+          id: item.id,
+          uid,
+          title: item.title || '',
+          category: item.category || '',
+          categories: getNoteCategories(item),
+          tag: item.tag || '',
+          tags: getNoteTags(item),
+          body: ragTopBodyCache.get(item.id) ?? (item.snippet || ''),
+          keywords: item.keywords || '',
+          locked: false,
+          pinned: !!item.pinned,
+          createdAt: item.createdAt || undefined,
+          updatedAt: item.updatedAt || undefined,
+        },
+        score: 0.55,
+        hasEmbedding: Boolean(item.embeddingModel === EMBEDDING_VERSION),
+      });
+      if (candidates.length >= targetTopK) break;
+    }
+  }
+
+  if (temporalHint && candidates.filter(c => !c.note.locked).length < (isBroad ? 5 : 3)) {
+    const timeMatched = scopedItems
+      .filter(item => {
+        if (!item?.id || item.locked || existingIds.has(item.id)) return false;
+        const ms = Math.max(toMillis(item.updatedAt), toMillis(item.createdAt));
+        if (!ms) return false;
+        if (temporalHint.afterMs !== undefined && ms < temporalHint.afterMs) return false;
+        if (temporalHint.beforeMs !== undefined && ms > temporalHint.beforeMs) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const bMs = Math.max(toMillis(b.updatedAt), toMillis(b.createdAt));
+        const aMs = Math.max(toMillis(a.updatedAt), toMillis(a.createdAt));
+        return bMs - aMs;
+      })
+      .slice(0, targetTopK - candidates.length);
+
+    for (const item of timeMatched) {
+      existingIds.add(item.id);
+      candidates.push({
+        note: {
+          id: item.id,
+          uid,
+          title: item.title || '',
+          category: item.category || '',
+          categories: getNoteCategories(item),
+          tag: item.tag || '',
+          tags: getNoteTags(item),
+          body: ragTopBodyCache.get(item.id) ?? (item.snippet || ''),
+          keywords: item.keywords || '',
+          locked: false,
+          pinned: !!item.pinned,
+          createdAt: item.createdAt || undefined,
+          updatedAt: item.updatedAt || undefined,
+        },
+        score: 0.5,
+        hasEmbedding: Boolean(item.embeddingModel === EMBEDDING_VERSION),
+      });
+    }
+  }
+
+  const unlockedCandidates = candidates.filter(r => !r.note.locked).slice(0, targetTopK);
+  const lockedHitCount = candidates.filter(r => r.note.locked).length;
+
+  if (unlockedCandidates.length === 0) {
+    const emptyMsg =
+      lockedHitCount > 0
+        ? `전체 ${searchRes.totalNotesCount.toLocaleString()}개 메모를 탐색한 결과 관련 메모 ${lockedHitCount}건이 발견되었으나 모두 🔒 **잠금 상태**입니다. 잠금 메모는 보안상 AI에게 본문이 전송되지 않으므로 해당 메모를 직접 열어 확인해 주세요.`
+        : searchRes.totalNotesCount === 0
+          ? '아직 저장된 메모가 없어 답변을 드릴 수 없습니다. 먼저 메모를 작성해 주세요!'
+          : `전체 ${searchRes.totalNotesCount.toLocaleString()}개 메모를 모두 탐색했지만 **"${cleanQuery}"**와 직접 관련된 기록을 찾지 못했습니다. 다른 키워드나 표현으로 질문해 보시거나, ⚙️ AI 설정에서 **기존 메모 일괄 임베딩 생성**을 실행하면 의미 기반 탐색 정확도가 더욱 높아집니다.`;
+    onChunk?.(emptyMsg);
+    return {
+      answer: emptyMsg,
+      sources: [],
+      totalNotesCount: searchRes.totalNotesCount,
+      embeddedNotesCount: searchRes.embeddedNotesCount,
+    };
+  }
+
+  onStage?.({
+    phase: 'reading',
+    totalScanned: searchRes.totalNotesCount,
+    matchedCount: unlockedCandidates.length,
+  });
+
+  await hydrateTopSearchResults(unlockedCandidates, signal, 1200, unlockedCandidates.length);
+  throwIfAborted(signal);
+
+  // 다시 잠금 여부 재확인(단건 조회 중 잠금 전환 감지 반영)
+  const finalUnlocked = unlockedCandidates.filter(r => !r.note.locked && r.note.id);
+  const TOTAL_CONTEXT_CHAR_BUDGET = 11500;
+  const perNoteBudget = Math.max(
+    1050,
+    Math.min(2400, Math.floor(TOTAL_CONTEXT_CHAR_BUDGET / Math.max(1, finalUnlocked.length)))
+  );
+  const queryTermGroups = extractQueryTermGroups(effectiveSearchQuery);
+
+  const todayStr = new Date().toLocaleDateString('ko-KR', {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  });
+  const scopeName = categoryId && CATEGORIES[categoryId]
+    ? `${CATEGORIES[categoryId].name} 폴더`
+    : '전체 메모';
+
+  const sources: PersonalRagChatSource[] = [];
+  const contextBlocks = finalUnlocked
+    .map((item, idx) => {
+      const n = item.note;
+      const cats = getNoteCategories(n)
+        .map(cid => CATEGORIES[cid]?.name || cid)
+        .filter(Boolean)
+        .join(', ');
+      const tags = getNoteTags(n).map(t => `#${t}`).join(' ');
+      const simPct = Math.round(item.score * 100);
+      const createdStr = fmtDate(n.createdAt) || '날짜 미상';
+      const updatedStr = fmtDate(n.updatedAt);
+      const dateStr = updatedStr && updatedStr !== createdStr ? `${createdStr} (수정: ${updatedStr})` : createdStr;
+      const excerpt = buildRagBodyExcerpt(n.body || '', queryTermGroups, perNoteBudget);
+
+      sources.push({
+        id: n.id!,
+        title: n.title || '제목 없음',
+        category: n.category || getNoteCategories(n)[0] || '',
+        score: item.score,
+        dateStr: updatedStr || createdStr,
+      });
+
+      return [
+        `[참고 메모 ${idx + 1}] (관련도 ${simPct}%)`,
+        `- 정확한 제목: ${n.title || '제목 없음'}`,
+        `- 기록일: ${dateStr}`,
+        `- 분류: ${cats || '미분류'}${tags ? ` | 태그: ${tags}` : ''}${n.keywords ? ` | 키워드: ${n.keywords}` : ''}`,
+        `- 내용:\n${excerpt}`,
+      ].join('\n');
+    })
+    .join('\n\n────────────────────────\n\n');
+
+  const systemInstruction = [
+    '당신은 사용자의 개인 메모장(MyNote) 전체를 깊이 이해하고 질문에 답하는 전용 Personal RAG AI 챗봇입니다.',
+    '반드시 한국어로 친절하고 명확하며 가독성 높은 마크다운(소제목 `###`, 글머리 기호 `-`, 굵은 글씨 `**`)으로 답변하세요.',
+    '핵심 규칙:',
+    '1. 오직 제공된 [참고 메모 컨텍스트]와 이전 대화 맥락에 근거하여 사실대로 답변하고, 메모에 없는 내용을 임의로 지어내지 마세요.',
+    '2. 답변에서 특정 메모의 내용을 인용하거나 요약할 때는 반드시 원문 제목 그대로 `[[정확한 메모 제목]]` 형식으로 표기하세요. (앱에서 클릭 가능한 위키 링크 버튼으로 자동 변환됩니다)',
+    '3. "그동안 적어둔 내용 요약해 줘" 같은 종합 질문에는 시기별·주제별·세부 항목별로 빠짐없이 체계적으로 구조화해 정리해 주세요.',
+    '4. 제공된 후보 메모 중 질문 주제와 무관한 메모가 섞여 있다면 억지로 언급하지 말고 자연스럽게 제외하세요.',
+    '5. 이미지 마크다운(`![...](...)`)이나 긴 파일 URL은 답변에 포함하지 마세요.',
+  ].join('\n');
+
+  const userPromptWithContext = [
+    `[현재 기준일: ${todayStr} | 탐색 범위: ${scopeName} 총 ${searchRes.totalNotesCount.toLocaleString()}건 스캔 → 상위 연관 ${finalUnlocked.length}건 발췌]`,
+    lockedHitCount > 0 ? `(참고: 잠금 상태인 연관 메모 ${lockedHitCount}건은 보안 정책상 제외되었습니다.)` : '',
+    `\n[참고 메모 컨텍스트]\n${contextBlocks}`,
+    `\n[사용자 질문]\n${cleanQuery}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  onStage?.({
+    phase: 'generating',
+    totalScanned: searchRes.totalNotesCount,
+    matchedCount: finalUnlocked.length,
+  });
+
+  const proxyUrl = getAiProxyUrl();
+  if (proxyUrl) {
+    const historyTranscript = history
+      .slice(-6)
+      .map(t => `${t.role === 'user' ? '사용자' : 'AI'}: ${t.content.slice(0, 1000)}`)
+      .join('\n\n');
+    const mergedPrompt = historyTranscript
+      ? `[이전 대화 맥락]\n${historyTranscript}\n\n${userPromptWithContext}`
+      : userPromptWithContext;
+    const idToken = await auth.currentUser?.getIdToken();
+    throwIfAborted(signal);
+    const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+      },
+      body: JSON.stringify({ systemInstruction, prompt: mergedPrompt }),
+      signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`AI 챗봇 프록시 오류 (${res.status}): ${errText}`);
+    }
+    const data = await res.json();
+    const answer = String(data?.text || data?.answer || '답변을 생성하지 못했습니다.').trim();
+    throwIfAborted(signal);
+    onChunk?.(answer);
+    return {
+      answer,
+      sources,
+      totalNotesCount: searchRes.totalNotesCount,
+      embeddedNotesCount: searchRes.embeddedNotesCount,
+    };
+  }
+
+  const apiKey = requireApiKey();
+  const multiTurnContents = buildMultiTurnGeminiContents(history, userPromptWithContext);
+
+  const tryChatStreamWithModel = async (
+    modelName: string
+  ): Promise<{ ok: boolean; status: number; answer?: string; errorMsg?: string; fatal?: boolean }> => {
+    const cleanModel = modelName.replace(/^models\//, '');
+    const url = `${GEMINI_API_BASE}/models/${cleanModel}:streamGenerateContent?alt=sse`;
+
+    let useThinkingDisabled = true;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      throwIfAborted(signal);
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: multiTurnContents,
+          generationConfig: {
+            ...buildRagGenerationConfig(cleanModel, useThinkingDisabled),
+            maxOutputTokens: 4096,
+          },
+        }),
+        signal,
+      });
+
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => ({}));
+        const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
+        if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
+          useThinkingDisabled = false;
+          continue;
+        }
+        if ((res.status === 429 || res.status === 503) && attempt === 0) {
+          await sleep(1200, signal);
+          continue;
+        }
+        const fatal = res.status === 401 || res.status === 403;
+        return { ok: false, status: res.status, errorMsg, fatal };
+      }
+
+      if (!res.body) {
+        return { ok: false, status: 500, errorMsg: '스트리밍 응답 본문이 없습니다.' };
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let accumulated = '';
+
+      const consumeLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data:')) return;
+        const jsonStr = trimmed.slice(5).trim();
+        if (!jsonStr || jsonStr === '[DONE]') return;
+        try {
+          const chunkJson = JSON.parse(jsonStr);
+          const parts = chunkJson?.candidates?.[0]?.content?.parts || [];
+          const delta = extractVisibleTextFromParts(parts);
+          if (delta) {
+            accumulated += delta;
+            onChunk?.(accumulated);
+          }
+        } catch {}
+      };
+
+      try {
+        while (true) {
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw createAbortError();
+          }
+          const { value, done } = await reader.read();
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              for (const tail of buffer.split(/\r?\n/)) consumeLine(tail);
+            }
+            break;
+          }
+          if (signal?.aborted) {
+            await reader.cancel().catch(() => {});
+            throw createAbortError();
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split(/\r?\n/);
+          buffer = lines.pop() ?? '';
+          for (const line of lines) consumeLine(line);
+        }
+      } catch (readErr) {
+        await reader.cancel().catch(() => {});
+        throw readErr;
+      }
+
+      const finalAnswer = accumulated.trim();
+      if (!finalAnswer) {
+        return { ok: false, status: 200, errorMsg: `모델(${cleanModel})이 빈 응답을 반환했습니다.` };
+      }
+      return { ok: true, status: 200, answer: finalAnswer };
+    }
+
+    return { ok: false, status: 503, errorMsg: `${cleanModel} 재시도 초과` };
+  };
+
+  const candidateModels = cachedWorkingFlashModel
+    ? [cachedWorkingFlashModel, ...FLASH_MODELS.filter(m => m !== cachedWorkingFlashModel)]
+    : [...FLASH_MODELS];
+
+  const errors: string[] = [];
+  for (const model of candidateModels) {
+    throwIfAborted(signal);
+    try {
+      const res = await tryChatStreamWithModel(model);
+      if (res.ok && res.answer) {
+        saveCachedFlashModel(model.replace(/^models\//, ''));
+        return {
+          answer: res.answer,
+          sources,
+          totalNotesCount: searchRes.totalNotesCount,
+          embeddedNotesCount: searchRes.embeddedNotesCount,
+        };
+      }
+      if (res.errorMsg) errors.push(`${model}: ${res.errorMsg}`);
+      if (res.fatal) throw new Error(`Gemini API 인증 오류: ${res.errorMsg}`);
+    } catch (e: any) {
+      if (isAbortError(e, signal)) throw e;
+      if (e?.message?.includes('인증 오류')) throw e;
+      errors.push(`${model}: ${e?.message || String(e)}`);
+    }
+  }
+
+  // 모든 정적 후보가 실패하면 비스트리밍 동적 모델 폴백(callFastFlashText) 수행
+  throwIfAborted(signal);
+  const fallbackPrompt = multiTurnContents
+    .map(c => `[${c.role === 'model' ? '이전 AI 답변' : '사용자'}]\n${c.parts[0].text}`)
+    .join('\n\n');
+  const fallbackAnswer = await generateRagAnswer(cleanQuery, finalUnlocked, signal).catch(async () =>
+    callFastFlashText(systemInstruction, [{ text: fallbackPrompt }], false, signal, { maxOutputTokens: 4096 })
+  );
+  onChunk?.(fallbackAnswer);
+  return {
+    answer: fallbackAnswer,
+    sources,
+    totalNotesCount: searchRes.totalNotesCount,
+    embeddedNotesCount: searchRes.embeddedNotesCount,
+  };
 }

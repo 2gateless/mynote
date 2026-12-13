@@ -324,3 +324,127 @@ export function parseSuggestedMetaJson(
     return { tags: [], keywords: [] };
   }
 }
+
+// ─────────────────────────────────────────────
+// Personal RAG 멀티턴 챗봇용 질문 의도 판별·맥락 쿼리 확장·시간 범위 힌트 순수 함수
+// ─────────────────────────────────────────────
+
+export interface TemporalFilterHint {
+  afterMs?: number;
+  beforeMs?: number;
+  preferRecent?: boolean;
+}
+
+/**
+ * "내가 그동안 운동 루틴에 대해 적어둔 내용 요약해 줘"처럼 여러 메모를 폭넓게 모아
+ * 종합·요약·목록화해야 하는 광범위 질문(Broad Synthesis Query)인지 판별합니다.
+ */
+export function isBroadSynthesisQuery(query: string): boolean {
+  const q = (query || '').trim();
+  if (!q) return false;
+  return /(?:그동안|지금까지|전부|전체|모두|모든|다\s*찾아|모아|요약|정리|종합|비교|변화|흐름|목록|리스트|히스토리|연대기|패턴|공통점|루틴|원칙)/.test(
+    q
+  );
+}
+
+// 후속 질문에서 직전 대화 주제를 가리키는 지시어·연결어 패턴
+const FOLLOWUP_PRONOUN_RE =
+  /(?:그\s*중|그중|거기서|여기서|저기서|방금|아까|위에서|위에\s*나온|그\s*메모|해당\s*메모|그것|이것|그럼|그러면|그리고|추가로|더\s*자세히|따로)/;
+
+/**
+ * 멀티턴 대화에서 후속 질문("그중에서 하체 운동만 정리해 줘" 등)이 들어왔을 때,
+ * 별도 LLM 재작성 호출(지연·비용) 없이 직전 질문들의 핵심 주제 어근을 결합한 검색 쿼리를 생성합니다.
+ */
+export function buildContextualSearchQuery(
+  currentQuery: string,
+  recentUserQueries: string[]
+): string {
+  const cleanCur = (currentQuery || '').trim();
+  if (!cleanCur || recentUserQueries.length === 0) return cleanCur;
+
+  const curGroups = extractQueryTermGroups(cleanCur);
+  const hasFollowupSignal = FOLLOWUP_PRONOUN_RE.test(cleanCur) || curGroups.length <= 2;
+  if (!hasFollowupSignal) return cleanCur;
+
+  const curStemSet = new Set(curGroups.flat().map(s => s.toLowerCase()));
+  const carryTerms: string[] = [];
+
+  // 가장 최근 사용자 질문부터 역순으로 최대 2개 턴의 핵심 주제어를 추출
+  const recentSlice = recentUserQueries.slice(-2).reverse();
+  for (const prevQ of recentSlice) {
+    const prevGroups = extractQueryTermGroups(prevQ);
+    for (const grp of prevGroups) {
+      const primary = grp[0];
+      if (!primary || primary.length < 2) continue;
+      if (curStemSet.has(primary.toLowerCase())) continue;
+      // 시간/지시 일반어는 제외하고 실질 주제어만 계승
+      if (/^(?:그동안|지금까지|최근|올해|작년|요약|정리|비교|질문|답변)$/.test(primary)) continue;
+      curStemSet.add(primary.toLowerCase());
+      carryTerms.push(primary);
+      if (carryTerms.length >= 4) break;
+    }
+    if (carryTerms.length >= 4) break;
+  }
+
+  if (carryTerms.length === 0) return cleanCur;
+  return `${cleanCur} (${carryTerms.join(' ')})`;
+}
+
+/**
+ * 질문에 포함된 연도("2025년", "올해", "작년")나 상대 기간("최근 일주일", "최근 한 달", "최근 3개월")을 추출합니다.
+ */
+export function extractTemporalFilterHint(
+  query: string,
+  nowMs = Date.now()
+): TemporalFilterHint | null {
+  const q = (query || '').trim();
+  if (!q) return null;
+
+  const now = new Date(nowMs);
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  const explicitYear = q.match(/\b(20\d{2})\s*년/);
+  if (explicitYear) {
+    const yr = parseInt(explicitYear[1], 10);
+    const start = new Date(yr, 0, 1, 0, 0, 0, 0).getTime();
+    const end = new Date(yr, 11, 31, 23, 59, 59, 999).getTime();
+    return { afterMs: start, beforeMs: end };
+  }
+
+  if (/올해|금년/.test(q)) {
+    const yr = now.getFullYear();
+    return {
+      afterMs: new Date(yr, 0, 1, 0, 0, 0, 0).getTime(),
+      beforeMs: nowMs + DAY_MS,
+      preferRecent: true,
+    };
+  }
+
+  if (/작년|지난해/.test(q)) {
+    const yr = now.getFullYear() - 1;
+    return {
+      afterMs: new Date(yr, 0, 1, 0, 0, 0, 0).getTime(),
+      beforeMs: new Date(yr, 11, 31, 23, 59, 59, 999).getTime(),
+    };
+  }
+
+  if (/최근\s*(?:1주|일주일|7일)|이번\s*주/.test(q)) {
+    return { afterMs: nowMs - 8 * DAY_MS, preferRecent: true };
+  }
+
+  const monthsMatch = q.match(/최근\s*(\d{1,2})\s*개?월/);
+  if (monthsMatch) {
+    const months = Math.max(1, Math.min(24, parseInt(monthsMatch[1], 10)));
+    return { afterMs: nowMs - months * 31 * DAY_MS, preferRecent: true };
+  }
+
+  if (/최근\s*한\s*달|이번\s*달|이달/.test(q)) {
+    return { afterMs: nowMs - 32 * DAY_MS, preferRecent: true };
+  }
+
+  if (/최근|요즘|최신|마지막으로/.test(q)) {
+    return { preferRecent: true };
+  }
+
+  return null;
+}

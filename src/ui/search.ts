@@ -42,6 +42,7 @@ export interface SearchModuleApi {
   openAiConfigModal: () => Promise<void>;
   closeAiConfigModal: () => void;
   doSearch: (keyword: string, fromCacheSync?: boolean) => void;
+  getCurrentQuery: () => string;
   restoreSearchScreenIfHasContent: () => boolean;
   isSearchVisibleOnHome: () => boolean;
   isSearchWrapOpen: () => boolean;
@@ -127,7 +128,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   function resetAiSearchButton() {
     if (btnAiSearch) {
       btnAiSearch.disabled = false;
-      btnAiSearch.innerHTML = '<span>✨</span><span>AI 의미 검색 · 추론</span>';
+      btnAiSearch.innerHTML = '<span>✨</span><span>AI 의미 검색</span>';
     }
   }
 
@@ -1422,6 +1423,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     openAiConfigModal,
     closeAiConfigModal,
     doSearch,
+    getCurrentQuery: () => (searchInput ? searchInput.value.trim() : lastSearchedQuery.trim()),
     restoreSearchScreenIfHasContent: () => {
       const hasSearchContent =
         (searchResults && searchResults.innerHTML.trim() !== '') ||

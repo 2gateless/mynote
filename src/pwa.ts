@@ -294,6 +294,7 @@ export function getActiveAppScreen(): string {
 export function currentScreen(): string {
   if (isDialogOpen('pin-modal')) return 'pin-modal';
   if (isDialogOpen('ai-config-modal')) return 'ai-config-modal';
+  if (isDialogOpen('chatbot-modal')) return 'chatbot-modal';
   if (isDialogOpen('export-modal')) return 'export-modal';
   if (isDialogOpen('img-crop-modal')) return 'img-crop-modal';
   if (isDialogOpen('img-source-modal')) return 'img-source-modal';

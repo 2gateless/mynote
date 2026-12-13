@@ -421,6 +421,190 @@ export function extractWikiLinks(rawBody: string): string[] {
   return Array.from(out);
 }
 
+export interface WikiLinkReference {
+  targetId?: string;
+  label: string;
+  normKey: string;
+}
+
+/**
+ * 본문(코드 블록 제외)에서 정방향 위키 링크([[제목]] 또는 [[ID|제목]])의 표시명·정규화 키 목록을 중복 없이 순서대로 추출합니다.
+ */
+export function extractWikiLinkDetails(rawBody: string): WikiLinkReference[] {
+  if (!rawBody) return [];
+  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ');
+  const seen = new Set<string>();
+  const refs: WikiLinkReference[] = [];
+  const re = /\[\[([^\n]+?)\]\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(withoutCode)) !== null) {
+    const { targetId, label } = parseWikiLinkInner(m[1]);
+    const cleanLabel = label.trim();
+    const normKey = normalizeWikiLinkKey(cleanLabel);
+    if (!cleanLabel || !normKey) continue;
+    const dedupeKey = targetId ? `id:${targetId}` : normKey;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    refs.push({ targetId, label: cleanLabel, normKey });
+  }
+  return refs;
+}
+
+/**
+ * 참조 메모 본문에서 특정 대상 메모([[대상 제목]] 또는 [[대상ID|...]])가 언급된 주변 문맥 스니펫을 추출합니다.
+ */
+export function extractWikiLinkContextSnippet(
+  rawBody: string,
+  targetTitle: string,
+  targetId?: string,
+  maxLen = 140
+): string {
+  if (!rawBody) return '';
+  const normTarget = normalizeWikiLinkKey(targetTitle);
+  if (!normTarget && !targetId) return '';
+
+  const cleaned = String(rawBody)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' 🖼️ ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+
+  const re = /\[\[([^\n\]]+?)\]\]/g;
+  let m: RegExpExecArray | null;
+  let hitStart = -1;
+  let hitLen = 0;
+
+  while ((m = re.exec(cleaned)) !== null) {
+    const parsed = parseWikiLinkInner(m[1]);
+    const isIdMatch = Boolean(targetId && parsed.targetId === targetId);
+    const isTitleMatch = Boolean(normTarget && normalizeWikiLinkKey(parsed.label) === normTarget);
+    if (isIdMatch || isTitleMatch) {
+      hitStart = m.index;
+      hitLen = m[0].length;
+      break;
+    }
+  }
+
+  if (hitStart === -1) {
+    // plainLower 캐시 폴백(대괄호가 벗겨진 정제 본문 등)에서 제목 위치 탐색
+    const lower = cleaned.toLowerCase();
+    const plainPos = normTarget ? lower.indexOf(normTarget) : -1;
+    if (plainPos === -1) {
+      return cleaned.slice(0, maxLen) + (cleaned.length > maxLen ? '…' : '');
+    }
+    hitStart = plainPos;
+    hitLen = normTarget.length;
+  }
+
+  const leadBudget = Math.max(24, Math.floor((maxLen - hitLen) * 0.42));
+  const start = Math.max(0, hitStart - leadBudget);
+  const end = Math.min(cleaned.length, start + maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < cleaned.length ? '…' : '';
+  return `${prefix}${cleaned.slice(start, end).trim()}${suffix}`;
+}
+
+/**
+ * 코드 블록·마크다운 URL·기존 [[위키 링크]] 내부를 제외하고,
+ * 본문 일반 텍스트에서 특정 메모 제목(2글자 이상)이 언급되었는지 탐지하여 주변 문맥을 반환합니다.
+ */
+export function findUnlinkedTitleMention(
+  rawBody: string,
+  targetTitle: string,
+  maxLen = 140
+): { matched: boolean; snippet: string } {
+  const cleanTarget = String(targetTitle || '').trim().replace(/\s+/g, ' ');
+  if (!rawBody || cleanTarget.length < 2) {
+    return { matched: false, snippet: '' };
+  }
+
+  // 보호 대상(코드 블록, 이미지/일반 마크다운 링크 URL, 기존 [[위키 링크]], 단독 URL)을 공백 치환해 오탐 방지
+  const scrubbed = String(rawBody)
+    .replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ')
+    .replace(/\[\[[^\n\]]+?\]\]/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, ' $1 ')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!scrubbed) return { matched: false, snippet: '' };
+
+  const targetLower = cleanTarget.toLowerCase();
+  const scrubbedLower = scrubbed.toLowerCase();
+  let hitIdx = -1;
+
+  if (isAlnumSearchToken(targetLower)) {
+    const escaped = escapeRegExpStr(targetLower);
+    const re = new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i');
+    const m = re.exec(scrubbed);
+    if (m) hitIdx = m.index;
+  } else {
+    hitIdx = scrubbedLower.indexOf(targetLower);
+  }
+
+  if (hitIdx === -1) return { matched: false, snippet: '' };
+
+  const lead = Math.max(24, Math.floor((maxLen - cleanTarget.length) * 0.42));
+  const start = Math.max(0, hitIdx - lead);
+  const end = Math.min(scrubbed.length, start + maxLen);
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < scrubbed.length ? '…' : '';
+  return {
+    matched: true,
+    snippet: `${prefix}${scrubbed.slice(start, end).trim()}${suffix}`,
+  };
+}
+
+/**
+ * 본문 내 코드 블록·URL·이미지·기존 [[위키 링크]]를 건드리지 않고,
+ * 첫 번째로 등장하는 연결되지 않은 제목 언급을 [[targetTitle]] 위키 링크로 안전하게 변환합니다.
+ */
+export function linkFirstUnlinkedMention(
+  rawBody: string,
+  targetTitle: string
+): { body: string; changed: boolean } {
+  const cleanTarget = String(targetTitle || '').trim();
+  if (!rawBody || cleanTarget.length < 2) {
+    return { body: rawBody, changed: false };
+  }
+
+  const protectedBlocks: string[] = [];
+  const maskToken = (match: string) => {
+    const idx = protectedBlocks.length;
+    protectedBlocks.push(match);
+    return `MYNOTEPHPROTECT${idx}END`;
+  };
+
+  let masked = String(rawBody)
+    .replace(/```[\s\S]*?```|`[^`\n]+`/g, maskToken)
+    .replace(/\[\[[^\n\]]+?\]\]/g, maskToken)
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, maskToken)
+    .replace(/\[[^\]]+\]\([^)]*\)/g, maskToken)
+    .replace(/https?:\/\/\S+/gi, maskToken);
+
+  const escaped = escapeRegExpStr(cleanTarget);
+  const targetRe = isAlnumSearchToken(cleanTarget.toLowerCase())
+    ? new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'i')
+    : new RegExp(escaped, 'i');
+
+  let changed = false;
+  masked = masked.replace(targetRe, () => {
+    changed = true;
+    return `[[${cleanTarget}]]`;
+  });
+
+  if (!changed) {
+    return { body: rawBody, changed: false };
+  }
+
+  if (protectedBlocks.length > 0) {
+    masked = masked.replace(/MYNOTEPHPROTECT(\d+)END/g, (_, i) => protectedBlocks[parseInt(i, 10)]);
+  }
+  return { body: masked, changed: true };
+}
+
 /**
  * 메모 제목이 변경되었을 때 다른 메모 본문(코드 블록 제외) 내 [[이전 제목]] 링크를 [[새 제목]]으로 안전하게 갱신합니다.
  */
@@ -1159,4 +1343,12 @@ export function buildKwicSnippet(
   const prefix = start > 0 ? '…' : '';
   const suffix = end < fullClean.length ? '…' : '';
   return `${prefix}${fullClean.slice(start, end).trim()}${suffix}`;
+}
+
+/**
+ * 유휴·백그라운드 전환 시 정규식 임시 캐시를 정리해 힙 메모리를 절감합니다.
+ */
+export function clearFormatterTransientCaches() {
+  tokenBoundaryRegexCache.clear();
+  koreanImeRegexCache.clear();
 }

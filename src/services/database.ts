@@ -302,6 +302,15 @@ function metaRefOf(uid: string) {
   return doc(db, 'user_meta', uid);
 }
 
+// Firestore 보안 규칙(links <= 500개, 각 항목 <= 250자, 잠금 메모는 빈 배열)에 맞춘 위키 링크 배열 생성
+function buildSafeNoteLinks(body: unknown, isLocked: boolean): string[] {
+  if (isLocked || typeof body !== 'string' || !body) return [];
+  return extractWikiLinks(body)
+    .map(l => l.slice(0, 250))
+    .filter(Boolean)
+    .slice(0, 500);
+}
+
 // 메모 데이터 → 인덱스 항목 변환 (목록 표시 및 전체 백링크 추적에 필요한 필드 포함)
 export function toIndexItem(id: string, data: any, shardCategory?: string): NoteIndexItem {
   const cats = getNoteCategories(data);
@@ -405,6 +414,7 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
     .filter(c => c in CATEGORIES);
   const noteRef = doc(collection(db, 'notes'));
   const nowTs = Timestamp.now();
+  const isLocked = !!noteData.locked;
   const fullData = {
     ...noteData,
     uid,
@@ -413,6 +423,7 @@ export async function createNoteWithIndex(noteData: Partial<Note>): Promise<stri
     categories: targetCats,
     tag: getNoteTags(noteData)[0] || null,
     tags: getNoteTags(noteData),
+    links: buildSafeNoteLinks(noteData.body, isLocked),
   };
 
   const applyOfflineCreateFallback = () => {
@@ -507,12 +518,16 @@ export async function updateNoteWithIndex(
     const newTags = updateData.tags !== undefined || updateData.tag !== undefined
       ? getNoteTags({ ...oldNote, ...updateData, category: primaryCat, categories: newCats })
       : getNoteTags({ ...oldNote, category: primaryCat, categories: newCats });
+    const effectiveLocked = updateData.locked !== undefined ? !!updateData.locked : !!oldNote.locked;
+    const effectiveBody = updateData.body !== undefined ? updateData.body : oldNote.body;
+    const shouldSyncLinks = updateData.body !== undefined || updateData.locked !== undefined;
     const data = {
       ...updateData,
       category: primaryCat,
       categories: newCats,
       tag: newTags[0] || null,
       tags: newTags,
+      ...(shouldSyncLinks ? { links: buildSafeNoteLinks(effectiveBody, effectiveLocked) } : {}),
       updatedAt: nowTs
     };
     finalMerged = { ...oldNote, ...data };
@@ -552,12 +567,17 @@ export async function updateNoteWithIndex(
           ? getNoteTags({ ...baseOld, ...updateData, category: primaryCat, categories: newCats })
           : getNoteTags({ ...baseOld, category: primaryCat, categories: newCats });
 
+        const effectiveLocked = updateData.locked !== undefined ? !!updateData.locked : !!baseOld.locked;
+        const effectiveBody = updateData.body !== undefined ? updateData.body : baseOld.body;
+        const shouldSyncLinks = updateData.body !== undefined || updateData.locked !== undefined;
+
         const data = {
           ...updateData,
           category: primaryCat,
           categories: newCats,
           tag: newTags[0] || null,
           tags: newTags,
+          ...(shouldSyncLinks ? { links: buildSafeNoteLinks(effectiveBody, effectiveLocked) } : {}),
           updatedAt: nowTs
         };
         const merged = { ...baseOld, ...data };

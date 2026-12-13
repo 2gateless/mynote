@@ -2088,6 +2088,591 @@
     cursor: pointer;
   }
 
+  /* ── 홈 헤더 & 검색 툴바: Personal RAG AI 챗봇 진입 버튼 ── */
+  .btn-chatbot-header {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 7px 13px;
+    border-radius: 999px;
+    border: 1.5px solid var(--border-color);
+    background: var(--white);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 800;
+    font-family: inherit;
+    cursor: pointer;
+    box-shadow: var(--shadow);
+    transition: background 0.15s, transform 0.12s;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .btn-chatbot-header:hover {
+    background: var(--sky-pale);
+    border-color: var(--sky-dark);
+  }
+  .btn-chatbot-header:active {
+    transform: scale(0.96);
+  }
+  .btn-ai-chatbot-bar {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    border: 1.5px solid var(--sky-deep);
+    background: var(--sky-pale);
+    color: var(--sky-deep);
+    font-size: 12.5px;
+    font-weight: 800;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s, transform 0.12s;
+  }
+  .btn-ai-chatbot-bar:hover {
+    background: var(--sky-light);
+  }
+
+  /* ── 내 메모 기반 멀티턴 AI 챗봇 모달 (Personal RAG) ── */
+  dialog.chatbot-overlay {
+    z-index: 260;
+  }
+  .chatbot-box {
+    background: var(--bg-base);
+    border-radius: 24px 24px 0 0;
+    width: 100%;
+    max-width: 780px;
+    height: 94vh;
+    height: 94dvh;
+    max-height: 96dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-top: 2px solid var(--border-color);
+    box-shadow: 0 -8px 42px rgba(28, 36, 44, 0.25);
+    animation: slideUp 0.2s ease;
+  }
+  @media (min-width: 640px) {
+    .chatbot-box {
+      border-radius: 24px;
+      border: 2px solid var(--border-color);
+      height: min(86dvh, 820px);
+      margin: auto;
+      animation: fadeIn 0.2s ease;
+    }
+  }
+  .chatbot-header {
+    background: var(--white);
+    padding: 12px 16px;
+    border-bottom: 1.5px solid var(--border-color);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .chatbot-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .chatbot-title-wrap h2 {
+    font-size: 17px;
+    font-weight: 800;
+    margin: 0;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .chatbot-scope-select {
+    padding: 4px 8px;
+    border-radius: 9px;
+    border: 1.5px solid var(--sky-dark);
+    background: var(--sky-pale);
+    color: var(--sky-deep);
+    font-size: 12px;
+    font-weight: 700;
+    font-family: inherit;
+    cursor: pointer;
+    outline: none;
+    max-width: 155px;
+  }
+  .chatbot-header-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .chatbot-icon-btn {
+    padding: 6px 10px;
+    border-radius: 9px;
+    border: 1.5px solid var(--border-color);
+    background: var(--white);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 700;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .chatbot-icon-btn:hover {
+    background: #EFECE1;
+  }
+  .chatbot-close-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    border: 1.5px solid var(--border-color);
+    background: var(--bg-base);
+    color: var(--text);
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .chatbot-close-btn:hover {
+    background: #FDEAEA;
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+  .chatbot-status-bar {
+    padding: 6px 16px;
+    background: #EFECE1;
+    border-bottom: 1px solid rgba(28, 28, 30, 0.12);
+    font-size: 11.5px;
+    color: var(--text-light);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .chatbot-status-link {
+    border: none;
+    background: transparent;
+    color: var(--sky-deep);
+    font-size: 11.5px;
+    font-weight: 700;
+    font-family: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+    padding: 0;
+    white-space: nowrap;
+  }
+  .chatbot-messages {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .chatbot-welcome {
+    margin: auto 0;
+    background: var(--white);
+    border: 1.5px solid var(--border-color);
+    border-radius: 18px;
+    padding: 20px 18px;
+    box-shadow: var(--shadow);
+  }
+  .chatbot-welcome-title {
+    font-size: 16px;
+    font-weight: 800;
+    margin-bottom: 6px;
+    color: var(--text);
+  }
+  .chatbot-welcome-desc {
+    font-size: 13px;
+    color: var(--text-light);
+    line-height: 1.55;
+    margin-bottom: 14px;
+  }
+  .chatbot-suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .chatbot-suggest-chip {
+    width: 100%;
+    text-align: left;
+    padding: 10px 13px;
+    border-radius: 12px;
+    border: 1.5px solid var(--sky-mid);
+    background: var(--sky-pale);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    line-height: 1.4;
+    transition: background 0.14s, border-color 0.14s;
+  }
+  .chatbot-suggest-chip:hover {
+    background: var(--sky-light);
+    border-color: var(--sky-dark);
+  }
+  .chat-row {
+    display: flex;
+    flex-direction: column;
+    max-width: 92%;
+  }
+  .chat-row.user {
+    align-self: flex-end;
+    align-items: flex-end;
+  }
+  .chat-row.assistant {
+    align-self: flex-start;
+    align-items: flex-start;
+    width: 100%;
+    max-width: 96%;
+  }
+  .chat-bubble-user {
+    background: var(--text);
+    color: var(--bg-base);
+    padding: 10px 14px;
+    border-radius: 16px 16px 4px 16px;
+    font-size: 14.5px;
+    line-height: 1.5;
+    word-break: break-word;
+    white-space: pre-wrap;
+    box-shadow: var(--shadow);
+  }
+  .chat-bubble-assistant {
+    width: 100%;
+    background: var(--white);
+    color: var(--text);
+    border: 1.5px solid var(--border-color);
+    padding: 14px 16px;
+    border-radius: 16px 16px 16px 4px;
+    font-size: 14.5px;
+    line-height: 1.68;
+    word-break: break-word;
+    box-shadow: var(--shadow);
+  }
+  .chat-bubble-assistant h1,
+  .chat-bubble-assistant h2,
+  .chat-bubble-assistant h3,
+  .chat-bubble-assistant h4 {
+    font-size: 15px;
+    font-weight: 800;
+    margin: 10px 0 6px;
+    color: var(--sky-deep);
+  }
+  .chat-bubble-assistant h1:first-child,
+  .chat-bubble-assistant h2:first-child,
+  .chat-bubble-assistant h3:first-child {
+    margin-top: 0;
+  }
+  .chat-bubble-assistant p {
+    margin: 0 0 8px;
+  }
+  .chat-bubble-assistant p:last-child {
+    margin-bottom: 0;
+  }
+  .chat-bubble-assistant ul,
+  .chat-bubble-assistant ol {
+    margin: 4px 0 8px 18px;
+  }
+  .chat-bubble-assistant li {
+    margin-bottom: 4px;
+  }
+  .chat-stage-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--sky-deep);
+    font-size: 13px;
+    font-weight: 700;
+  }
+  .chat-sources-wrap {
+    margin-top: 11px;
+    padding-top: 9px;
+    border-top: 1px dashed var(--sky-mid);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .chat-sources-label {
+    font-size: 11.5px;
+    font-weight: 800;
+    color: var(--text-light);
+  }
+  .chat-source-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 9px;
+    border-radius: 8px;
+    border: 1px solid var(--sky-dark);
+    background: var(--sky-pale);
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    max-width: 100%;
+  }
+  .chat-source-chip:hover {
+    background: var(--sky-light);
+  }
+  .chat-source-pct {
+    font-size: 10.5px;
+    color: var(--sky-deep);
+    font-weight: 800;
+  }
+  .chatbot-input-bar {
+    background: var(--white);
+    border-top: 1.5px solid var(--border-color);
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .chatbot-input {
+    flex: 1;
+    min-height: 42px;
+    max-height: 120px;
+    padding: 10px 13px;
+    border-radius: 12px;
+    border: 1.5px solid var(--sky-dark);
+    background: var(--sky-light);
+    color: var(--text);
+    font-size: 14.5px;
+    line-height: 1.45;
+    font-family: inherit;
+    resize: none;
+    outline: none;
+  }
+  .chatbot-input:focus {
+    background: var(--white);
+    border-color: var(--sky-deep);
+  }
+  .chatbot-send-btn {
+    height: 42px;
+    padding: 0 16px;
+    border-radius: 12px;
+    border: 1.5px solid var(--border-color);
+    background: var(--text);
+    color: var(--bg-base);
+    font-size: 13.5px;
+    font-weight: 800;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .chatbot-send-btn.abort-mode {
+    background: #FDEAEA;
+    color: var(--danger);
+    border-color: var(--danger);
+  }
+
+  /* ── 상세 화면 챗봇 복귀 배너 & 양방향 링크(Backlinks) 역추적 패널 ── */
+  .chatbot-return-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 14px;
+    padding: 9px 13px;
+    border-radius: 12px;
+    border: 1.5px solid var(--sky-dark);
+    background: var(--sky-pale);
+    color: var(--sky-deep);
+    font-size: 12.5px;
+    font-weight: 700;
+  }
+  .btn-return-chatbot {
+    padding: 5px 11px;
+    border-radius: 8px;
+    border: 1.5px solid var(--sky-deep);
+    background: var(--sky-deep);
+    color: var(--white);
+    font-size: 12px;
+    font-weight: 800;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .note-backlink-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: var(--sky-pale);
+    border: 1px solid var(--sky-mid);
+    color: var(--sky-deep);
+    font-size: 11px;
+    font-weight: 700;
+    margin-right: 6px;
+  }
+  .detail-backlinks-section {
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1.5px dashed var(--sky-mid);
+  }
+  .detail-backlinks-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .detail-backlinks-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: var(--sky-deep);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .backlink-cards-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .backlink-card {
+    width: 100%;
+    text-align: left;
+    padding: 11px 13px;
+    border-radius: 12px;
+    border: 1.5px solid var(--sky-mid);
+    background: var(--white);
+    color: var(--text);
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s, transform 0.12s;
+    box-shadow: 0 2px 8px rgba(90, 144, 176, 0.06);
+  }
+  .backlink-card:hover {
+    background: var(--sky-pale);
+    border-color: var(--sky-dark);
+    transform: translateX(2px);
+  }
+  .backlink-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+  .backlink-card-title {
+    font-size: 13.5px;
+    font-weight: 800;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .backlink-card-meta {
+    font-size: 11.5px;
+    color: var(--text-light);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .backlink-card-snippet {
+    font-size: 12.5px;
+    color: var(--text-light);
+    line-height: 1.5;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .outbound-links-block {
+    margin-top: 12px;
+  }
+  .outbound-links-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .unlinked-mentions-wrap {
+    margin-top: 12px;
+  }
+  .btn-scan-unlinked {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 11px;
+    border-radius: 9px;
+    border: 1.5px dashed var(--sky-dark);
+    background: var(--bg-base);
+    color: var(--sky-deep);
+    font-size: 12px;
+    font-weight: 700;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .btn-scan-unlinked:hover {
+    background: var(--sky-pale);
+  }
+  .unlinked-mention-card {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    border: 1px dashed var(--sky-dark);
+    background: var(--white);
+    margin-top: 7px;
+  }
+  .unlinked-mention-body {
+    flex: 1;
+    min-width: 0;
+    cursor: pointer;
+  }
+  .btn-convert-wikilink {
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1.5px solid var(--sky-deep);
+    background: var(--sky-pale);
+    color: var(--sky-deep);
+    font-size: 11.5px;
+    font-weight: 800;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .btn-convert-wikilink:hover {
+    background: var(--sky-light);
+  }
+  .note-link-create-btn {
+    width: 100%;
+    text-align: left;
+    padding: 10px 12px;
+    margin-bottom: 6px;
+    border-radius: 10px;
+    border: 1.5px dashed var(--sky-deep);
+    background: var(--sky-pale);
+    color: var(--sky-deep);
+    font-size: 13.5px;
+    font-weight: 800;
+    font-family: inherit;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .note-link-create-btn:hover,
+  .note-link-create-btn.active {
+    background: var(--sky-light);
+  }
+
   /* ── Same-Document View Transitions ── */
   /* 전환 애니메이션 중에도 포인터/터치 이벤트가 스냅샷 레이어에 가로채이지 않도록 보장 */
   ::view-transition {

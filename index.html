@@ -80,6 +80,10 @@
         <img src="/src/notes.jpg" alt="MyNote Icon" width="44" height="44" fetchpriority="high" decoding="sync" style="width: 44px; height: 44px; border-radius: 10px; object-fit: cover;">
       </div>
       <div class="folders-actions">
+        <button type="button" class="btn-chatbot-header" id="btn-open-chatbot" title="내 메모 전체를 대상으로 AI와 대화하기" aria-label="내 메모 AI 챗봇 열기">
+          <span aria-hidden="true">💬</span>
+          <span>AI 챗봇</span>
+        </button>
         <button type="button" class="btn-icon-folders" id="btn-toggle-search" title="검색 토글" aria-label="검색 열기 또는 닫기">
           <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/></svg>
         </button>
@@ -91,7 +95,11 @@
       <div class="ai-search-toolbar" id="ai-search-toolbar">
         <button type="button" class="btn-ai-search" id="btn-ai-search" title="의미 기반 시맨틱 검색 및 AI 종합·추론 실행">
           <span>✨</span>
-          <span>AI 의미 검색 · 추론</span>
+          <span>AI 의미 검색</span>
+        </button>
+        <button type="button" class="btn-ai-chatbot-bar" id="btn-open-chatbot-from-search" title="전체 메모 기반 멀티턴 AI 챗봇 열기">
+          <span>💬</span>
+          <span>메모 챗봇</span>
         </button>
         <button type="button" class="btn-ai-config" id="btn-open-ai-config" title="Gemini API 및 임베딩 설정">
           <span>⚙️</span>
@@ -390,6 +398,38 @@
     </div>
     <div class="pin-modal-actions" id="pin-modal-actions">
       <button type="button" class="btn-secondary" id="pin-btn-cancel" style="width:100%">취소</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 내 메모 기반 멀티턴 AI 챗봇 모달 (Personal RAG · Native <dialog>) -->
+<dialog class="modal-overlay chatbot-overlay" id="chatbot-modal" aria-labelledby="chatbot-modal-title">
+  <div class="chatbot-box">
+    <div class="chatbot-header">
+      <div class="chatbot-title-wrap">
+        <h2 id="chatbot-modal-title">🤖 내 메모 챗봇</h2>
+        <select id="chatbot-scope-select" class="chatbot-scope-select" aria-label="챗봇 탐색 범위 선택">
+          <option value="">전체 메모</option>
+        </select>
+      </div>
+      <div class="chatbot-header-actions">
+        <button type="button" class="chatbot-icon-btn" id="btn-chatbot-clear" title="대화 내용 비우고 새로 시작" aria-label="새 대화 시작">🗑️ 새 대화</button>
+        <button type="button" class="chatbot-icon-btn" id="btn-chatbot-config" title="Gemini API 및 일괄 임베딩 설정" aria-label="AI 설정 열기">⚙️</button>
+        <button type="button" class="chatbot-close-btn" id="btn-chatbot-close" title="챗봇 닫기 (Esc)" aria-label="챗봇 닫기">✕</button>
+      </div>
+    </div>
+    <div class="chatbot-status-bar" id="chatbot-status-bar"></div>
+    <div class="chatbot-messages" id="chatbot-messages" role="log" aria-live="polite"></div>
+    <div class="chatbot-input-bar">
+      <textarea
+        id="chatbot-input"
+        class="chatbot-input"
+        rows="1"
+        maxlength="1000"
+        placeholder="내 메모 전체를 대상으로 무엇이든 물어보세요 (예: 그동안 적어둔 운동 루틴 요약해 줘)"
+        aria-label="내 메모 챗봇 질문 입력"
+      ></textarea>
+      <button type="button" class="chatbot-send-btn" id="btn-chatbot-send" title="질문 보내기" aria-label="질문 보내기">전송</button>
     </div>
   </div>
 </dialog>

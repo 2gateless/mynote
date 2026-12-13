@@ -16,6 +16,7 @@ export interface Note {
   body: string;
   images?: NoteImage[];
   keywords?: string;
+  links?: string[];
   pinned?: boolean;
   pinnedAt?: Timestamp | null;
   locked?: boolean;

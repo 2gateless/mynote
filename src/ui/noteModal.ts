@@ -1073,7 +1073,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   function syncActiveNoteLinkItemUI(scrollIntoView = false) {
     if (!noteLinkList) return;
-    const items = noteLinkList.querySelectorAll<HTMLElement>('.note-link-item');
+    const items = noteLinkList.querySelectorAll<HTMLElement>('[data-link-insert]');
     items.forEach((el, idx) => {
       const isAct = idx === activeNoteLinkIndex;
       el.classList.toggle('active', isAct);
@@ -1116,35 +1116,72 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       filtered = scored.map(x => x.note);
     }
 
-    if (filtered.length === 0) {
+    const kwLower = kw.toLowerCase();
+    const hasExactExistingTitle =
+      kw.length > 0 && baseSorted.some(n => (n.title || '').trim().toLowerCase() === kwLower);
+    const canCreateCustomLink = kw.length > 0 && !hasExactExistingTitle && !kw.includes(']]');
+
+    if (filtered.length === 0 && !canCreateCustomLink) {
       visibleNoteLinkTitles = [];
       activeNoteLinkIndex = -1;
-      noteLinkList.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text-light);font-size:13px">`
-        + (kw ? `🔍 "${escHtml(kw)}" 일치하는 메모 제목이 없어요` : '📝 메모가 없어요') + `</div>`;
+      noteLinkList.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text-light);font-size:13px">📝 연결할 메모가 없어요. 위 입력창에 새 메모 제목을 입력하면 바로 [[위키 링크]]를 만들 수 있어요.</div>`;
       return;
     }
 
-    const visible = filtered.slice(0, noteLinkRenderLimit);
-    visibleNoteLinkTitles = visible.map(n => n.title || '');
-    if (activeNoteLinkIndex >= visible.length) {
-      activeNoteLinkIndex = -1;
+    // 동명(같은 제목) 메모 판별: 동일 제목이 2개 이상이면 [[ID|제목]]으로 정확히 구분 연결
+    const titleCountMap = new Map<string, number>();
+    for (const n of baseSorted) {
+      const key = (n.title || '').trim().toLowerCase();
+      if (key) titleCountMap.set(key, (titleCountMap.get(key) || 0) + 1);
     }
 
+    const visible = filtered.slice(0, noteLinkRenderLimit);
+    const actionSpecs: string[] = [];
+    let createBtnHtml = '';
+
+    if (canCreateCustomLink) {
+      actionSpecs.push(kw);
+      const createActiveCls = activeNoteLinkIndex === 0 ? ' active' : '';
+      createBtnHtml =
+        `<button type="button" class="note-link-create-btn${createActiveCls}" data-link-insert="${escHtml(kw)}">` +
+        `<span>➕</span><span>"<b>${escHtml(kw)}</b>" 새 위키 링크([[${escHtml(kw)}]])로 삽입</span>` +
+        `</button>`;
+    }
+
+    const offset = canCreateCustomLink ? 1 : 0;
     const itemsHtml = visible.map((note, idx) => {
       const noteCats = getNoteCategories(note);
+      const catInfo = CATEGORIES[noteCats[0] || note.category];
+      const titleRaw = (note.title || '').trim();
+      const isDuplicateTitle = (titleCountMap.get(titleRaw.toLowerCase()) || 0) > 1;
+      const insertSpec = isDuplicateTitle && note.id ? `${note.id}|${titleRaw}` : titleRaw;
+      actionSpecs.push(insertSpec);
+
       const titleHtml = kw ? highlightKoreanTitleMatch(note.title || '', kw) : escHtml(note.title || '');
-      const activeCls = idx === activeNoteLinkIndex ? ' active' : '';
-      return `<button type="button" class="note-link-item${activeCls}" data-title="${escHtml(note.title)}">`
-        + `<span class="note-link-item-cat" aria-hidden="true">${CATEGORIES[noteCats[0] || note.category]?.icon || '📝'}</span>`
+      const activeCls = idx + offset === activeNoteLinkIndex ? ' active' : '';
+      const dupCatBadge = isDuplicateTitle && catInfo
+        ? `<span class="note-link-item-tag" style="background:#EFECE1;color:var(--text)">${escHtml(catInfo.name)}</span>`
+        : '';
+      return `<button type="button" class="note-link-item${activeCls}" data-link-insert="${escHtml(insertSpec)}">`
+        + `<span class="note-link-item-cat" aria-hidden="true">${catInfo?.icon || '📝'}</span>`
         + `<span class="note-link-item-title">${titleHtml}</span>`
+        + dupCatBadge
         + getNoteTags(note).map(t => `<span class="note-link-item-tag">#${escHtml(t)}</span>`).join('')
         + `</button>`;
     }).join('');
 
+    visibleNoteLinkTitles = actionSpecs;
+    if (activeNoteLinkIndex >= actionSpecs.length) {
+      activeNoteLinkIndex = -1;
+    }
+
     const moreHtml = filtered.length > visible.length
       ? `<button type="button" class="note-link-more-btn" id="note-link-more-btn">더 보기 (${visible.length} / ${filtered.length}개)</button>`
       : '';
-    noteLinkList.innerHTML = itemsHtml + moreHtml;
+    const emptyFilteredHint = filtered.length === 0 && canCreateCustomLink
+      ? `<div style="text-align:center;padding:12px 8px;color:var(--text-light);font-size:12px">기존 메모 중 일치하는 제목은 없지만, 위 버튼이나 Enter로 새 링크를 미리 걸어둘 수 있어요 🔗</div>`
+      : '';
+    noteLinkList.innerHTML = createBtnHtml + itemsHtml + emptyFilteredHint + moreHtml;
     if (resetScroll) {
       noteLinkList.scrollTop = 0;
     }
@@ -1282,7 +1319,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     } else {
       savedNoteLinkPosition = null;
     }
-    showToast(`"${title}" 메모 링크를 삽입했어요 📝`);
+    const pipeIdx = title.indexOf('|');
+    const displayOnly = pipeIdx > 0 ? title.slice(pipeIdx + 1) : title;
+    showToast(`"${displayOnly}" 메모 링크를 삽입했어요 📝`);
   }
 
   function resolveBodyInsertRange(
@@ -1942,7 +1981,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   if (noteLinkList) {
     // 항목 클릭 시 검색 입력창이 먼저 blur되어 모바일 키보드가 내려갔다 다시 올라오는 화면 출렁임 방지
     noteLinkList.addEventListener('mousedown', e => {
-      if ((e.target as HTMLElement).closest('.note-link-item, #note-link-more-btn')) {
+      if ((e.target as HTMLElement).closest('[data-link-insert], #note-link-more-btn')) {
         e.preventDefault();
       }
     });
@@ -1953,8 +1992,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         renderNoteLinkList(noteLinkSearchInput ? noteLinkSearchInput.value : '', false);
         return;
       }
-      const item = (e.target as HTMLElement).closest('.note-link-item') as HTMLElement | null;
-      if (item && item.dataset.title !== undefined) insertNoteLink(item.dataset.title);
+      const item = (e.target as HTMLElement).closest('[data-link-insert]') as HTMLElement | null;
+      if (item && item.dataset.linkInsert !== undefined) insertNoteLink(item.dataset.linkInsert);
     });
   }
 

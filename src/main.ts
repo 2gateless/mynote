@@ -14,7 +14,15 @@ import {
   importNotesFromBackupJson
 } from './services/database';
 import { showToast } from './utils/toast';
-import { stripMarkupForSearch, extractWikiLinks, escHtml, fmtDate, toMillis } from './utils/formatter';
+import {
+  stripMarkupForSearch,
+  extractWikiLinks,
+  escHtml,
+  fmtDate,
+  toMillis,
+  clearFormatterTransientCaches
+} from './utils/formatter';
+import { invalidateBacklinkGraph } from './services/backlinks';
 import {
   initPinModal,
   scheduleInitialPinSetupCheck,
@@ -43,12 +51,14 @@ import {
   hydrateNoteBodiesFromLocalDb,
   releaseNoteBodiesMemoryCache,
   removeNoteBodiesFromLocalDb,
-  upsertNoteBodiesToLocalDb
+  upsertNoteBodiesToLocalDb,
+  pruneOrphanNoteBodies
 } from './services/notesCache';
 import { $, openDialog, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
 import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
 import { initNoteModalModule, NoteModalApi, NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX } from './ui/noteModal';
+import type { ChatbotModalApi } from './ui/chatbotModal';
 
 // 동적 임포트 지연 로더 (네트워크 일시 오류나 새 배포 직후 청크 미스 시 실패 상태가 고착되지 않도록 catch에서 캐시 해제)
 let aiModulePromise: Promise<typeof import('./services/ai')> | null = null;
@@ -87,6 +97,7 @@ let needsLockedEditorReauth = false;
 let isLockedReauthInFlight = false;
 let activeHomeQuickMode: 'recent' | null = null;
 let hasReconciledMetaOnce = false;
+let hasPrunedOrphanBodiesOnce = false;
 let pendingAllNotesSubscription = false;
 let hasNotesLoaded = false;
 
@@ -96,6 +107,37 @@ let lastMetaCounts: Record<string, number> | null = null;
 let searchApi!: SearchModuleApi;
 let listDetailApi!: ListDetailApi;
 let noteModalApi!: NoteModalApi;
+let chatbotApiRef: ChatbotModalApi | null = null;
+let chatbotModulePromise: Promise<ChatbotModalApi> | null = null;
+
+function getChatbot(): Promise<ChatbotModalApi> {
+  if (chatbotApiRef) return Promise.resolve(chatbotApiRef);
+  if (!chatbotModulePromise) {
+    chatbotModulePromise = import('./ui/chatbotModal')
+      .then(mod => {
+        const api = mod.initChatbotModalModule({
+          getAi,
+          ensureSearchIndexReady,
+          ensureAllNotesCache,
+          warmFullBodySearchCache,
+          releaseMemoryCaches: releaseTransientMemoryCaches,
+          openAiConfigModal: () => searchApi.openAiConfigModal(),
+          openNoteFromChatbot: async (noteId, highlightQuery) => {
+            listDetailApi.clearDetailHistory();
+            await listDetailApi.openNoteById(noteId, 'chatbot', false, highlightQuery);
+          },
+          openAddModal: (catId, prefillTitle) => noteModalApi.openAddModal(catId, prefillTitle),
+        });
+        chatbotApiRef = api;
+        return api;
+      })
+      .catch(err => {
+        chatbotModulePromise = null;
+        throw err;
+      });
+  }
+  return chatbotModulePromise;
+}
 
 function computeCountsFromNotes(notes: NoteIndexItem[]): Record<string, number> {
   const counts: Record<string, number> = {};
@@ -192,6 +234,11 @@ function warmFullBodySearchCache() {
 function releaseTransientMemoryCaches() {
   appState.searchIndex = null;
   isSearchIndexDirty = true;
+  appState.notesByTitle = null;
+  isNotesByTitleDirty = true;
+  appState.sortedNotesByTitle = null;
+  invalidateBacklinkGraph();
+  clearFormatterTransientCaches();
   releaseNoteBodiesMemoryCache();
   listDetailApi?.releaseDetailMemoryCache();
   if (aiModulePromise) {
@@ -226,6 +273,7 @@ function updateNotesCache(notes: NoteIndexItem[], persist = true) {
   appState.searchIndex = null;
   appState.notesByTitle = null;
   appState.sortedNotesByTitle = null;
+  invalidateBacklinkGraph();
 
   if (persist) {
     schedulePersistSearchCache(notes);
@@ -322,14 +370,22 @@ function subscribeAllNotesCache() {
       } catch {}
       applyCounts(exactCounts);
       reconcileUserMetaIfNeeded(exactCounts, notes.length);
-      // 구버전 태그(예술/종교·식물/새/곤충) 유휴 시간 1회 영구 마이그레이션
-      const runTagMig = () => {
+      // 구버전 태그 유휴 시간 1회 영구 마이그레이션 및 고아 본문 캐시 자동 청소
+      const runIdleMaintenance = () => {
         migrateLegacyTagsOnce(notes).catch(() => {});
+        if (!hasPrunedOrphanBodiesOnce && appState.currentUser?.uid) {
+          hasPrunedOrphanBodiesOnce = true;
+          const validUnlocked = new Set<string>();
+          for (const item of notes) {
+            if (item?.id && !item.locked) validUnlocked.add(item.id);
+          }
+          pruneOrphanNoteBodies(appState.currentUser.uid, validUnlocked).catch(() => {});
+        }
       };
       if ('requestIdleCallback' in window) {
-        (window as any).requestIdleCallback(runTagMig, { timeout: 3000 });
+        (window as any).requestIdleCallback(runIdleMaintenance, { timeout: 3000 });
       } else {
-        setTimeout(runTagMig, 1200);
+        setTimeout(runIdleMaintenance, 1200);
       }
       // 부팅 시 전체 메모 본문을 RAM에 올리지 않음 (검색창 오픈 시에만 온디맨드 로드하여 편집 메모리 확보)
       if (searchApi?.isSearchWrapOpen()) {
@@ -427,6 +483,7 @@ function clearAuthCache() {
     });
   } catch {}
   document.documentElement.classList.remove('has-cached-auth');
+  chatbotApiRef?.clearChatbotSession();
   clearNotesLocalDb().catch(() => {});
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.clearAiLocalCache(true)).catch(() => {});
@@ -446,9 +503,12 @@ function stopAllSubscriptions() {
   listDetailApi?.releaseDetailMemoryCache();
   pendingAllNotesSubscription = false;
   hasReconciledMetaOnce = false;
+  hasPrunedOrphanBodiesOnce = false;
   closePinModalSilently();
   noteModalApi?.closeImageSubModals();
   noteModalApi?.closeModal(true);
+  chatbotApiRef?.closeChatbotModal(false);
+  chatbotApiRef?.clearChatbotSession();
   searchApi?.closeAiConfigModal();
   closeDialog('export-modal');
   noteModalApi?.closeNoteLinkModal();
@@ -481,6 +541,11 @@ listDetailApi = initListDetailModule({
   getLastCounts: () => lastCounts,
   openEditModal: (note) => noteModalApi.openEditModal(note),
   openAddModal: (catId, prefillTitle) => noteModalApi.openAddModal(catId, prefillTitle),
+  reopenChatbotModal: () => {
+    getChatbot()
+      .then(api => api.openChatbotModal({ resume: true }))
+      .catch(err => showToast('챗봇 열기 실패: ' + (err?.message || '오류')));
+  },
   openSearchFromList: () => {
     if (searchApi.isSearchWrapOpen()) {
       searchApi.exitSearchAndReturn();
@@ -504,6 +569,7 @@ listDetailApi = initListDetailModule({
       appState.searchIndex = null;
       appState.notesByTitle = null;
       appState.sortedNotesByTitle = null;
+      invalidateBacklinkGraph();
       lastCounts = computeCountsFromNotes(appState.allNotesCache);
       try {
         localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
@@ -536,6 +602,7 @@ listDetailApi = initListDetailModule({
       appState.searchIndex = null;
       appState.notesByTitle = null;
       appState.sortedNotesByTitle = null;
+      invalidateBacklinkGraph();
       lastCounts = computeCountsFromNotes(appState.allNotesCache);
       try {
         localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
@@ -609,6 +676,7 @@ function handleCacheNoteUpdated(
       appState.searchIndex = null;
       appState.notesByTitle = null;
       appState.sortedNotesByTitle = null;
+      invalidateBacklinkGraph();
       lastCounts = computeCountsFromNotes(appState.allNotesCache);
       try {
         localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
@@ -743,6 +811,34 @@ if (homeQuickPanel) {
 if (btnHomeQuickAdd) {
   btnHomeQuickAdd.onclick = () => {
     noteModalApi.openAddModal(null);
+  };
+}
+
+// ── 홈 상단 & 검색 바: 내 메모 기반 멀티턴 AI 챗봇 (Personal RAG) 열기
+const btnOpenChatbot = $('btn-open-chatbot');
+const btnOpenChatbotFromSearch = $('btn-open-chatbot-from-search');
+
+if (btnOpenChatbot) {
+  btnOpenChatbot.onclick = () => {
+    getChatbot()
+      .then(api => api.openChatbotModal({ preferredCategoryId: null, resume: api.hasActiveChatHistory() }))
+      .catch(err => showToast('AI 챗봇 로드 실패: ' + (err?.message || '오류')));
+  };
+}
+
+if (btnOpenChatbotFromSearch) {
+  btnOpenChatbotFromSearch.onclick = () => {
+    const q = searchApi.getCurrentQuery();
+    const scopedCat = appState.searchReturnTarget?.catId || appState.currentCat || null;
+    getChatbot()
+      .then(api =>
+        api.openChatbotModal({
+          initialQuery: q || undefined,
+          preferredCategoryId: scopedCat,
+          resume: !q && api.hasActiveChatHistory(),
+        })
+      )
+      .catch(err => showToast('AI 챗봇 로드 실패: ' + (err?.message || '오류')));
   };
 }
 
@@ -1102,6 +1198,13 @@ function computeLogicalNavState(): LogicalNavState {
   // 상세(detail) 화면: 진입 경로(홈 최근메모 / 하부메뉴 목록 / 홈 검색 / 하부메뉴 내 검색)와 위키·백링크 누적 깊이를 합산
   const from = listDetailApi ? listDetailApi.getDetailFrom() : 'list';
   const stackDepth = listDetailApi ? listDetailApi.getDetailHistoryDepth() : 0;
+  if (from === 'chatbot') {
+    const hasCat = Boolean(appState.currentCat && listDetailApi?.getListCatId() === appState.currentCat);
+    return {
+      step: (hasCat ? 2 : 1) + stackDepth,
+      view: `detail:chatbot:${stackDepth}`,
+    };
+  }
   if (from === 'home') {
     return { step: 1 + stackDepth, view: `detail:home:${stackDepth}` };
   }
@@ -1125,6 +1228,10 @@ initPwaNavigation(
   (screen) => {
     if (screen === 'ai-config-modal') {
       searchApi.closeAiConfigModal();
+      return;
+    }
+    if (screen === 'chatbot-modal') {
+      chatbotApiRef?.closeChatbotModal(false);
       return;
     }
     if (screen === 'export-modal') {
@@ -1266,6 +1373,7 @@ window.addEventListener('online', () => {
 // ── PC 사용자를 위한 전역 키보드 단축키 (Ctrl+S 저장, Ctrl+K 또는 / 검색, Esc 닫기/뒤로가기)
 const DIALOG_SCREENS: Record<string, string> = {
   'ai-config-modal': 'ai-config-modal',
+  'chatbot-modal': 'chatbot-modal',
   'export-modal': 'export-modal',
   'pin-modal': 'pin-modal',
   'img-crop-modal': 'img-crop-modal',
@@ -1351,6 +1459,9 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
     if (screen === 'ai-config-modal') {
       e.preventDefault();
       searchApi.closeAiConfigModal();
+    } else if (screen === 'chatbot-modal') {
+      e.preventDefault();
+      chatbotApiRef?.closeChatbotModal(false);
     } else if (screen === 'pin-modal') {
       e.preventDefault();
       closePinModalByBack();

@@ -21,8 +21,17 @@ let dbPromise: Promise<IDBDatabase | null> | null = null;
 const memoryBodyMap = new Map<string, LocalNoteBodyRecord>();
 let isMemoryBodyHydrated = false;
 
-// 검색 미사용 시 전체 본문 힙 메모리를 자동 반납하기 위한 유휴 타이머 (2분)
-const BODY_CACHE_EVICT_MS = 120_000;
+// 검색·챗봇 미사용 시 전체 본문 힙 메모리를 자동 반납하기 위한 적응형 유휴 타이머 (모바일/저사양 45초, 데스크톱 90초)
+function getAdaptiveBodyEvictMs(): number {
+  if (typeof navigator !== 'undefined') {
+    const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+    if (typeof devMem === 'number' && devMem <= 4) return 45_000;
+  }
+  if (typeof window !== 'undefined' && window.innerWidth < 768) {
+    return 45_000;
+  }
+  return 90_000;
+}
 let bodyEvictTimer: ReturnType<typeof setTimeout> | null = null;
 let lastBodyEvictScheduledAt = 0;
 
@@ -36,7 +45,7 @@ function scheduleBodyMemoryEviction(force = false) {
     bodyEvictTimer = null;
     lastBodyEvictScheduledAt = 0;
     releaseNoteBodiesMemoryCache();
-  }, BODY_CACHE_EVICT_MS);
+  }, getAdaptiveBodyEvictMs());
 }
 
 /**
@@ -245,6 +254,50 @@ export async function removeNoteBodiesFromLocalDb(noteIds: string[]): Promise<vo
       tx.onerror = () => resolve();
     } catch {
       resolve();
+    }
+  });
+}
+
+/**
+ * 전체 메모 인덱스가 온전히 동기화된 뒤, 삭제되었거나 잠금 전환된 고아 본문 캐시를
+ * 메모리와 IndexedDB 양쪽에서 정리하여 장기 사용 시에도 스토리지·RAM 누수를 방지합니다.
+ */
+export async function pruneOrphanNoteBodies(
+  uid: string,
+  validUnlockedIds: Set<string>
+): Promise<number> {
+  if (!uid || validUnlockedIds.size === 0) return 0;
+
+  for (const [cachedId, rec] of Array.from(memoryBodyMap.entries())) {
+    if (rec.uid === uid && !validUnlockedIds.has(cachedId)) {
+      memoryBodyMap.delete(cachedId);
+    }
+  }
+
+  const db = await getDb();
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return 0;
+
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BODY_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(BODY_STORE_NAME);
+      const req = store.openCursor();
+      let deletedCount = 0;
+
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const val = cursor.value as Partial<LocalNoteBodyRecord> | undefined;
+        if (val && val.uid === uid && typeof val.id === 'string' && !validUnlockedIds.has(val.id)) {
+          cursor.delete();
+          deletedCount++;
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(deletedCount);
+      tx.onerror = () => resolve(0);
+    } catch {
+      resolve(0);
     }
   });
 }

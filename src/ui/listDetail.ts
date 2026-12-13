@@ -20,8 +20,21 @@ import {
   parseMarkdownBody,
   normalizeWikiLinkKey,
   toggleMarkdownTaskAtIndex,
-  expandKoreanSearchQueryGroups
+  expandKoreanSearchQueryGroups,
+  extractWikiLinkContextSnippet,
+  linkFirstUnlinkedMention
 } from '../utils/formatter';
+import {
+  getBacklinksForNote,
+  getBacklinkCountForNote,
+  getOutboundLinksForBody,
+  findUnlinkedMentionsForNote
+} from '../services/backlinks';
+import {
+  getCachedPlainBodyLower,
+  hydrateNoteBodiesFromLocalDb
+} from '../services/notesCache';
+import { syncMissingNoteBodiesForSearch } from '../services/database';
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
 import { verifyLockPinForNote } from './pinModal';
@@ -37,6 +50,7 @@ export interface ListDetailDeps {
   getLastCounts: () => Record<string, number>;
   openEditModal: (note: Note) => void;
   openAddModal?: (preferredCatId?: string | null, prefillTitle?: string) => void;
+  reopenChatbotModal?: () => void;
   openSearchFromList: () => void;
   closeSearchWrapIfOpen?: () => void;
   restoreSearchScreenIfHasContent: () => boolean;
@@ -276,24 +290,31 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       return toMillis(b.createdAt) - toMillis(a.createdAt);
     });
 
+    const allForBacklinks = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
     const ordered = [...pinned, ...unpinned];
     const sig = `${appState.currentCat || ''}::${appState.currentTag || ''}::${listSortMode}::${ordered
-      .map(n => `${n.id}|${n.title || ''}|${n.pinned ? 1 : 0}|${n.locked ? 1 : 0}|${getNoteTags(n).join(',')}|${toMillis(n.createdAt)}`)
+      .map(n => `${n.id}|${n.title || ''}|${n.pinned ? 1 : 0}|${n.locked ? 1 : 0}|${getNoteTags(n).join(',')}|${toMillis(n.createdAt)}|${allForBacklinks.length > 0 ? getBacklinkCountForNote(n, allForBacklinks) : 0}`)
       .join(';;')}`;
     if (!force && sig === lastRenderedListSignature && content.querySelector('.note-list-item')) {
       return;
     }
     lastRenderedListSignature = sig;
 
-    content.innerHTML = ordered.map(note => `
+    content.innerHTML = ordered.map(note => {
+      const blCount = allForBacklinks.length > 0 ? getBacklinkCountForNote(note, allForBacklinks) : 0;
+      const blBadgeHtml = blCount > 0
+        ? `<span class="note-backlink-badge" title="이 메모를 [[위키 링크]]로 언급한 메모 ${blCount}건">🔗 ${blCount}</span>`
+        : '';
+      return `
       <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
         <div class="note-list-bullet" aria-hidden="true"></div>
         <div class="note-list-info">
           <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
-          <div class="note-list-date">${getNoteTags(note).map(t => tagChipHtml(resolveCategoryForTag(note, t, note.category), t, 'note-list-tag', 'color:var(--sky-dark);font-weight:600;margin-right:6px;cursor:pointer')).join('')}${fmtDate(note.createdAt)}</div>
+          <div class="note-list-date">${getNoteTags(note).map(t => tagChipHtml(resolveCategoryForTag(note, t, note.category), t, 'note-list-tag', 'color:var(--sky-dark);font-weight:600;margin-right:6px;cursor:pointer')).join('')}${blBadgeHtml}${fmtDate(note.createdAt)}</div>
         </div>
         ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
-      </div>`).join('');
+      </div>`;
+    }).join('');
   }
 
   function loadList(catId: string, force = false) {
@@ -441,7 +462,14 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const backBtn = $('detail-back');
     if (backBtn) {
       backBtn.textContent = '←';
-      backBtn.title = detailFrom === 'search' ? '검색 결과로 돌아가기' : (detailFrom === 'home' ? '홈으로 돌아가기' : '목록으로');
+      backBtn.title =
+        detailFrom === 'chatbot'
+          ? 'AI 챗봇 대화로 돌아가기'
+          : detailFrom === 'search'
+            ? '검색 결과로 돌아가기'
+            : detailFrom === 'home'
+              ? '홈으로 돌아가기'
+              : '목록으로';
     }
 
     const content = $('detail-content');
@@ -474,7 +502,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const relatedSlotHtml = !isPartialPreview && !note.locked && note.id
       ? `<div id="detail-related-slot"><div class="detail-related-section"><button type="button" class="btn-find-related" id="btn-find-related-notes"><span>✨</span><span>이 메모와 비슷한 메모 보기</span></button></div></div>`
       : '';
+    const hasChatbotOrigin = detailFrom === 'chatbot' || detailHistoryStack.some(h => h.from === 'chatbot');
+    const chatbotBannerHtml = hasChatbotOrigin
+      ? `<div class="chatbot-return-banner"><span>💬 AI 챗봇에서 열어본 메모입니다</span><button type="button" class="btn-return-chatbot" id="btn-return-to-chatbot">챗봇으로 복귀 ↗</button></div>`
+      : '';
     content.innerHTML = `
+      ${chatbotBannerHtml}
       <div class="detail-meta">
         ${catBadgesHtml}
         ${getNoteTags(note).map(t => tagChipHtml(resolveCategoryForTag(note, t, tagTargetCat), t, 'detail-tag-badge')).join('')}
@@ -565,54 +598,144 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     }
   }
 
+  function highlightTargetMentionHtml(snippetText: string, targetTitle: string): string {
+    if (!snippetText) return '';
+    const cleanTarget = targetTitle.trim();
+    if (!cleanTarget) return escHtml(snippetText);
+    const escaped = cleanTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(\\[\\[(?:[^\\]|]+\\|)?${escaped}\\]\\]|${escaped})`, 'gi');
+    const parts = snippetText.split(re);
+    return parts
+      .map((part, idx) => (idx % 2 === 1 ? `<mark class="search-hl">${escHtml(part)}</mark>` : escHtml(part)))
+      .join('');
+  }
+
   function renderBacklinksForCurrentNote(note: Note, token: number) {
     const noteTitleTrimmed = (note.title || '').trim();
-    if (!noteTitleTrimmed) return;
+    if (!noteTitleTrimmed && !note.body) return;
     (async () => {
       await yieldToMain();
       if (token !== detailRenderToken) return;
       const slot = $('detail-backlinks-slot');
       if (!slot) return;
+
       const allNotes = appState.allNotesCache || [];
-      const normTargetTitle = normalizeWikiLinkKey(noteTitleTrimmed);
-      const targetIdKey = note.id ? `id:${note.id}` : '';
-      const linkPatternLower = `[[${noteTitleTrimmed.toLowerCase()}]]`;
-      const referencingNotes: NoteIndexItem[] = [];
-      for (let i = 0; i < allNotes.length; i++) {
-        if (i > 0 && i % 250 === 0) {
-          await yieldToMain();
-          if (token !== detailRenderToken) return;
-        }
-        const n = allNotes[i];
-        if (!n?.id || n.id === note.id || n.locked) continue;
-        if (Array.isArray(n.links)) {
-          if (
-            (normTargetTitle && n.links.includes(normTargetTitle)) ||
-            (targetIdKey && n.links.includes(targetIdKey))
-          ) {
-            referencingNotes.push(n);
-          }
-        } else if ((n.snippet || '').toLowerCase().includes(linkPatternLower)) {
-          referencingNotes.push(n);
-        }
+      const referencingNotes = noteTitleTrimmed ? getBacklinksForNote(note, allNotes) : [];
+      const titleMap = typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
+      const outboundLinks = !note.locked && note.body
+        ? getOutboundLinksForBody(note.body, note.id, allNotes, titleMap)
+        : [];
+
+      const canScanUnlinked = !note.locked && noteTitleTrimmed.length >= 2 && allNotes.length > 1;
+      if (referencingNotes.length === 0 && outboundLinks.length === 0 && !canScanUnlinked) {
+        slot.innerHTML = '';
+        return;
       }
-      if (referencingNotes.length > 0) {
-        slot.innerHTML = `
-          <div class="detail-backlinks-section" style="margin-top:24px;padding-top:16px;border-top:1.5px dashed var(--sky-mid);">
-            <div style="font-size:12.5px;font-weight:700;color:var(--sky-deep);margin-bottom:8px;display:flex;align-items:center;gap:5px;">
-              <span>🔗</span><span>이 메모를 참조하는 메모 (${referencingNotes.length})</span>
+
+      // 역참조 메모 중 본문 앞 200자(snippet) 이후에 링크가 위치해 문맥 보강이 필요한 상위 후보 수집
+      const deferredContextIds: string[] = [];
+
+      const backlinksHtml = referencingNotes.length > 0
+        ? `
+          <div class="detail-backlinks-head">
+            <div class="detail-backlinks-title">
+              <span>🔗</span><span>이 메모를 언급한 메모 (역방향 링크 · ${referencingNotes.length})</span>
             </div>
-            <div style="display:flex;flex-wrap:wrap;gap:6px;">
-              ${referencingNotes.map(rn => {
-                const cat = CATEGORIES[rn.category];
-                const icon = cat ? cat.icon : '📝';
-                return `<button type="button" class="backlink-chip" data-backlink-id="${escHtml(rn.id)}" style="display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:8px;border:1px solid var(--sky-dark);background:var(--sky-pale);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;">
-                  <span>${icon}</span><span>${escHtml(rn.title || '제목 없음')}</span>
-                </button>`;
+          </div>
+          <div class="backlink-cards-list">
+            ${referencingNotes.map(rn => {
+              const cat = CATEGORIES[rn.category];
+              const catBadge = cat ? `${cat.icon} ${escHtml(cat.name)}` : '📝 메모';
+              const dateStr = fmtDate(rn.updatedAt || rn.createdAt);
+              const cachedFull = noteDetailCache.get(rn.id)?.body;
+              const cachedPlain = getCachedPlainBodyLower(rn.id);
+              const rawSource = cachedFull || rn.snippet || cachedPlain || '';
+              const hasDirectHitInSnip =
+                Boolean(cachedFull) ||
+                (rn.snippet || '').toLowerCase().includes(noteTitleTrimmed.toLowerCase()) ||
+                Boolean(cachedPlain && cachedPlain.includes(noteTitleTrimmed.toLowerCase()));
+
+              if (!hasDirectHitInSnip && (rn.snippet || '').length >= 200 && deferredContextIds.length < 4) {
+                deferredContextIds.push(rn.id);
+              }
+
+              const ctxSource = cachedFull
+                ? cachedFull
+                : (rn.snippet || '').toLowerCase().includes(noteTitleTrimmed.toLowerCase())
+                  ? rn.snippet
+                  : (cachedPlain || rawSource);
+              const snippet = extractWikiLinkContextSnippet(ctxSource, noteTitleTrimmed, note.id, 135);
+              const snippetHtml = snippet
+                ? highlightTargetMentionHtml(snippet, noteTitleTrimmed)
+                : '<span style="opacity:0.75">본문 하단에서 이 메모를 참조하고 있습니다 (탭하여 이동)</span>';
+
+              return `<button type="button" class="backlink-card" data-backlink-id="${escHtml(rn.id)}" data-backlink-focus="${escHtml(noteTitleTrimmed)}">
+                <div class="backlink-card-top">
+                  <span class="backlink-card-title">${cat ? cat.icon + ' ' : '📝 '}${escHtml(rn.title || '제목 없음')}</span>
+                  <span class="backlink-card-meta">${catBadge}${dateStr ? ` · ${escHtml(dateStr)}` : ''}</span>
+                </div>
+                <div class="backlink-card-snippet" data-ctx-for="${escHtml(rn.id)}">${snippetHtml}</div>
+              </button>`;
+            }).join('')}
+          </div>
+        `
+        : '';
+
+      const outboundHtml = outboundLinks.length > 0
+        ? `
+          <div class="outbound-links-block" style="${referencingNotes.length > 0 ? 'margin-top:14px;padding-top:12px;border-top:1px dashed rgba(106,158,186,0.4)' : ''}">
+            <div class="detail-backlinks-title" style="font-size:12.5px;margin-bottom:6px">
+              <span>↗️</span><span>이 메모에서 연결한 메모 (${outboundLinks.length})</span>
+            </div>
+            <div class="outbound-links-chips">
+              ${outboundLinks.map(out => {
+                if (out.resolvedNote) {
+                  const rn = out.resolvedNote;
+                  const cat = CATEGORIES[rn.category];
+                  const icon = cat ? cat.icon : '📝';
+                  return `<button type="button" class="note-link" data-note-id="${escHtml(rn.id)}" title="메모로 이동: ${escHtml(rn.title)}"><span class="note-link-icon" aria-hidden="true">${icon}</span>${escHtml(rn.title || out.label)}</button>`;
+                }
+                return `<button type="button" class="note-link broken" data-broken-title="${escHtml(out.label)}" title="아직 작성되지 않은 메모 — 탭하여 '${escHtml(out.label)}' 새 메모 작성"><span class="note-link-icon" aria-hidden="true">➕</span>${escHtml(out.label)}</button>`;
               }).join('')}
             </div>
           </div>
-        `;
+        `
+        : '';
+
+      const unlinkedTriggerHtml = canScanUnlinked
+        ? `
+          <div class="unlinked-mentions-wrap" id="detail-unlinked-slot">
+            <button type="button" class="btn-scan-unlinked" id="btn-scan-unlinked-mentions">
+              <span>🔍</span><span>링크되지 않은 "${escHtml(noteTitleTrimmed.slice(0, 24))}${noteTitleTrimmed.length > 24 ? '…' : ''}" 언급 역추적</span>
+            </button>
+          </div>
+        `
+        : '';
+
+      slot.innerHTML = `
+        <div class="detail-backlinks-section">
+          ${backlinksHtml}
+          ${outboundHtml}
+          ${unlinkedTriggerHtml}
+        </div>
+      `;
+
+      // 본문 200자 뒤에 위키 링크가 있어 스니펫에 언급 문장이 안 보였던 상위 카드만 비동기로 문맥 보강
+      if (deferredContextIds.length > 0) {
+        for (const refId of deferredContextIds) {
+          if (token !== detailRenderToken) return;
+          try {
+            const fullRef = await getSingleNote(refId);
+            if (token !== detailRenderToken || !fullRef || fullRef.locked || !fullRef.body) continue;
+            rememberDetailCache(fullRef);
+            const richSnip = extractWikiLinkContextSnippet(fullRef.body, noteTitleTrimmed, note.id, 135);
+            if (!richSnip) continue;
+            const targetEl = slot.querySelector(`.backlink-card-snippet[data-ctx-for="${CSS.escape(refId)}"]`);
+            if (targetEl) {
+              targetEl.innerHTML = highlightTargetMentionHtml(richSnip, noteTitleTrimmed);
+            }
+          } catch {}
+        }
       }
     })();
   }
@@ -630,7 +753,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (from === 'list' && currentScreen() === 'list') {
       savedListScrollY = window.scrollY;
     }
-    activeDetailHighlightQuery = from === 'search' && highlightQuery ? highlightQuery.trim() : '';
+    activeDetailHighlightQuery = highlightQuery ? highlightQuery.trim() : '';
 
     const prevNoteId = currentScreen() === 'detail' && appState.currentNote?.id ? appState.currentNote.id : null;
     const prevFrom = detailFrom || 'list';
@@ -813,6 +936,17 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     // 상세 화면 이탈 시 지연 도착한 비동기 getSingleNote가 화면을 덮어쓰지 않도록 렌더 토큰 무효화
     detailRenderToken++;
     inFlightNoteId = null;
+    if (detailFrom === 'chatbot') {
+      if (appState.currentCat && listCatId === appState.currentCat) {
+        showAppScreen('list', { preserveScroll: true });
+      } else {
+        appState.currentCat = null;
+        appState.currentTag = null;
+        showAppScreen('home');
+      }
+      deps.reopenChatbotModal?.();
+      return;
+    }
     if (detailFrom === 'home') {
       appState.currentCat = null;
       appState.currentTag = null;
@@ -909,6 +1043,112 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (targetEl.closest('input.detail-task-cb')) return;
       if (handleTagLink(e, openList)) return;
 
+      if (targetEl.closest('#btn-return-to-chatbot')) {
+        detailHistoryStack = [];
+        detailFrom = 'chatbot';
+        await goBackFromDetail();
+        return;
+      }
+
+      // 온디맨드 '링크되지 않은 언급(숨은 백링크) 역추적' 스캔
+      const scanUnlinkedBtn = targetEl.closest('#btn-scan-unlinked-mentions') as HTMLButtonElement | null;
+      if (scanUnlinkedBtn) {
+        const curNote = appState.currentNote;
+        const curTitle = (curNote?.title || '').trim();
+        if (!curNote?.id || curTitle.length < 2) return;
+        const checkToken = detailRenderToken;
+        scanUnlinkedBtn.disabled = true;
+        scanUnlinkedBtn.innerHTML = '<span>⏳</span><span>전체 메모에서 언급 위치를 역추적 중...</span>';
+        try {
+          const uid = appState.currentUser?.uid || '';
+          if (uid) {
+            await hydrateNoteBodiesFromLocalDb(uid).catch(() => false);
+            await syncMissingNoteBodiesForSearch().catch(() => false);
+          }
+          if (checkToken !== detailRenderToken || appState.currentNote?.id !== curNote.id) return;
+          const allNotes = appState.allNotesCache || [];
+          const alreadyLinked = new Set(getBacklinksForNote(curNote, allNotes).map(n => n.id));
+          const mentions = await findUnlinkedMentionsForNote({
+            targetId: curNote.id,
+            targetTitle: curTitle,
+            allNotes,
+            alreadyLinkedIds: alreadyLinked,
+            getBodyOrSnippet: (item) =>
+              noteDetailCache.get(item.id)?.body ||
+              getCachedPlainBodyLower(item.id) ||
+              item.snippet ||
+              '',
+            isCancelled: () => checkToken !== detailRenderToken || appState.currentNote?.id !== curNote.id,
+          });
+          const unlinkedSlot = $('detail-unlinked-slot');
+          if (!unlinkedSlot || checkToken !== detailRenderToken) return;
+          if (mentions.length === 0) {
+            unlinkedSlot.innerHTML = `<div style="font-size:12px;color:var(--text-light);padding-top:4px">✨ 전체 ${allNotes.length.toLocaleString()}개 메모를 확인한 결과, 링크되지 않은 "${escHtml(curTitle)}" 텍스트 언급이 없습니다.</div>`;
+            return;
+          }
+          unlinkedSlot.innerHTML = `
+            <div class="detail-backlinks-title" style="font-size:12.5px;margin-top:4px;margin-bottom:6px">
+              <span>🔍</span><span>링크되지 않은 언급 발견 (${mentions.length}건)</span>
+            </div>
+            ${mentions.map(({ note: mn, snippet }) => {
+              const cat = CATEGORIES[mn.category];
+              const icon = cat ? cat.icon : '📝';
+              return `
+                <div class="unlinked-mention-card" data-unlinked-card="${escHtml(mn.id)}">
+                  <div class="unlinked-mention-body" data-backlink-id="${escHtml(mn.id)}" data-backlink-focus="${escHtml(curTitle)}" title="탭하여 해당 메모 열기">
+                    <div class="backlink-card-title" style="margin-bottom:3px">${icon} ${escHtml(mn.title || '제목 없음')}</div>
+                    <div class="backlink-card-snippet">${highlightTargetMentionHtml(snippet, curTitle)}</div>
+                  </div>
+                  <button type="button" class="btn-convert-wikilink" data-convert-mention-id="${escHtml(mn.id)}" title="해당 메모의 텍스트 언급을 [[${escHtml(curTitle)}]] 링크로 자동 연결">🔗 [[연결]]</button>
+                </div>
+              `;
+            }).join('')}
+          `;
+        } catch (err: any) {
+          scanUnlinkedBtn.disabled = false;
+          scanUnlinkedBtn.innerHTML = `<span>🔍</span><span>링크되지 않은 "${escHtml(curTitle.slice(0, 24))}" 언급 역추적</span>`;
+          showToast('언급 역추적 실패: ' + (err?.message || '오류'));
+        }
+        return;
+      }
+
+      // 숨은 언급 카드에서 [🔗 [[연결]]] 원탭 위키 링크 변환
+      const convertBtn = targetEl.closest('[data-convert-mention-id]') as HTMLButtonElement | null;
+      if (convertBtn?.dataset.convertMentionId) {
+        const sourceNoteId = convertBtn.dataset.convertMentionId;
+        const curNote = appState.currentNote;
+        const curTitle = (curNote?.title || '').trim();
+        if (!curNote?.id || !curTitle) return;
+        convertBtn.disabled = true;
+        convertBtn.textContent = '연결 중...';
+        try {
+          const sourceFull = await getSingleNote(sourceNoteId);
+          if (!sourceFull || typeof sourceFull.body !== 'string') {
+            showToast('대상 메모를 불러오지 못했어요');
+            return;
+          }
+          const converted = linkFirstUnlinkedMention(sourceFull.body, curTitle);
+          if (!converted.changed) {
+            showToast('이미 링크로 연결되었거나 원문 형식이 달라 직접 편집이 필요해요');
+            convertBtn.remove();
+            return;
+          }
+          const saved = await updateNoteWithIndex(sourceNoteId, { body: converted.body }, sourceFull);
+          const updatedSource: Note = { ...sourceFull, body: converted.body, updatedAt: saved.updatedAt };
+          if (!updatedSource.locked) rememberDetailCache(updatedSource);
+          deps.onCacheNoteUpdated?.(sourceNoteId, { body: converted.body, updatedAt: saved.updatedAt }, detailFrom);
+          showToast(`"${sourceFull.title}" 메모에 [[${curTitle}]] 링크를 연결했어요 🔗`);
+          if (appState.currentNote?.id === curNote.id) {
+            renderBacklinksForCurrentNote(curNote, detailRenderToken);
+          }
+        } catch (err: any) {
+          convertBtn.disabled = false;
+          convertBtn.textContent = '🔗 [[연결]]';
+          showToast('링크 연결 실패: ' + (err?.message || '오류'));
+        }
+        return;
+      }
+
       // 온디맨드 '비슷한 메모 보기' (로컬 벡터 코사인 유사도 계산 · 외부 API 호출 0회)
       const findRelatedBtn = targetEl.closest('#btn-find-related-notes') as HTMLButtonElement | null;
       if (findRelatedBtn) {
@@ -954,7 +1194,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
       const backlinkBtn = targetEl.closest('[data-backlink-id]') as HTMLElement | null;
       if (backlinkBtn?.dataset.backlinkId) {
-        openNoteById(backlinkBtn.dataset.backlinkId, detailFrom || 'list', true);
+        const focusTerm = backlinkBtn.dataset.backlinkFocus || '';
+        openNoteById(backlinkBtn.dataset.backlinkId, detailFrom || 'list', true, focusTerm);
         return;
       }
       const brokenLink = targetEl.closest('.note-link.broken[data-broken-title]') as HTMLElement | null;

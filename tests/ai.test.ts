@@ -23,6 +23,10 @@ import {
   upsertVectorNoteCache,
   findRelatedNotesByLocalVector,
   releaseVectorMemoryCache,
+  isBroadSynthesisQuery,
+  buildContextualSearchQuery,
+  extractTemporalFilterHint,
+  getNotesRagCoverageStats,
   EMBEDDING_VERSION,
   EMBEDDING_DIM
 } from '../src/services/ai';
@@ -221,5 +225,59 @@ describe('ai 서비스 순수 함수', () => {
     releaseVectorMemoryCache();
     appState.allNotesCache = [];
     appState.currentUser = null;
+  });
+
+  it('isBroadSynthesisQuery는 전체 메모 대상 요약·루틴·정리 질문을 광범위 종합 질문으로 판별해야 한다', () => {
+    expect(isBroadSynthesisQuery('내가 그동안 운동 루틴에 대해 적어둔 내용 요약해 줘')).toBe(true);
+    expect(isBroadSynthesisQuery('건강 관련 메모 전부 모아줘')).toBe(true);
+    expect(isBroadSynthesisQuery('어제 주차 위치 어디야?')).toBe(false);
+  });
+
+  it('buildContextualSearchQuery는 멀티턴 후속 질문에 직전 대화의 핵심 주제어를 결합해야 한다', () => {
+    const prevQueries = ['내가 그동안 운동 루틴에 대해 적어둔 내용 요약해 줘'];
+    const expanded = buildContextualSearchQuery('그중에서 하체만 따로 정리해 줘', prevQueries);
+    expect(expanded).toContain('하체');
+    expect(expanded).toContain('운동');
+    expect(expanded).toContain('루틴');
+  });
+
+  it('extractTemporalFilterHint는 연도 및 상대 기간(최근 한 달·올해·작년) 표현을 시간 범위로 파싱해야 한다', () => {
+    const fixedNow = new Date(2026, 11, 13, 12, 0, 0).getTime();
+    const year2025 = extractTemporalFilterHint('2025년에 읽은 책 메모 알려줘', fixedNow);
+    expect(year2025?.afterMs).toBe(new Date(2025, 0, 1, 0, 0, 0, 0).getTime());
+    expect(year2025?.beforeMs).toBe(new Date(2025, 11, 31, 23, 59, 59, 999).getTime());
+
+    const lastMonth = extractTemporalFilterHint('최근 한 달 동안 기록한 메모 요약해 줘', fixedNow);
+    expect(lastMonth?.afterMs).toBeLessThan(fixedNow);
+    expect(lastMonth?.preferRecent).toBe(true);
+  });
+
+  it('getNotesRagCoverageStats는 전체 메모 수와 현재 모델 임베딩 완료 건수를 정확히 집계해야 한다', () => {
+    appState.allNotesCache = [
+      {
+        id: '1',
+        title: '운동 1',
+        category: 'ref_others',
+        tag: '건강',
+        snippet: '',
+        embeddingModel: EMBEDDING_VERSION,
+        embeddingUpdatedAt: 1700000000000,
+      },
+      {
+        id: '2',
+        title: '운동 2',
+        category: 'memory',
+        tag: '',
+        snippet: '',
+        embeddingModel: null,
+        embeddingUpdatedAt: null,
+      },
+    ];
+    const allStats = getNotesRagCoverageStats(null);
+    expect(allStats).toEqual({ totalNotesCount: 2, indexedEmbeddedCount: 1 });
+
+    const catStats = getNotesRagCoverageStats('ref_others');
+    expect(catStats).toEqual({ totalNotesCount: 1, indexedEmbeddedCount: 1 });
+    appState.allNotesCache = [];
   });
 });
