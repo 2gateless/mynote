@@ -1,19 +1,44 @@
-# 📒 MyNote (v2.4) — 클라우드 동기화 & 하이브리드 AI 세컨드 브레인
+# 📒 MyNote (v2.5) — 클라우드 동기화 & 하이브리드 AI 세컨드 브레인
 
-**MyNote**는 빠르고 직관적인 마크다운 메모 관리와 **Google Firebase 실시간 오프라인·클라우드 동기화**, 그리고 **Google Gemini 기반 의미론적 벡터 검색(Semantic Search) · RAG(검색 증강 생성) · AI 태그/키워드 추천 · AI OCR**을 결합한 개인 지식 관리(PKM) 웹 애플리케이션(PWA)입니다.
+**MyNote**는 빠르고 직관적인 마크다운 메모 관리와 **Google Firebase 실시간 오프라인·클라우드 동기화**, **1,400+ 전체 메모 기반 멀티턴 AI 챗봇(Personal RAG) · 시맨틱 검색 · AI 태그/키워드 추천 · AI OCR**, 그리고 **양방향 링크(Backlinks) 역추적**을 결합한 개인 지식 관리(PKM) 웹 애플리케이션(PWA)입니다.
 
 ---
 
-## 🚀 최근 주요 업데이트 (What's New in v2.4)
+## 🚀 최근 주요 업데이트 (What's New in v2.5)
 
-### 1. ⚡ 무깜빡임 0ms 시동 & 홈 빠른 접근 (`🕒 최근 메모` · `✏️ 새 메모`)
+### 1. 🤖 내 메모 기반 멀티턴 AI 챗봇 (Personal RAG — 전체 메모 대상)
+- **전용 대화형 챗봇 UI (`chatbotModal.ts`)**:
+  - 홈 상단 헤더의 **`💬 AI 챗봇`** 버튼과 검색 바의 **`💬 메모 챗봇`** 버튼으로 즉시 실행할 수 있으며, 검색창에 입력해 둔 질문이 있으면 챗봇으로 자동 전달되어 바로 답변을 시작합니다.
+  - 탐색 범위를 **전체 메모** 또는 **특정 카테고리 폴더**로 전환할 수 있고, 원탭 추천 질문 칩 및 답변 중 **`■ 중단`**(AbortController)을 지원합니다.
+- **1,400+ 전체 메모 대상 광범위 요약 & 멀티턴 맥락 추론 (`ai.ts`, `aiScoring.ts`)**:
+  - *"내가 그동안 운동 루틴에 대해 적어둔 내용 요약해 줘"* 같은 광범위 종합 질문을 자동 감지(`isBroadSynthesisQuery`)하여 로컬 의미 벡터(`Float32Array`) + 전체 본문 BM25 하이브리드 색인 + 기간 힌트(`올해`, `작년`, `최근 한 달` 등)로 상위 **최대 10건**의 연관 메모를 폭넓게 수집하고 배치 하이드레이션으로 원문을 읽어와 체계적으로 정리합니다.
+  - *"그중에서 하체만 따로 정리해 줘"* 같은 후속 질문 시 직전 질문의 핵심 주제어와 참조 메모를 로컬에서 자동 결합(`buildContextualSearchQuery`)해 맥락이 끊기지 않는 멀티턴 대화를 이어갑니다.
+  - 답변 속 **`[[메모 제목]]`** 링크나 하단 **`📚 참조 메모`** 칩을 탭하면 해당 메모 상세 화면으로 즉시 이동하며, 상단 **`챗봇으로 복귀 ↗`** 배너나 뒤로가기(`←`)로 직전 대화와 스크롤 위치 그대로 복귀합니다.
+
+### 2. 🔗 양방향 링크 (Backlinks) 역추적 · 문맥 미리보기 · 숨은 언급 원탭 연결
+- **`[[다른 메모 제목]]` 연결 및 새 위키 링크 선(先)생성 (`noteModal.ts`, `database.ts`)**:
+  - 본문 입력 중 `[[` 입력 또는 **`메모링크`**(`Ctrl+L`) 모달에서 한글 초성·연음 실시간 검색으로 기존 메모를 연결할 수 있으며, 아직 작성하지 않은 제목도 **`➕ 새 위키 링크([[제목]])로 삽입`**해 먼저 연결해 둘 수 있습니다(동명 메모가 여러 개일 때는 `[[ID|제목]]`으로 자동 구분).
+  - 메모 생성·수정 시 `notes` 원본 문서와 `note_index` 샤드 양쪽에 정규화된 `links` 배열을 일관되게 동기화하며, 잠금 메모는 보안상 링크를 비공개 처리합니다.
+- **O(1) 역방향 링크 그래프 & 상세 역추적 패널 (`backlinks.ts`, `listDetail.ts`, `formatter.ts`)**:
+  - **목록 백링크 배지**: 다른 메모에서 참조된 메모에는 목록에 **`🔗 N`** 배지가 표시됩니다.
+  - **언급 문맥 미리보기 카드**: 상세 화면 하단 **`🔗 이 메모를 언급한 메모`**에서 어느 문장에서 어떻게 언급되었는지 주변 문맥 스니펫과 하이라이트를 함께 보여주며, 카드 클릭 시 해당 메모의 언급 위치로 자동 스크롤·강조 이동합니다.
+  - **정방향 링크 모아보기 & 숨은 언급 역추적**: 본문에서 연결한 메모(`↗️`)와 미작성(`➕`) 링크를 하단에서 한눈에 확인하고, **`🔍 링크되지 않은 언급 역추적`**으로 `[[...]]` 없이 제목이 텍스트로 언급된 메모를 찾아 **`🔗 [[연결]]`** 원탭으로 위키 링크로 자동 변환할 수 있습니다.
+
+### 3. ✏️ 메모 추가·수정 공간 확대 & 앱 전반 메모리 효율화
+- **더 넓고 쾌적한 메모 편집 공간 (`style.css`)**:
+  - 본문 입력창(`#note-body`) 높이를 모바일 `clamp(240px, 48dvh, 480px)`, PC/태블릿 `clamp(340px, 52dvh, 560px)`로 확대하고, 메모 모달 최대 가로 폭을 `760px`(최대 높이 모바일 `97dvh`, PC `92dvh`)로 넓혔습니다.
+- **지연 로드 · 저할당 검색 · 적응형 메모리 반납 (`chatbotModal.ts`, `ai.ts`, `notesCache.ts`, `main.ts`)**:
+  - 챗봇 UI를 별도 지연 로드 청크(`chatbotModal.js`)로 분리해 미사용 시 초기 번들 및 상시 RAM 점유를 `0`으로 유지하며, 대화 히스토리는 최대 24개 메시지 슬라이딩 상한과 경량 출처 메타만 유지합니다.
+  - 1,400+ 메모 하이브리드 검색 루프의 단명 객체/Set 할당을 `Uint8Array` 재사용 버퍼로 대체해 GC 부하를 줄였고, 모바일/저메모리 기기의 유휴 캐시 반납 주기를 **45초**로 단축하고 유휴 시간에 삭제·잠금된 고아 본문 캐시를 IndexedDB에서 자동 청소(`pruneOrphanNoteBodies`)합니다.
+
+### 4. ⚡ 무깜빡임 0ms 시동 & 홈 빠른 접근 (`🕒 최근 메모` · `✏️ 새 메모`)
 - **초기 실행 깜빡임(FOUC) 제거 & 오프라인 우선 시동**:
   - JS 번들(Firebase SDK 등)이 로드되기 전 첫 페인트(`0ms`)에 인라인 부트스트랩 스크립트와 `localStorage` 캐시로 사용자 프로필·전체 메모 수·폴더별 카운트를 즉시 복원하고, 이어서 IndexedDB 영구 캐시로 전체 메모 인덱스를 고속 로드합니다.
   - 서비스 워커(`public/sw.js`)가 방문한 앱 셸과 정적 에셋을 캐싱하며, 새 배포 감지 시 새로고침 알림과 해시 청크 로드 실패 자동 복구(`vite:preloadError`)를 지원합니다.
 - **홈 퀵 탭 & 플로팅 빠른 메모**:
   - 홈 상단의 **`🕒 최근 메모`**(최근 작성·수정한 메모 즉시 열기) 패널과 우측 하단 **`✏️ 새 메모`** 플로팅 버튼(FAB)으로 단계 이동 없이 바로 메모를 찾거나 기록할 수 있습니다.
 
-### 2. 📷 카메라 직접 촬영 · 종이문서 스캔/다듬기 · AI OCR & 모바일 파일 복구
+### 5. 📷 카메라 직접 촬영 · 종이문서 스캔/다듬기 · AI OCR & 모바일 파일 복구
 - **4가지 이미지·문서 입력 워크플로 (`#img-source-modal`)**:
   1. **카메라로 직접 촬영**: 모바일 후면 카메라(`capture="environment"`)로 문서를 바로 촬영 후 다듬기 편집기로 연결합니다.
   2. **사진 보관함에서 바로 올리기**: 갤러리·파일에서 이미지를 선택해 즉시 압축·업로드합니다.
@@ -25,7 +50,7 @@
   - Android/iOS에서 외부 카메라·클라우드 갤러리 복귀 직후 임시 `content://` URI 권한이 만료되어 발생하는 읽기 실패를 막기 위해, `change` 이벤트 즉시 `snapshotImageInputToBlob()`으로 인메모리 바이트 스냅샷을 확보하고 `arrayBuffer` → `FileReader`(`slice(0)` 재시도 포함) → `Response` → 디코더 다단계 폴백으로 복구합니다.
   - `사진 보관함에서 바로 올리기` 선택 시 여러 장의 사진을 한꺼번에 다중 선택하여 커서 위치에 순차 삽입할 수 있습니다.
 
-### 3. 🎯 에디터 커서 상태 머신 & 빠른 마크다운 서식 · AI 메타 추천
+### 6. 🎯 에디터 커서 상태 머신 & 빠른 마크다운 서식 · AI 메타 추천
 - **정밀 커서 위치 보존 상태 머신 (`bodyInsertState.ts`)**:
   - 외부 창/앱에서 이미지를 복사해 돌아와 본문을 클릭하거나 모바일 클립보드·컨텍스트 메뉴·파일 피커를 경유할 때도 커서가 최상단(`0`)으로 초기화되지 않도록 순수 상태 머신(`BodyInsertController`)으로 커서 범위를 추적합니다.
   - 이미지 붙여넣기(`Ctrl+V`) 및 삽입 즉시 클릭한 자리에 업로드 표시자를 선삽입하고 완료 시 제자리에서 `![이미지](url)`로 치환하여 업로드 중 타이핑이나 스크롤이 발생해도 위치가 어긋나지 않습니다.
@@ -35,14 +60,14 @@
 - **`✨ AI 추천` 자동 분류**:
   - 작성 중인 제목과 본문을 분석해 선택된 카테고리에 맞는 **하위 태그**와 **검색용 키워드**를 원클릭으로 추천·적용합니다.
 
-### 4. 🖼️ 모바일 안전 이미지 클립보드 복사 · 전용 뷰어 & 백업 · 삭제 실행 취소
+### 7. 🖼️ 모바일 안전 이미지 클립보드 복사 · 전용 뷰어 & 백업 · 삭제 실행 취소
 - **모바일·데스크톱 호환 이미지 복사 (`📋 복사`)**:
   - 전체화면 이미지 뷰어(`imageViewer.ts`) 하단 바 및 우클릭/길게 누르기 Popover 메뉴에서 **`📋 이미지 복사`**, **`⬇️ 저장`**, **`📤 공유`**를 지원합니다. 사전 PNG 변환과 CORS 타임아웃 폴백(`storage-cors.json` 포함)으로 클립보드 멈춤 현상을 제거했으며, 터치 환경에서는 의도치 않은 자동 확대를 막고 명시적 줌 조작을 지원합니다.
 - **인앱 로컬 백업 내보내기·복원 (`📥 백업`) & 삭제 실행 취소(Undo)**:
   - 홈 유저바의 **`📥 백업`** 메뉴에서 전체 메모를 **JSON(`.json`)** 또는 **미분류 포함 카테고리별 통합 Markdown(`.md`)**으로 저장하고, 이전 백업 JSON 파일에서 누락된 메모를 안전하게 **가져오기(복원)** 하거나 **4자리 잠금 암호(PIN) 변경**을 수행할 수 있습니다.
   - 메모 삭제 및 임시저장 비우기 시 다른 일반 알림에 덮이지 않는 액션 토스트(**`↩ 실행 취소`**) 유예 시간을 제공합니다.
 
-### 5. 🌐 Modern Web 표준(`dialog`, `Popover`, `View Transitions`, A11y) & 하이브리드 AI 검색
+### 8. 🌐 Modern Web 표준(`dialog`, `Popover`, `View Transitions`, A11y) & 하이브리드 AI 검색
 - **네이티브 Top Layer & 렌더링 최적화**:
   - 모든 모달과 뷰어에 네이티브 `<dialog>`(`showModal()`), 토스트·컨텍스트 메뉴에 **Popover API**, 화면 전환에 `document.startViewTransition()`, 대량 목록에 `content-visibility: auto`, 긴 작업에 `scheduler.yield()`(`yieldToMain`)를 적용했습니다.
 - **PWA 다단계 뒤로가기 히스토리 스택 & 첫화면 단독 종료 보장 (`pwa.ts`)**:
@@ -83,7 +108,8 @@
 1. **전체 본문·임베딩 벡터의 상시(Permanent) RAM 적재 절대 금지**
    - 상시 메모리(`appState.allNotesCache`)에는 경량 인덱스 메타데이터(제목·카테고리·태그·키워드·200자 `snippet`·`links`)만 유지합니다.
    - 전체 본문 맵(`notesCache.ts`의 `memoryBodyMap`)과 AI 벡터 맵(`ai.ts`의 `memoryVectorMap`)을 앱 부팅 직후 자동으로 메모리에 올리거나 백그라운드 전체 동기화를 돌리지 마세요.
-   - 반드시 **사용자가 검색창을 열었을 때만 온디맨드로 로드**하고, **① 검색창 닫기, ② 2분 유휴 타이머 만료, ③ 메모 작성·수정 모달(`#note-modal`) 오픈 즉시** 인메모리 캐시를 비워(`releaseTransientMemoryCaches`) 가용 RAM을 확보해야 합니다.
+   - 반드시 **사용자가 검색창·챗봇·숨은 언급 역추적을 실행했을 때만 온디맨드로 로드**하고, **① 검색창·챗봇 닫기, ② 적응형 유휴 타이머 만료(모바일/저사양 45초, 데스크톱 90초), ③ 메모 작성·수정 모달(`#note-modal`) 오픈 및 백그라운드 전환 즉시** 인메모리 파생 캐시(`searchIndex`, `notesByTitle`, `backlinkGraph`, 정규식 캐시, 벡터·본문 맵)를 일괄 비워(`releaseTransientMemoryCaches`) 가용 RAM을 확보해야 합니다.
+   - 챗봇 모듈(`chatbotModal.ts`)은 동적 `import()` 지연 로드를 유지하고 대화 내역에 메모 원문 전체를 보관하지 않으며, 전체 인덱스 로드 완료 후 유휴 시간에 `pruneOrphanNoteBodies()`로 삭제·잠금된 고아 본문 캐시를 IndexedDB에서 정리합니다.
 2. **검색 색인(`appState.searchIndex`) 내 전체 본문 문자열 중복 결합 금지**
    - `appState.searchIndex`에 전체 본문(`plainLower`)을 문자열 결합하여 저장하면 `memoryBodyMap`과 본문이 2~3중으로 힙에 복제됩니다.
    - `searchIndex.text`에는 경량 메타데이터(제목·200자 스니펫·키워드·태그)만 담고, 200자 이후 본문은 검색 필터링 시점에 `getCachedPlainBodyLower(id)`를 참조로만 조회하세요.
@@ -93,7 +119,7 @@
    - `visualViewport` 리사이즈 시 입력칸 가시성 보정은 **실제 소프트 키보드가 올라와 뷰포트 높이가 `80px` 이상 줄어들었을 때(`prevHeight - vv.height > 80`)만 1회** 실행해야 합니다. 미세 임계값이나 `#note-body` 포커스 연속 타이머를 걸면 손가락 스크롤 중 화면이 커서 위치로 강제 복귀하여 스크롤이 먹통이 됩니다.
    - `#note-body`에서 매 키 입력·터치 스크롤(`input`, `keyup`, `touchmove` 등)마다 DOM 레이아웃 측정(`getComputedStyle`, `caretMirrorEl`)을 수행하지 마세요.
 5. **모바일 키보드 가시 영역을 고려한 반응형 본문 높이 유지**
-   - `.form-textarea`(`#note-body`)에 모바일 가시 영역보다 큰 고정 `min-height`를 주면 내부 `textarea` 스크롤과 외부 `.modal` 스크롤이 충돌(Nested Scroll Trap)합니다. `clamp(190px, 38dvh, 360px)`처럼 `dvh` 기반 반응형 높이를 유지하세요.
+   - `.form-textarea`(`#note-body`)에 모바일 가시 영역보다 큰 고정 `min-height`를 주면 내부 `textarea` 스크롤과 외부 `.modal` 스크롤이 충돌(Nested Scroll Trap)합니다. 모바일 `clamp(240px, 48dvh, 480px)` / PC `clamp(340px, 52dvh, 560px)`처럼 `dvh` 기반 반응형 높이를 유지하세요.
 6. **커서 삽입 상태 머신(`bodyInsertState.ts`) 및 이미지 비트맵·스냅샷 즉시 해제 준수**
    - 비활성 창 클릭 복귀·외부 파일 피커·비동기 업로드 경유 시 커서 위치 계산은 임의 전역 변수 대신 `BodyInsertController`(`bodyInsertState.ts`)와 선삽입 플레이스홀더 치환 규약을 따르며, `tests/noteModalCursor.test.ts` 회귀 테스트를 항상 통과해야 합니다.
    - 모바일 파일 피커(`input[type="file"]`)의 `File` 객체는 비동기 모달을 열기 전에 `snapshotImageInputToBlob()`(`imageFileReader.ts`)으로 즉시 바이트 스냅샷을 확보하고, 크롭·압축용 `HTMLCanvasElement` / `ImageBitmap` / Object URL은 사용 직후 크기를 `0×0`으로 리셋 및 `revokeObjectURL`로 즉시 해제하세요.
@@ -163,34 +189,37 @@ mynote/
 │   ├── style.css               # 디자인 시스템, Top Layer 애니메이션, 크롭/뷰어·반응형·접근성 스타일시트
 │   ├── services/
 │   │   ├── firebase.ts         # Firebase 앱, Auth, Firestore 오프라인 영구 캐시(persistentLocalCache)
-│   │   ├── notesCache.ts       # IndexedDB 기반 메모 인덱스 및 온디맨드 본문(note_bodies) 캐시 레이어
-│   │   ├── ai.ts               # Gemini 임베딩, 하이브리드 검색, RAG 스트리밍, AI 태그/키워드 추천 & OCR
+│   │   ├── notesCache.ts       # IndexedDB 기반 메모 인덱스·온디맨드 본문(note_bodies) 캐시 및 고아 레코드 GC
+│   │   ├── backlinks.ts        # O(1) 지연 양방향 링크(Backlinks) 그래프 인덱스 및 숨은 언급 비블로킹 역추적
+│   │   ├── ai.ts               # Gemini 임베딩, 저할당 하이브리드 검색, 멀티턴 Personal RAG 챗봇, 태그 추천 & OCR
 │   │   ├── aiConfig.ts         # Gemini API 키·프록시 설정 및 AES-GCM 클라우드 암호화 동기화
-│   │   ├── aiScoring.ts        # 벡터 코사인 유사도 및 Okapi BM25 하이브리드 랭킹 계산
+│   │   ├── aiScoring.ts        # 벡터 코사인 유사도, Okapi BM25 랭킹, 멀티턴 쿼리 확장 및 기간 힌트 파싱
 │   │   ├── auth.ts             # Google OAuth 인증 및 허용 계정 검증
-│   │   └── database.ts         # Firestore 트랜잭션 CRUD, 오버플로우 샤딩 및 레거시 태그 자동 마이그레이션
+│   │   └── database.ts         # Firestore 트랜잭션 CRUD, 오버플로우 샤딩, links 동기화 및 레거시 태그 마이그레이션
 │   ├── ui/
 │   │   ├── dom.ts              # 네이티브 <dialog> 헬퍼, scheduler.yield 래퍼, 스크롤 보존 커서 삽입
 │   │   ├── bodyInsertState.ts  # 본문 커서 추적 및 비동기 이미지 플레이스홀더 치환 순수 상태 머신
 │   │   ├── caretScroll.ts      # 에디터 커서 위치 가시성 및 모바일 소프트 키보드 스크롤 보정
-│   │   ├── listDetail.ts       # 카테고리 목록, 상세 뷰(인터랙티브 체크리스트/백링크/하이브리드 복사/삭제 Undo)
+│   │   ├── chatbotModal.ts     # 지연 로드 내 메모 기반 멀티턴 AI 챗봇(Personal RAG) 모달 UI 컨트롤러
+│   │   ├── listDetail.ts       # 카테고리 목록(백링크 배지), 상세 뷰(양방향 링크 문맥·숨은 언급 연결·체크리스트·Undo)
 │   │   ├── noteDraft.ts        # 새 메모·편집 메모 비파괴 로컬 임시저장(Draft) 컨트롤러
-│   │   ├── noteModal.ts        # 메모 작성·수정, 빠른 서식 바, AI 추천/OCR, 한글 메모링크
+│   │   ├── noteModal.ts        # 메모 작성·수정, 빠른 서식 바, AI 추천/OCR, 한글 메모링크 및 새 링크 선생성
 │   │   ├── voiceInput.ts       # Web Speech API 기반 연속 음성 입력 컨트롤러
 │   │   ├── imageCropModal.ts   # 카메라/문서 사진 자동 트림, 8방향 자유 자르기, 선명화, 90° 회전, OCR 연동
 │   │   ├── imageViewer.ts      # 멀티터치/명시적 줌, 드래그 팬, 모바일 안전 이미지 복사·저장·공유 뷰어
-│   │   ├── search.ts           # 실시간 키워드 검색, 폴더 내 검색, 하이브리드 검색 & 온디맨드 RAG UI
+│   │   ├── search.ts           # 실시간 키워드 검색, 폴더 내 검색, 하이브리드 검색 & 챗봇 연계 UI
 │   │   └── pinModal.ts         # PBKDF2 4자리 PIN 설정/검증, 5회 실패 24시간 잠금 및 보안 통지
 │   ├── utils/
-│   │   ├── formatter.ts        # 마크다운·체크리스트·KaTeX·동영상 파서, [[위키 링크]], 한글 IME 초성/연음 매칭
+│   │   ├── formatter.ts        # 마크다운·체크리스트·KaTeX·동영상 파서, [[위키 링크]] 문맥/변환, 한글 초성/연음 매칭
 │   │   ├── image.ts            # 이미지 리사이징·압축 및 Firebase Storage 업로드/삭제
 │   │   ├── imageFileReader.ts  # 모바일 NotReadableError 방지 즉시 스냅샷 캡처 및 다단계 이미지 파일 리더
 │   │   ├── imagePaths.ts       # 메모 본문 및 첨부 배열에서 Storage 이미지 경로 추출
 │   │   └── toast.ts            # Popover Top Layer 기반 알림 및 실행 취소(Undo 액션) 토스트
 │   └── types/
 │       └── index.ts            # Note, NoteIndexItem 등 TypeScript 인터페이스 정의
-├── tests/                      # Vitest 단위 및 회귀 방지 테스트 스위트
-│   ├── ai.test.ts              # 하이브리드 검색·임베딩·AI 유틸 테스트
+├── tests/                      # Vitest 단위 및 회귀 방지 테스트 스위트 (9개 파일 · 75개 테스트)
+│   ├── ai.test.ts              # 하이브리드 검색·임베딩·멀티턴 쿼리 확장·기간 힌트·AI 유틸 테스트
+│   ├── backlinks.test.ts       # O(1) 역방향 링크 그래프·문맥 스니펫·숨은 언급 탐지 및 원탭 변환 테스트
 │   ├── database.test.ts        # 카테고리/태그 정규화·인덱스 샤딩·이미지 경로 테스트
 │   ├── formatter.test.ts       # 마크다운·체크리스트·위키 링크·한글 초성 매칭 테스트
 │   ├── imageFileReader.test.ts # 모바일 파일 스냅샷 및 NotReadableError 다단계 폴백 복구 테스트
