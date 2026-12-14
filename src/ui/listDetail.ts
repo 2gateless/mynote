@@ -310,7 +310,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         <div class="note-list-bullet" aria-hidden="true"></div>
         <div class="note-list-info">
           <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
-          <div class="note-list-date">${getNoteTags(note).map(t => tagChipHtml(resolveCategoryForTag(note, t, note.category), t, 'note-list-tag', 'color:var(--sky-dark);font-weight:600;margin-right:6px;cursor:pointer')).join('')}${blBadgeHtml}${fmtDate(note.createdAt)}</div>
+          <div class="note-list-date">${getNoteTags(note).map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(note.createdAt)}</div>
         </div>
         ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
       </div>`;
@@ -1002,7 +1002,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
     listContent.addEventListener('click', e => {
       isPointerDownOnList = false;
-      if (handleTagLink(e, openList)) return;
       const item = (e.target as HTMLElement).closest('.note-list-item') as HTMLElement | null;
       if (item?.dataset.id) {
         item.classList.add('opening');
@@ -1012,7 +1011,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     listContent.addEventListener('keydown', e => {
       if (e.key !== 'Enter' && e.key !== ' ') return;
       const target = e.target as HTMLElement;
-      if (target.closest('[data-tag-link]')) return;
       const item = target.closest('.note-list-item') as HTMLElement | null;
       if (item?.dataset.id) {
         e.preventDefault();
