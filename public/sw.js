@@ -1,7 +1,7 @@
 // MyNote 오프라인 앱 셸 캐싱용 서비스 워커
 // - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
 // - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
-const CACHE_NAME = 'mynote-shell-v5';
+const CACHE_NAME = 'mynote-shell-v6';
 const MAX_CACHE_ENTRIES = 65;
 
 async function trimCache(cacheName, maxItems) {
