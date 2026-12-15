@@ -105,7 +105,12 @@ export function computePinchZoomState(input: PinchZoomInput): { scale: number; p
 
 let imageModPromise: Promise<typeof import('../utils/image')> | null = null;
 function getImageMod() {
-  if (!imageModPromise) imageModPromise = import('../utils/image');
+  if (!imageModPromise) {
+    imageModPromise = import('../utils/image').catch(err => {
+      imageModPromise = null;
+      throw err;
+    });
+  }
   return imageModPromise;
 }
 
@@ -425,6 +430,7 @@ export async function copyImageToClipboard(url: string): Promise<boolean> {
           pngBlobResult = b;
           return b;
         });
+        pngPromise.catch(() => {});
         try {
           await navigator.clipboard.write([
             new ClipboardItem({ 'image/png': pngPromise }),
@@ -775,8 +781,7 @@ export function initImageViewer() {
     updateViewerTransform(true);
   }
 
-  function closeImageViewer() {
-    closeDialog(viewer);
+  function cleanupImageViewerResources() {
     isPanning = false;
     isPinching = false;
     isSwipingGallery = false;
@@ -792,6 +797,11 @@ export function initImageViewer() {
     if (preloadNextImg) preloadNextImg.removeAttribute('src');
     if (preloadPrevImg) preloadPrevImg.removeAttribute('src');
     resetViewerZoom(false);
+  }
+
+  function closeImageViewer() {
+    closeDialog(viewer);
+    cleanupImageViewerResources();
   }
 
   appState.closeImageViewer = closeImageViewer;
@@ -1223,16 +1233,7 @@ export function initImageViewer() {
   // 네이티브 <dialog> 닫기(Esc/플랫폼 뒤로가기) 시 줌 상태 초기화 및 이미지 비트맵 해제
   if (viewer) {
     viewer.addEventListener('close', () => {
-      isPanning = false;
-      isPinching = false;
-      isSwipingGallery = false;
-      swipeAxis = null;
-      viewerBlobCache.clear();
-      viewerPngCache.clear();
-      if (viewerImg) {
-        viewerImg.removeAttribute('src');
-      }
-      resetViewerZoom(false);
+      cleanupImageViewerResources();
     });
   }
 
@@ -1384,6 +1385,7 @@ export function initImageViewer() {
       const img = imgOf(e);
       if (!img) return;
       e.preventDefault();
+      e.stopPropagation();
       showImgCtxMenu((e as MouseEvent).clientX, (e as MouseEvent).clientY, img.src, img);
     });
 
@@ -1591,6 +1593,7 @@ export function initImageViewer() {
 
     viewerImg.addEventListener('contextmenu', e => {
       e.preventDefault();
+      e.stopPropagation();
       const url = currentUrl();
       if (url) showImgCtxMenu((e as MouseEvent).clientX, (e as MouseEvent).clientY, url);
     });
@@ -1601,6 +1604,7 @@ export function initImageViewer() {
       viewerLongPressStartY = touch.clientY;
       clearTimeout(longPressTimer);
       longPressTimer = setTimeout(() => {
+        if (!isDialogOpen(viewer)) return;
         const url = currentUrl();
         if (url && !hasMoved) {
           longPressTriggeredAt = Date.now();

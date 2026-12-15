@@ -43,7 +43,7 @@ export function extractQueryTermGroups(query: string): string[][] {
     if (word.length < 2) continue;
     const stripped = word.replace(KO_SUFFIX_RE, '');
     const stem = stripped.length >= 2 ? stripped : word;
-    if (stopWords.has(word) && stopWords.has(stem)) continue;
+    if (stopWords.has(word) || stopWords.has(stem)) continue;
 
     const key = stem;
     if (seen.has(key)) continue;

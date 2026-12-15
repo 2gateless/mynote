@@ -177,23 +177,7 @@ export async function saveAiConfig(
   const cleanKey = apiKey.trim();
   const cleanProxy = proxyUrl.trim();
   const shouldSync = Boolean(syncToCloud && (cleanKey || cleanProxy));
-
-  try {
-    if (cleanKey) localStorage.setItem(STORAGE_KEY_API, cleanKey);
-    else localStorage.removeItem(STORAGE_KEY_API);
-
-    if (cleanProxy) localStorage.setItem(STORAGE_KEY_PROXY, cleanProxy);
-    else localStorage.removeItem(STORAGE_KEY_PROXY);
-
-    if (shouldSync) {
-      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-    } else {
-      localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
-      localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
-    }
-  } catch (e) {
-    console.warn('로컬 스토리지 AI 설정 저장 오류:', e);
-  }
+  let syncedCloudEncrypted = false;
 
   if (appState.currentUser) {
     const uid = appState.currentUser.uid;
@@ -217,9 +201,7 @@ export async function saveAiConfig(
           },
           { merge: true }
         );
-        try {
-          localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
-        } catch {}
+        syncedCloudEncrypted = true;
       } else {
         // 클라우드 동기화를 끈 경우 암호화 페이로드 및 평문 API 키 필드를 모두 파기
         await setDoc(
@@ -236,6 +218,26 @@ export async function saveAiConfig(
       console.warn('Firestore AI 설정 암호화 동기화 오류:', e);
       throw e;
     }
+  }
+
+  try {
+    if (cleanKey) localStorage.setItem(STORAGE_KEY_API, cleanKey);
+    else localStorage.removeItem(STORAGE_KEY_API);
+
+    if (cleanProxy) localStorage.setItem(STORAGE_KEY_PROXY, cleanProxy);
+    else localStorage.removeItem(STORAGE_KEY_PROXY);
+
+    if (shouldSync) {
+      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
+      if (syncedCloudEncrypted) {
+        localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
+      }
+    } else {
+      localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
+      localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
+    }
+  } catch (e) {
+    console.warn('로컬 스토리지 AI 설정 저장 오류:', e);
   }
 }
 

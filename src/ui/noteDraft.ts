@@ -226,7 +226,7 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
               } catch {}
             }
             const modal = $('note-modal');
-            if (modal && isDialogOpen(modal)) {
+            if (modal && isDialogOpen(modal) && getActiveDraftKey() === snapshotToDiscard.key) {
               showDraftRecoveryBanner(snapshotToDiscard);
             }
             showToast('임시저장본을 다시 살렸어요 ✅');

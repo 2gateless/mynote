@@ -113,7 +113,8 @@ export function createNavigationHistoryController(
         pendingSilentPopCount = 0;
         if (pendingPostPopSync) {
           pendingPostPopSync = false;
-          sync();
+          // 타이머 콜백(사용자 제스처 비활성)에서는 pushState를 절대 호출하지 않고 안전하게 동기화
+          reconcileAfterPopstate();
         }
       }
     }, 300);
@@ -222,7 +223,8 @@ export function createNavigationHistoryController(
       safeReplaceState(trackedStep, latest.view);
       if (pendingSilentPopCount === 0 && pendingPostPopSync) {
         pendingPostPopSync = false;
-        sync();
+        // popstate 내부(사용자 제스처 비활성)에서는 pushState 없이 현재 엔트리와 하위 축소만 동기화
+        reconcileAfterPopstate();
       }
       return;
     }

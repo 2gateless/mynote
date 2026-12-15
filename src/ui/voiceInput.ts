@@ -61,18 +61,19 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps) {
       const sessionTokenAtStart = deps.getModalSessionToken();
       const targetRange = deps.resolveInsertRange();
 
-      // 음성 인식 구간(voiceSpanStart ~ voiceSpanEnd)만 부분 교체하여 녹음 중 키보드 편집이나 이미지 첨부 내용 보존
-      const initialBefore = bodyTa.value.slice(0, targetRange.start);
-      const initialAfter = bodyTa.value.slice(targetRange.end);
-      const leadPad = initialBefore && !/\s$/.test(initialBefore) ? ' ' : '';
-      const trailPad = initialAfter && !/^\s/.test(initialAfter) ? ' ' : '';
-      if (leadPad || trailPad || targetRange.start !== targetRange.end) {
-        bodyTa.value = initialBefore + leadPad + trailPad + initialAfter;
-      }
-      let voiceSpanStart = initialBefore.length + leadPad.length;
-      let voiceSpanEnd = voiceSpanStart;
+      // 음성 인식 구간(voiceSpanStart ~ voiceSpanEnd)은 실제 음성 결과가 처음 도착할 때까지 본문을 덮어쓰지 않고 보존
+      let voiceSpanStart = targetRange.start;
+      let voiceSpanEnd = targetRange.end;
+      let pendingLeadPad = (() => {
+        const b = bodyTa.value.slice(0, targetRange.start);
+        return b && !/\s$/.test(b) ? ' ' : '';
+      })();
+      let pendingTrailPad = (() => {
+        const a = bodyTa.value.slice(targetRange.end);
+        return a && !/^\s/.test(a) ? ' ' : '';
+      })();
+      let hasInjectedVoiceOnce = false;
       let lastInjectedSpoken = '';
-      let finalText = '';
 
       const rec = new SR();
       recognition = rec;
@@ -81,33 +82,48 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps) {
       rec.interimResults = true;
       rec.onresult = (e: any) => {
         if (recognition !== rec || sessionTokenAtStart !== deps.getModalSessionToken()) return;
+        // Android Chrome continuous 모드에서 e.resultIndex가 0으로 초기화되며 재전달되는 경우 중복 누적을 막기 위해 전체 결과에서 재구성
+        let finalText = '';
         let interim = '';
-        for (let i = e.resultIndex; i < e.results.length; i++) {
-          if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
-          else interim += e.results[i][0].transcript;
+        for (let i = 0; i < e.results.length; i++) {
+          const transcript = e.results[i]?.[0]?.transcript || '';
+          if (e.results[i]?.isFinal) finalText += transcript;
+          else interim += transcript;
         }
-        const spoken = finalText + interim;
+        const rawSpoken = finalText + interim;
+        if (!rawSpoken) return;
+
         const currentVal = bodyTa.value;
-        // 사용자가 녹음 중 앞쪽을 직접 수정해 인덱스가 밀렸다면 직전 음성 문자열 위치를 재탐색해 안전하게 치환
-        if (lastInjectedSpoken && currentVal.slice(voiceSpanStart, voiceSpanEnd) !== lastInjectedSpoken) {
-          const foundIdx = currentVal.indexOf(lastInjectedSpoken);
-          if (foundIdx !== -1) {
-            voiceSpanStart = foundIdx;
-            voiceSpanEnd = foundIdx + lastInjectedSpoken.length;
-          } else {
-            const cur = deps.resolveInsertRange();
-            voiceSpanStart = cur.start;
-            voiceSpanEnd = cur.end;
-          }
-        } else if (!lastInjectedSpoken) {
+        let spokenToInject = rawSpoken;
+        if (!hasInjectedVoiceOnce) {
+          hasInjectedVoiceOnce = true;
           voiceSpanStart = Math.min(voiceSpanStart, currentVal.length);
           voiceSpanEnd = Math.min(Math.max(voiceSpanStart, voiceSpanEnd), currentVal.length);
+          const curBefore = currentVal.slice(0, voiceSpanStart);
+          const curAfter = currentVal.slice(voiceSpanEnd);
+          pendingLeadPad = curBefore && !/\s$/.test(curBefore) ? ' ' : '';
+          pendingTrailPad = curAfter && !/^\s/.test(curAfter) ? ' ' : '';
+          spokenToInject = pendingLeadPad + rawSpoken + pendingTrailPad;
+        } else {
+          spokenToInject = pendingLeadPad + rawSpoken + pendingTrailPad;
+          // 사용자가 녹음 중 앞쪽을 직접 수정해 인덱스가 밀렸다면 직전 음성 문자열 위치를 재탐색해 안전하게 치환
+          if (lastInjectedSpoken && currentVal.slice(voiceSpanStart, voiceSpanEnd) !== lastInjectedSpoken) {
+            const foundIdx = currentVal.indexOf(lastInjectedSpoken);
+            if (foundIdx !== -1) {
+              voiceSpanStart = foundIdx;
+              voiceSpanEnd = foundIdx + lastInjectedSpoken.length;
+            } else {
+              const cur = deps.resolveInsertRange();
+              voiceSpanStart = cur.start;
+              voiceSpanEnd = cur.end;
+            }
+          }
         }
 
-        bodyTa.value = currentVal.slice(0, voiceSpanStart) + spoken + currentVal.slice(voiceSpanEnd);
-        voiceSpanEnd = voiceSpanStart + spoken.length;
-        lastInjectedSpoken = spoken;
-        const caret = voiceSpanEnd;
+        bodyTa.value = currentVal.slice(0, voiceSpanStart) + spokenToInject + currentVal.slice(voiceSpanEnd);
+        voiceSpanEnd = voiceSpanStart + spokenToInject.length;
+        lastInjectedSpoken = spokenToInject;
+        const caret = voiceSpanEnd - pendingTrailPad.length;
         deps.setExplicitSelection({
           start: caret,
           end: caret,
@@ -130,10 +146,16 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps) {
       rec.onend = () => {
         if (recognition === rec && isRecording) stopRecording();
       };
-      rec.start();
-      isRecording = true;
-      voiceBtn.textContent = '녹음중';
-      voiceBtn.classList.add('recording');
+      try {
+        rec.start();
+        isRecording = true;
+        voiceBtn.textContent = '녹음중';
+        voiceBtn.classList.add('recording');
+      } catch {
+        recognition = null;
+        isRecording = false;
+        showToast('음성 인식을 시작할 수 없어요');
+      }
     };
   }
 

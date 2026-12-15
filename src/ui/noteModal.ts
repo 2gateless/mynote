@@ -2227,8 +2227,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       safeBlob = await safeBlobPromise;
     } catch (err: any) {
       if (placeholder) replaceTextTokenPreservingSelection(placeholder, '');
-      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
       if (token === modalSessionToken) {
+        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
         resetInlineImgBtn();
         showToast('업로드 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
       }
@@ -2239,8 +2239,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
 
     if (openCropEditor) {
-      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
       if (token === modalSessionToken) {
+        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
         resetInlineImgBtn();
       } else {
         return;
@@ -2294,8 +2294,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           showToast('업로드 실패: ' + formatImageUploadError(e), { durationMs: 4200 });
         }
       } finally {
-        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
         if (token === modalSessionToken) {
+          activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
           resetInlineImgBtn();
         }
       }
@@ -2311,8 +2311,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         showToast('업로드 실패: ' + formatImageUploadError(e), { durationMs: 4200 });
       }
     } finally {
-      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
       if (token === modalSessionToken) {
+        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
         resetInlineImgBtn();
       }
     }
@@ -2434,8 +2434,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         showToast('글자 추출 실패: ' + formatImageUploadError(e), { durationMs: 4200 });
       }
     } finally {
-      activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
       if (token === modalSessionToken) {
+        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
         resetInlineImgBtn();
       }
     }
@@ -2489,13 +2489,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   if (btnImgSourceOcr) {
-    btnImgSourceOcr.onclick = async () => {
-      const ai = await ensureAiReadyForAuthoring();
-      if (!ai) {
-        bodyInsertState.onSourceSheetClosed();
-        closeDialog(imgSourceModal);
-        return;
-      }
+    btnImgSourceOcr.onclick = () => {
+      // iOS Safari/WebKit에서 비동기 대기 후 file input.click() 차단을 막기 위해 사용자 제스처 안에서 즉시 호출하고,
+      // AI 키/PIN 확인은 파일 스냅샷 확보 직후 runOcrAndInsertText 내부에서 수행합니다.
       bodyInsertState.chooseExternalPicker({
         bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
       });
@@ -2598,8 +2594,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         });
 
         for (const { blobPromise, placeholder } of entries) {
+          if (token !== modalSessionToken) break;
           try {
             const safeBlob = await blobPromise;
+            if (token !== modalSessionToken) break;
             const ok = await uploadAndInsertImage(safeBlob, 'inline', token, placeholder);
             if (ok) uploaded++;
           } catch (err: any) {
@@ -2608,8 +2606,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
               showToast('일부 사진 업로드 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
             }
           } finally {
-            activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
             if (token === modalSessionToken) {
+              activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
               resetInlineImgBtn();
             }
           }
@@ -2848,8 +2846,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     let uploadedCount = 0;
     for (const { blobPromise, placeholder } of entries) {
+      if (token !== modalSessionToken) break;
       try {
         const safeBlob = await blobPromise;
+        if (token !== modalSessionToken) break;
         const inserted = await uploadAndInsertImage(safeBlob, 'pasted', token, placeholder);
         if (inserted) uploadedCount++;
       } catch (err: any) {
@@ -2858,8 +2858,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           showToast('이미지 붙여넣기 실패: ' + formatImageUploadError(err), { durationMs: 4200 });
         }
       } finally {
-        activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
         if (token === modalSessionToken) {
+          activeImageUploadCount = Math.max(0, activeImageUploadCount - 1);
           resetInlineImgBtn();
         }
       }

@@ -389,11 +389,29 @@ export async function flushOfflineCategoryIndexes(): Promise<void> {
   offlineFlushPromise = (async () => {
     try {
       const validCats = dirtyCats.filter(c => typeof c === 'string' && c in CATEGORIES);
+      const processedSet = new Set(validCats);
       for (const catId of validCats) {
         await rebuildCategoryIndex(catId);
       }
       try {
-        localStorage.removeItem(key);
+        const latestRaw = localStorage.getItem(key);
+        if (latestRaw) {
+          const latestArr = JSON.parse(latestRaw);
+          if (Array.isArray(latestArr)) {
+            const remaining = latestArr.filter(
+              (c: any) => typeof c === 'string' && c in CATEGORIES && !processedSet.has(c)
+            );
+            if (remaining.length > 0) {
+              localStorage.setItem(key, JSON.stringify(Array.from(new Set(remaining))));
+            } else {
+              localStorage.removeItem(key);
+            }
+          } else {
+            localStorage.removeItem(key);
+          }
+        } else {
+          localStorage.removeItem(key);
+        }
       } catch {}
     } catch (e) {
       console.warn('오프라인 인덱스 지연 동기화 보류:', e);
@@ -1053,14 +1071,15 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
 
       let updatedAny = false;
       if (shortItemsToSeed.length > 0) {
+        if (appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) return false;
         await upsertNoteBodiesToLocalDb(uid, shortItemsToSeed);
         updatedAny = true;
       }
 
       const CHUNK_SIZE = 20;
       for (let i = 0; i < missingIds.length; i += CHUNK_SIZE) {
-        // 메모 작성·수정 모달이 열리면 즉시 백그라운드 본문 동기화를 중단하여 편집 반응성 보호
-        if (isEditorModalCurrentlyOpen()) break;
+        // 메모 작성·수정 모달이 열리거나 로그아웃하면 즉시 백그라운드 본문 동기화를 중단하여 편집 반응성 및 계정 분리 보호
+        if (isEditorModalCurrentlyOpen() || appState.currentUser?.uid !== uid) break;
         const chunk = missingIds.slice(i, i + CHUNK_SIZE);
         try {
           const qDocs = query(
@@ -1069,7 +1088,7 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
             where(documentId(), 'in', chunk)
           );
           const snap = await getDocs(qDocs);
-          if (isEditorModalCurrentlyOpen()) break;
+          if (isEditorModalCurrentlyOpen() || appState.currentUser?.uid !== uid) break;
           const fetched = snap.docs.map(d => {
             const data = d.data();
             return {
@@ -1079,7 +1098,7 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
               updatedMs: toMillis(data.updatedAt) || toMillis(data.createdAt) || Date.now(),
             };
           });
-          if (fetched.length > 0) {
+          if (fetched.length > 0 && appState.currentUser?.uid === uid && !isEditorModalCurrentlyOpen()) {
             await upsertNoteBodiesToLocalDb(uid, fetched);
             updatedAny = true;
           }
@@ -1188,9 +1207,8 @@ function subscribeCategoryShardsInternal(
         },
         err => {
           console.warn(`오버플로우 샤드 구독 오류 (${catId}__s${shardIdx}):`, err);
-          shardNotes.set(shardIdx, []);
-          loadedShards.add(shardIdx);
-          emitIfReady();
+          overflowUnsubs.delete(shardIdx);
+          onError?.(err);
         }
       );
       overflowUnsubs.set(shardIdx, unsub);

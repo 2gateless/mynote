@@ -27,6 +27,7 @@ const ALERT_WEBHOOK_URL = ((import.meta as any).env?.VITE_ALERT_WEBHOOK_URL as s
 type PinModalMode = 'setup' | 'verify';
 
 let isOpen = false;
+let pinSessionToken = 0;
 let currentMode: PinModalMode = 'verify';
 let allowCancel = true;
 let setupStep: 1 | 2 = 1;
@@ -597,6 +598,7 @@ function setErrorMsg(msg: string, shake = false) {
 }
 
 function finishModal(result: boolean) {
+  pinSessionToken++;
   if (lockoutTimerInterval) {
     clearInterval(lockoutTimerInterval);
     lockoutTimerInterval = null;
@@ -626,7 +628,12 @@ function finishModal(result: boolean) {
   }
 }
 
-export function openPinModal(mode: PinModalMode, canCancel = true): Promise<boolean> {
+export function openPinModal(
+  mode: PinModalMode,
+  canCancel = true,
+  options?: { syncHistory?: boolean }
+): Promise<boolean> {
+  pinSessionToken++;
   if (pendingResolve) {
     const prev = pendingResolve;
     pendingResolve = null;
@@ -641,7 +648,7 @@ export function openPinModal(mode: PinModalMode, canCancel = true): Promise<bool
   isProcessingStep = false;
   isOpen = true;
 
-  openDialog('pin-modal');
+  openDialog('pin-modal', options);
 
   if (mode === 'verify' && isCurrentlyLockedOut()) {
     startLockoutTimer();
@@ -657,7 +664,7 @@ export function openPinModal(mode: PinModalMode, canCancel = true): Promise<bool
 }
 
 // 잠긴 메모를 열기 전에 호출: 동일 포그라운드 세션(5분 이내)이면 즉시 통과하고, 만료/백그라운드 전환 후에는 재검증
-export async function verifyLockPinForNote(): Promise<boolean> {
+export async function verifyLockPinForNote(options?: { syncHistory?: boolean }): Promise<boolean> {
   const uid = appState.currentUser?.uid || null;
   if (uid && pinVerifiedSessionUid === uid && Date.now() < pinVerifiedSessionUntil) {
     pinVerifiedSessionUntil = Date.now() + PIN_SESSION_GRACE_MS;
@@ -667,7 +674,9 @@ export async function verifyLockPinForNote(): Promise<boolean> {
     await syncPinFromUserMeta();
   }
   const savedPin = getStoredLockPin();
-  const ok = !savedPin ? await openPinModal('setup', true) : await openPinModal('verify', true);
+  const ok = !savedPin
+    ? await openPinModal('setup', true, options)
+    : await openPinModal('verify', true, options);
   lastVerifiedPinOnce = null;
   if (ok && uid) {
     pinVerifiedSessionUid = uid;
@@ -765,9 +774,10 @@ function handleFourDigitsEntered() {
   if (currentMode === 'verify' && isCurrentlyLockedOut()) return;
 
   isProcessingStep = true;
+  const sessionTok = pinSessionToken;
 
   setTimeout(async () => {
-    if (!isOpen) return;
+    if (!isOpen || sessionTok !== pinSessionToken) return;
 
     if (currentMode === 'setup') {
       if (setupStep === 1) {
@@ -782,6 +792,7 @@ function handleFourDigitsEntered() {
         if (currentInput === firstPin) {
           const confirmedPin = currentInput;
           await setStoredLockPin(confirmedPin);
+          if (!isOpen || sessionTok !== pinSessionToken) return;
           lastVerifiedPinOnce = confirmedPin;
           localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
           localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
@@ -836,6 +847,8 @@ function handleFourDigitsEntered() {
     } catch (e) {
       console.error('PIN 검증 중 오류:', e);
     }
+
+    if (!isOpen || sessionTok !== pinSessionToken) return;
 
     if (isValid) {
       lastVerifiedPinOnce = pinToVerify;

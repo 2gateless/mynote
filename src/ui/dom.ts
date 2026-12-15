@@ -9,36 +9,54 @@ export function setDisplay(id: string, value: string) {
   if (el) el.style.display = value;
 }
 
+let dialogHistorySyncHandler: (() => void) | null = null;
+
+export function setDialogHistorySyncHandler(handler: (() => void) | null) {
+  dialogHistorySyncHandler = handler;
+}
+
 /**
  * 네이티브 <dialog>를 Top Layer(showModal)로 안전하게 여는 헬퍼.
  * 구형 환경에서는 open 속성으로 폴백합니다.
  */
-export function openDialog(idOrEl: string | HTMLElement | null) {
+export function openDialog(idOrEl: string | HTMLElement | null, options?: { syncHistory?: boolean }) {
   const el = typeof idOrEl === 'string' ? $(idOrEl) : idOrEl;
   if (!el) return;
+  const wasOpen = isDialogOpen(el);
+  if (options?.syncHistory === false) {
+    el.dataset.noHistorySync = '1';
+  } else {
+    delete el.dataset.noHistorySync;
+  }
   if (typeof HTMLDialogElement !== 'undefined' && el instanceof HTMLDialogElement) {
     if (!el.open) {
       if (typeof el.showModal === 'function') {
         try {
           el.showModal();
-          return;
         } catch {
           // 이미 열려 있거나 연결되지 않은 경우 open 속성 폴백
+          el.setAttribute('open', '');
         }
+      } else {
+        el.setAttribute('open', '');
       }
-      el.setAttribute('open', '');
     }
-    return;
+  } else {
+    el.style.display = 'flex';
   }
-  el.style.display = 'flex';
+  if (!wasOpen && options?.syncHistory !== false) {
+    dialogHistorySyncHandler?.();
+  }
 }
 
 /**
  * 네이티브 <dialog>를 안전하게 닫는 헬퍼.
  */
-export function closeDialog(idOrEl: string | HTMLElement | null) {
+export function closeDialog(idOrEl: string | HTMLElement | null, options?: { syncHistory?: boolean }) {
   const el = typeof idOrEl === 'string' ? $(idOrEl) : idOrEl;
   if (!el) return;
+  const wasOpen = isDialogOpen(el);
+  delete el.dataset.noHistorySync;
   if (typeof HTMLDialogElement !== 'undefined' && el instanceof HTMLDialogElement) {
     if (el.open) {
       if (typeof el.close === 'function') {
@@ -47,9 +65,12 @@ export function closeDialog(idOrEl: string | HTMLElement | null) {
         el.removeAttribute('open');
       }
     }
-    return;
+  } else {
+    el.style.display = 'none';
   }
-  el.style.display = 'none';
+  if (wasOpen && options?.syncHistory !== false) {
+    dialogHistorySyncHandler?.();
+  }
 }
 
 /**
@@ -114,12 +135,18 @@ export function insertAtCursor(
     ta.setSelectionRange(start, end);
   } catch {}
 
+  const normalizedText = text.replace(/\r\n/g, '\n');
+
   // 브라우저 네이티브 실행취소(Ctrl+Z) 스택을 보존하기 위해 execCommand('insertText')를 우선 시도
   let insertedWithUndo = false;
   if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
     try {
-      const expectedLen = len - (end - start) + text.length;
-      if (document.execCommand('insertText', false, text) && ta.value.length === expectedLen) {
+      const prevVal = ta.value;
+      const ok = document.execCommand('insertText', false, normalizedText);
+      const changed =
+        ta.value !== prevVal ||
+        (normalizedText === '' && ta.value.length === len - (end - start));
+      if (ok && changed) {
         insertedWithUndo = true;
       }
     } catch {
@@ -129,16 +156,16 @@ export function insertAtCursor(
 
   if (!insertedWithUndo) {
     if (typeof ta.setRangeText === 'function') {
-      ta.setRangeText(text, start, end, 'end');
+      ta.setRangeText(normalizedText, start, end, 'end');
     } else {
-      ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+      ta.value = ta.value.slice(0, start) + normalizedText + ta.value.slice(end);
     }
   }
 
   if (selection?.preventScroll) {
     ta.scrollTop = prevScrollTop;
   }
-  const defaultNext = start + text.length;
+  const defaultNext = start + normalizedText.length;
   const nextStart =
     selection?.selectStartOffset !== undefined ? start + selection.selectStartOffset : defaultNext;
   const nextEnd =

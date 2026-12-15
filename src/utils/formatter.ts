@@ -107,7 +107,7 @@ export function buildVideoEmbed(url: string, index = 0) {
     const openUrl = escHtml(url);
     return `<a class="video-drive-card" href="${openUrl}" target="_blank" rel="noopener noreferrer">
 <div class="video-drive-thumb">
-  <img src="${thumbUrl}" alt="Google Drive 동영상" loading="lazy" onerror="this.style.display='none'">
+  <img src="${thumbUrl}" alt="Google Drive 동영상" loading="lazy">
   <div class="video-drive-play">
     <div class="video-drive-play-btn">
       <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M8 5v14l11-7z"/></svg>
@@ -153,12 +153,22 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
 
   // ⓪ 코드 블록(```...```) 및 인라인 코드(`...`) 보호
   // 코드 내부의 [[...]], $...$, URL이 수식이나 링크로 변환되지 않도록 먼저 분리
-  // 마크다운 강조(_, *) 등과 충돌하지 않도록 영숫자 전용 플레이스홀더 사용
+  // 마크다운 강조(_, *) 및 원문 리터럴 문자열과 충돌하지 않도록 영숫자 전용 동적 접두사 사용
+  let phPrefix = 'MYNOTEPH';
+  while (rawBody.includes(phPrefix)) {
+    phPrefix = `MYNOTEPH${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  }
+  const codePhRe = new RegExp(`${phPrefix}CODE(\\d+)END`, 'g');
+  const linkPhRe = new RegExp(`${phPrefix}LINK(\\d+)END`, 'g');
+  const videoPhRe = new RegExp(`${phPrefix}VIDEO(\\d+)END`, 'g');
+  const mathBPhRe = new RegExp(`${phPrefix}MATHB(\\d+)END`, 'g');
+  const mathIPhRe = new RegExp(`${phPrefix}MATHI(\\d+)END`, 'g');
+
   const codeBlocks: string[] = [];
   let processed = rawBody.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
     const idx = codeBlocks.length;
     codeBlocks.push(match);
-    return `MYNOTEPHCODE${idx}END`;
+    return `${phPrefix}CODE${idx}END`;
   });
 
   // ① [[메모 제목]] 패턴을 임시 플레이스홀더로 치환 (제목 내부에 대괄호 [말머리]가 포함된 경우도 안전하게 매칭)
@@ -166,7 +176,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   processed = processed.replace(/\[\[([^\n]+?)\]\]/g, (_, title) => {
     const idx = noteLinkRefs.length;
     noteLinkRefs.push(title);
-    return `MYNOTEPHLINK${idx}END`;
+    return `${phPrefix}LINK${idx}END`;
   });
 
   // ② 동영상 URL 임시 플레이스홀더 치환 (카카오TV embed/channel 두 형식 및 Dailymotion www 유무 모두 호환)
@@ -176,7 +186,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     (_, prefix, url) => {
       const idx = videoEmbeds.length;
       videoEmbeds.push(url.trim());
-      return `${prefix}MYNOTEPHVIDEO${idx}END`;
+      return `${prefix}${phPrefix}VIDEO${idx}END`;
     }
   );
 
@@ -188,7 +198,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     .replace(/\$\$([\s\S]+?)\$\$/g, (_, expr) => {
       const idx = mathBlocks.length;
       mathBlocks.push({ type: 'block', expr: expr.trim() });
-      return `MYNOTEPHMATHB${idx}END`;
+      return `${phPrefix}MATHB${idx}END`;
     })
     .replace(/(?<!\$)\$(?!\$|\s)([^$\n]+?)(?<!\s)\$(?!\$|\d)/g, (full, expr) => {
       const trimmedExpr = String(expr).trim();
@@ -198,12 +208,15 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
       }
       const idx = mathBlocks.length;
       mathBlocks.push({ type: 'inline', expr: trimmedExpr });
-      return `MYNOTEPHMATHI${idx}END`;
+      return `${phPrefix}MATHI${idx}END`;
     });
 
   // ④ 보호했던 코드 블록 복원 후 marked 파싱
   if (codeBlocks.length > 0) {
-    processed = processed.replace(/MYNOTEPHCODE(\d+)END/g, (_, i) => codeBlocks[parseInt(i, 10)]);
+    processed = processed.replace(codePhRe, (full, i) => {
+      const block = codeBlocks[parseInt(i, 10)];
+      return block !== undefined ? block : full;
+    });
   }
   const rawHtml = markedModule.parse(processed, { breaks: true, async: false }) as string;
 
@@ -214,12 +227,12 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
 
   // HTML 태그 속성(alt="...", href="...", title="...") 내부에 들어간 플레이스홀더는 태그 깨짐 방지를 위해 원문 텍스트로 복원
   parsedBody = parsedBody.replace(/<[^>]+>/g, (tagHtml: string) => {
-    if (!tagHtml.includes('MYNOTEPH')) return tagHtml;
+    if (!tagHtml.includes(phPrefix)) return tagHtml;
     return tagHtml
-      .replace(/MYNOTEPHLINK(\d+)END/g, (_m, i) => escHtml(`[[${noteLinkRefs[parseInt(i, 10)] || ''}]]`))
-      .replace(/MYNOTEPHVIDEO(\d+)END/g, (_m, i) => escHtml(videoEmbeds[parseInt(i, 10)] || ''))
-      .replace(/MYNOTEPHMATHB(\d+)END/g, (_m, i) => escHtml(`$$${mathBlocks[parseInt(i, 10)]?.expr || ''}$$`))
-      .replace(/MYNOTEPHMATHI(\d+)END/g, (_m, i) => escHtml(`$${mathBlocks[parseInt(i, 10)]?.expr || ''}$`));
+      .replace(linkPhRe, (_m, i) => escHtml(`[[${noteLinkRefs[parseInt(i, 10)] || ''}]]`))
+      .replace(videoPhRe, (_m, i) => escHtml(videoEmbeds[parseInt(i, 10)] || ''))
+      .replace(mathBPhRe, (_m, i) => escHtml(`$$${mathBlocks[parseInt(i, 10)]?.expr || ''}$$`))
+      .replace(mathIPhRe, (_m, i) => escHtml(`$${mathBlocks[parseInt(i, 10)]?.expr || ''}$`));
   });
 
   // 마크다운 본문 내 외부 링크(<a>) 클릭 시 PWA 단독 창이 이탈하지 않도록 새 탭 열기 속성 보장
@@ -231,37 +244,50 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   // ⑥ KaTeX 수식 복원
   if (mathBlocks.length > 0) {
     try { await loadKatex(); } catch(e) { console.error('KaTeX load error', e); }
-  }
-  if (katexModule) {
-    parsedBody = parsedBody.replace(/MYNOTEPHMATHB(\d+)END/g, (_: string, i: string) => {
-      const expr = mathBlocks[parseInt(i, 10)]?.expr || '';
-      try {
-        return katexModule.renderToString(expr, { displayMode: true, throwOnError: false });
-      } catch(e) { return `<code>$$${escHtml(expr)}$$</code>`; }
-    });
-    parsedBody = parsedBody.replace(/MYNOTEPHMATHI(\d+)END/g, (_: string, i: string) => {
-      const expr = mathBlocks[parseInt(i, 10)]?.expr || '';
-      try {
-        return katexModule.renderToString(expr, { displayMode: false, throwOnError: false });
-      } catch(e) { return `<code>$${escHtml(expr)}$</code>`; }
-    });
-  } else if (mathBlocks.length > 0) {
-    parsedBody = parsedBody.replace(/MYNOTEPHMATHB(\d+)END/g, (_: string, i: string) => `<code>$$${escHtml(mathBlocks[parseInt(i, 10)]?.expr || '')}$$</code>`);
-    parsedBody = parsedBody.replace(/MYNOTEPHMATHI(\d+)END/g, (_: string, i: string) => `<code>$${escHtml(mathBlocks[parseInt(i, 10)]?.expr || '')}$</code>`);
+    if (katexModule) {
+      parsedBody = parsedBody.replace(mathBPhRe, (full: string, i: string) => {
+        const item = mathBlocks[parseInt(i, 10)];
+        if (!item) return full;
+        const expr = item.expr || '';
+        try {
+          return katexModule.renderToString(expr, { displayMode: true, throwOnError: false });
+        } catch(e) { return `<code>$$${escHtml(expr)}$$</code>`; }
+      });
+      parsedBody = parsedBody.replace(mathIPhRe, (full: string, i: string) => {
+        const item = mathBlocks[parseInt(i, 10)];
+        if (!item) return full;
+        const expr = item.expr || '';
+        try {
+          return katexModule.renderToString(expr, { displayMode: false, throwOnError: false });
+        } catch(e) { return `<code>$${escHtml(expr)}$</code>`; }
+      });
+    } else {
+      parsedBody = parsedBody.replace(mathBPhRe, (full: string, i: string) => {
+        const item = mathBlocks[parseInt(i, 10)];
+        return item ? `<code>$$${escHtml(item.expr || '')}$$</code>` : full;
+      });
+      parsedBody = parsedBody.replace(mathIPhRe, (full: string, i: string) => {
+        const item = mathBlocks[parseInt(i, 10)];
+        return item ? `<code>$${escHtml(item.expr || '')}$</code>` : full;
+      });
+    }
   }
 
   // ⑦ 동영상 iframe 복원
-  parsedBody = parsedBody.replace(/MYNOTEPHVIDEO(\d+)END/g, (_: string, i: string) => {
-    const idx = parseInt(i, 10);
-    return buildVideoEmbed(videoEmbeds[idx], idx);
-  });
+  if (videoEmbeds.length > 0) {
+    parsedBody = parsedBody.replace(videoPhRe, (full: string, i: string) => {
+      const idx = parseInt(i, 10);
+      const url = videoEmbeds[idx];
+      return url !== undefined ? buildVideoEmbed(url, idx) : full;
+    });
+  }
 
   // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (ID 및 제목→메모 Map으로 O(1) 조회)
   if (noteLinkRefs.length > 0) {
     const titleMap: Map<string, any> | null | undefined =
       typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
     const allCached = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
-    parsedBody = parsedBody.replace(/MYNOTEPHLINK(\d+)END/g, (_: string, i: string) => {
+    parsedBody = parsedBody.replace(linkPhRe, (_: string, i: string) => {
       const rawRef = noteLinkRefs[parseInt(i, 10)] || '';
       const parsedRef = parseWikiLinkInner(rawRef);
       let displayTitle = parsedRef.label;
@@ -323,7 +349,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     ADD_ATTR: [
       'target', 'rel', 'loading', 'decoding', 'type', 'checked', 'disabled',
       'data-note-id', 'data-note-title', 'data-broken-title', 'data-task-idx', 'aria-label',
-      'allow', 'allowfullscreen', 'frameborder', 'scrolling',
+      'allow', 'allowfullscreen', 'referrerpolicy', 'frameborder', 'scrolling',
       'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
     ]
   });
@@ -355,7 +381,7 @@ export function toggleMarkdownTaskAtIndex(
   let finalChecked = false;
 
   masked = masked.replace(
-    /^((?:[ \t]*>[ \t]*)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\](?=[ \t]|$))/gm,
+    /^((?:[ \t]*>[ \t]*)*[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[)([ xX])(\](?=[ \t]))/gm,
     (full, prefix: string, mark: string, suffix: string) => {
       const idx = currentIdx++;
       if (idx !== targetTaskIdx) return full;
@@ -470,7 +496,7 @@ export function extractWikiLinkContextSnippet(
     .trim();
   if (!cleaned) return '';
 
-  const re = /\[\[([^\n\]]+?)\]\]/g;
+  const re = /\[\[([^\n]+?)\]\]/g;
   let m: RegExpExecArray | null;
   let hitStart = -1;
   let hitLen = 0;
@@ -522,7 +548,7 @@ export function findUnlinkedTitleMention(
   // 보호 대상(코드 블록, 이미지/일반 마크다운 링크 URL, 기존 [[위키 링크]], 단독 URL)을 공백 치환해 오탐 방지
   const scrubbed = String(rawBody)
     .replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ')
-    .replace(/\[\[[^\n\]]+?\]\]/g, ' ')
+    .replace(/\[\[([^\n]+?)\]\]/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, ' $1 ')
     .replace(/https?:\/\/\S+/gi, ' ')
@@ -579,7 +605,7 @@ export function linkFirstUnlinkedMention(
 
   let masked = String(rawBody)
     .replace(/```[\s\S]*?```|`[^`\n]+`/g, maskToken)
-    .replace(/\[\[[^\n\]]+?\]\]/g, maskToken)
+    .replace(/\[\[([^\n]+?)\]\]/g, maskToken)
     .replace(/!\[[^\]]*\]\([^)]*\)/g, maskToken)
     .replace(/\[[^\]]+\]\([^)]*\)/g, maskToken)
     .replace(/https?:\/\/\S+/gi, maskToken);

@@ -38,6 +38,7 @@ import {
   showAppScreen,
   showRootScreen,
   initPwaNavigation,
+  syncNavigationHistory,
   currentScreen,
   getActiveAppScreen,
   LogicalNavState,
@@ -54,7 +55,7 @@ import {
   upsertNoteBodiesToLocalDb,
   pruneOrphanNoteBodies
 } from './services/notesCache';
-import { $, openDialog, closeDialog, renderUserBar, renderFoldersList } from './ui/dom';
+import { $, openDialog, closeDialog, isDialogOpen, setDialogHistorySyncHandler, renderUserBar, renderFoldersList } from './ui/dom';
 import { initSearchModule, SearchModuleApi } from './ui/search';
 import { initListDetailModule, ListDetailApi } from './ui/listDetail';
 import { initNoteModalModule, NoteModalApi, NOTE_DRAFT_KEY, NOTE_EDIT_DRAFT_PREFIX } from './ui/noteModal';
@@ -484,6 +485,22 @@ function clearAuthCache() {
   } catch {}
   document.documentElement.classList.remove('has-cached-auth');
   chatbotApiRef?.clearChatbotSession();
+  releaseTransientMemoryCaches();
+  appState.allNotesCache = [];
+  appState.isAllNotesComplete = false;
+  appState.currentNote = null;
+  appState.currentCat = null;
+  appState.currentTag = null;
+  appState.searchReturnTarget = null;
+  appState.editingNoteId = null;
+  appState.deleteTargetId = null;
+  appState.existingImages = [];
+  hasNotesLoaded = false;
+  isSearchIndexReady = false;
+  lastCounts = {};
+  lastMetaCounts = null;
+  activeHomeQuickMode = null;
+  syncHomeQuickPanelUI();
   clearNotesLocalDb().catch(() => {});
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.clearAiLocalCache(true)).catch(() => {});
@@ -500,10 +517,37 @@ function stopAllSubscriptions() {
   if (notesUnsubscribe) { notesUnsubscribe(); notesUnsubscribe = null; }
   if (metaUnsubscribe) { metaUnsubscribe(); metaUnsubscribe = null; }
   listDetailApi?.stopListSubscription();
+  listDetailApi?.clearDetailHistory();
   listDetailApi?.releaseDetailMemoryCache();
+  releaseTransientMemoryCaches();
+  appState.allNotesCache = [];
+  appState.isAllNotesComplete = false;
+  appState.currentNote = null;
+  appState.currentCat = null;
+  appState.currentTag = null;
+  appState.searchReturnTarget = null;
+  appState.editingNoteId = null;
+  appState.deleteTargetId = null;
+  appState.existingImages = [];
+  hasNotesLoaded = false;
+  isSearchIndexReady = false;
+  lastCounts = {};
+  lastMetaCounts = null;
+  activeHomeQuickMode = null;
   pendingAllNotesSubscription = false;
   hasReconciledMetaOnce = false;
   hasPrunedOrphanBodiesOnce = false;
+  const detailEl = $('detail-content');
+  if (detailEl) detailEl.innerHTML = '';
+  const listEl = $('list-content');
+  if (listEl) listEl.innerHTML = '';
+  const quickPanelEl = $('home-quick-panel');
+  if (quickPanelEl) {
+    quickPanelEl.style.display = 'none';
+    quickPanelEl.innerHTML = '';
+  }
+  searchApi?.resetSearchUI();
+  showAppScreen('home');
   closePinModalSilently();
   noteModalApi?.closeImageSubModals();
   noteModalApi?.closeModal(true);
@@ -1176,6 +1220,30 @@ if ('requestIdleCallback' in window) {
 }
 initPinModal();
 
+const TRACKED_DIALOG_IDS = [
+  'note-modal',
+  'note-link-modal',
+  'img-source-modal',
+  'img-crop-modal',
+  'img-viewer',
+  'del-modal',
+  'pin-modal',
+  'ai-config-modal',
+  'chatbot-modal',
+  'export-modal',
+] as const;
+
+setDialogHistorySyncHandler(() => syncNavigationHistory());
+for (const dlgId of TRACKED_DIALOG_IDS) {
+  const dlgEl = $(dlgId);
+  if (dlgEl) {
+    dlgEl.addEventListener('close', () => {
+      delete dlgEl.dataset.noHistorySync;
+      syncNavigationHistory();
+    });
+  }
+}
+
 // ── PWA 다단계 뒤로가기 히스토리 스택 & 서비스 워커 등록
 function computeLogicalNavState(): LogicalNavState {
   const baseScreen = getActiveAppScreen();
@@ -1183,35 +1251,48 @@ function computeLogicalNavState(): LogicalNavState {
     searchApi && (searchApi.isSearchWrapOpen() || searchApi.isSearchVisibleOnHome())
   );
 
+  let baseState: LogicalNavState;
   if (baseScreen === 'home') {
-    return isSearchActive
+    baseState = isSearchActive
       ? { step: 1, view: 'home-search' }
       : { step: 0, view: 'home' };
-  }
-
-  if (baseScreen === 'list') {
-    return isSearchActive
+  } else if (baseScreen === 'list') {
+    baseState = isSearchActive
       ? { step: 2, view: 'list-search' }
       : { step: 1, view: 'list' };
+  } else {
+    // 상세(detail) 화면: 진입 경로(홈 최근메모 / 하부메뉴 목록 / 홈 검색 / 하부메뉴 내 검색)와 위키·백링크 누적 깊이를 합산
+    const from = listDetailApi ? listDetailApi.getDetailFrom() : 'list';
+    const stackDepth = listDetailApi ? listDetailApi.getDetailHistoryDepth() : 0;
+    if (from === 'chatbot') {
+      const hasCat = Boolean(appState.currentCat && listDetailApi?.getListCatId() === appState.currentCat);
+      baseState = {
+        step: (hasCat ? 2 : 1) + stackDepth,
+        view: `detail:chatbot:${stackDepth}`,
+      };
+    } else if (from === 'home') {
+      baseState = { step: 1 + stackDepth, view: `detail:home:${stackDepth}` };
+    } else if (from === 'search' && appState.searchReturnTarget) {
+      baseState = { step: 3 + stackDepth, view: `detail:list-search:${stackDepth}` };
+    } else {
+      baseState = { step: 2 + stackDepth, view: `detail:${from}:${stackDepth}` };
+    }
   }
 
-  // 상세(detail) 화면: 진입 경로(홈 최근메모 / 하부메뉴 목록 / 홈 검색 / 하부메뉴 내 검색)와 위키·백링크 누적 깊이를 합산
-  const from = listDetailApi ? listDetailApi.getDetailFrom() : 'list';
-  const stackDepth = listDetailApi ? listDetailApi.getDetailHistoryDepth() : 0;
-  if (from === 'chatbot') {
-    const hasCat = Boolean(appState.currentCat && listDetailApi?.getListCatId() === appState.currentCat);
+  let openDialogCount = 0;
+  for (const dlgId of TRACKED_DIALOG_IDS) {
+    const dlgEl = $(dlgId);
+    if (dlgEl && isDialogOpen(dlgEl) && !dlgEl.dataset.noHistorySync) {
+      openDialogCount++;
+    }
+  }
+  if (openDialogCount > 0) {
     return {
-      step: (hasCat ? 2 : 1) + stackDepth,
-      view: `detail:chatbot:${stackDepth}`,
+      step: baseState.step + openDialogCount,
+      view: `${baseState.view}:dlg:${openDialogCount}`,
     };
   }
-  if (from === 'home') {
-    return { step: 1 + stackDepth, view: `detail:home:${stackDepth}` };
-  }
-  if (from === 'search' && appState.searchReturnTarget) {
-    return { step: 3 + stackDepth, view: `detail:list-search:${stackDepth}` };
-  }
-  return { step: 2 + stackDepth, view: `detail:${from}:${stackDepth}` };
+  return baseState;
 }
 
 function returnToHomeFromList() {
@@ -1295,7 +1376,6 @@ const handleForegroundResume = () => {
     releaseTransientMemoryCaches();
 
     // 2) 잠긴 메모가 열려 있던 경우 타인 노출을 즉시 차단
-    listDetailApi.protectLockedDetailOnBackground();
     if (noteModalApi.isLockedEditorOpen()) {
       if (!noteModalApi.isEditorDirty()) {
         noteModalApi.closeModal(true);
@@ -1304,6 +1384,7 @@ const handleForegroundResume = () => {
         document.documentElement.classList.add('pin-reauth-shield');
       }
     }
+    listDetailApi.protectLockedDetailOnBackground();
 
     // 3) 백그라운드 상태가 60초 이상 지속되면 다중 실시간 Firestore 리스너를 일시 절전하여 배터리·RAM 보호
     if (bgHibernateTimer) clearTimeout(bgHibernateTimer);
@@ -1328,19 +1409,20 @@ const handleForegroundResume = () => {
 
     if (needsLockedEditorReauth && !isLockedReauthInFlight) {
       isLockedReauthInFlight = true;
-      verifyLockPinForNote()
+      verifyLockPinForNote({ syncHistory: false })
         .then(ok => {
           needsLockedEditorReauth = false;
           document.documentElement.classList.remove('pin-reauth-shield');
           if (!ok) {
-            noteModalApi.closeModal(true);
+            noteModalApi.closeModal(false);
             listDetailApi.protectLockedDetailOnBackground();
           }
         })
         .catch(() => {
           needsLockedEditorReauth = false;
           document.documentElement.classList.remove('pin-reauth-shield');
-          noteModalApi.closeModal(true);
+          noteModalApi.closeModal(false);
+          listDetailApi.protectLockedDetailOnBackground();
         })
         .finally(() => {
           isLockedReauthInFlight = false;

@@ -20,8 +20,10 @@ export const ALLOWED_EMAILS = (
 );
 
 let isHandlingDeniedSignOut = false;
+let signedOutCallback: (() => void) | null = null;
 
 export function initAuthListener(onAuthSuccess: (user: User) => void, onAuthFailed: (email?: string) => void, onSignedOut: () => void) {
+  signedOutCallback = onSignedOut;
   onAuthStateChanged(auth, user => {
     if (user) {
       const normalizedEmail = (user.email || '').trim().toLowerCase();
@@ -55,5 +57,9 @@ export async function loginWithGoogle() {
 
 export async function logout() {
   isHandlingDeniedSignOut = false;
-  return signOut(auth);
+  const hadUser = Boolean(auth.currentUser);
+  await signOut(auth);
+  if (!hadUser) {
+    signedOutCallback?.();
+  }
 }

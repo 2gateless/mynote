@@ -1,7 +1,8 @@
 // MyNote 오프라인 앱 셸 캐싱용 서비스 워커
 // - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
 // - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
-const CACHE_NAME = 'mynote-shell-v6';
+const CACHE_NAME = 'mynote-shell-v7';
+const ASSETS_CACHE_NAME = 'mynote-assets-v7';
 const MAX_CACHE_ENTRIES = 65;
 
 async function trimCache(cacheName, maxItems) {
@@ -31,7 +32,11 @@ self.addEventListener('install', () => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME && k !== ASSETS_CACHE_NAME)
+          .map((k) => caches.delete(k))
+      )
     ).then(() => self.clients.claim())
   );
 });
@@ -47,19 +52,22 @@ self.addEventListener('fetch', (event) => {
   // Vite 빌드 해시 에셋은 내용이 불변이므로 Cache-First로 즉시 로드하되 상한 초과 시 오래된 항목 정리
   if (url.pathname.includes('/assets/')) {
     event.respondWith(
-      caches.match(req).then((cached) => {
-        if (cached) return cached;
-        return fetch(req).then((res) => {
-          if (res && res.status === 200 && res.type === 'basic') {
-            const clone = res.clone();
-            caches.open(CACHE_NAME)
-              .then((cache) => cache.put(req, clone))
-              .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES))
-              .catch(() => {});
-          }
-          return res;
-        });
-      })
+      caches.open(ASSETS_CACHE_NAME).then((cache) =>
+        cache.match(req).then((cached) => {
+          if (cached) return cached;
+          return fetch(req).then((res) => {
+            if (res && res.status === 200 && res.type === 'basic') {
+              const clone = res.clone();
+              event.waitUntil(
+                cache.put(req, clone)
+                  .then(() => trimCache(ASSETS_CACHE_NAME, MAX_CACHE_ENTRIES))
+                  .catch(() => {})
+              );
+            }
+            return res;
+          });
+        })
+      )
     );
     return;
   }
@@ -84,7 +92,9 @@ self.addEventListener('fetch', (event) => {
           : await fetch(req);
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          event.waitUntil(
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {})
+          );
         }
         return res;
       } catch {

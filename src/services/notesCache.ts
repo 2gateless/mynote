@@ -20,6 +20,7 @@ export interface LocalNoteBodyRecord {
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 const memoryBodyMap = new Map<string, LocalNoteBodyRecord>();
 let isMemoryBodyHydrated = false;
+let bodyCacheEpoch = 0;
 
 // 검색·챗봇 미사용 시 전체 본문 힙 메모리를 자동 반납하기 위한 적응형 유휴 타이머 (모바일/저사양 45초, 데스크톱 90초)
 function getAdaptiveBodyEvictMs(): number {
@@ -53,6 +54,7 @@ function scheduleBodyMemoryEviction(force = false) {
  * (IndexedDB 영구 캐시는 유지되므로 다음 검색 시 네트워크 읽기 없이 복원)
  */
 export function releaseNoteBodiesMemoryCache() {
+  bodyCacheEpoch++;
   if (bodyEvictTimer) {
     clearTimeout(bodyEvictTimer);
     bodyEvictTimer = null;
@@ -78,9 +80,25 @@ function getDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(BODY_STORE_NAME, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        db.onversionchange = () => {
+          dbPromise = null;
+          try {
+            db.close();
+          } catch {}
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        resolve(null);
+      };
     } catch {
+      dbPromise = null;
       resolve(null);
     }
   });
@@ -103,6 +121,7 @@ export async function saveNotesToLocalDb(notes: NoteIndexItem[]): Promise<void> 
       store.put(notes, CACHE_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -159,8 +178,9 @@ export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean
     if (memoryBodyMap.size > 0) scheduleBodyMemoryEviction();
     return memoryBodyMap.size > 0;
   }
+  const epoch = bodyCacheEpoch;
   const db = await getDb();
-  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return false;
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return false;
 
   return new Promise((resolve) => {
     try {
@@ -168,6 +188,10 @@ export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean
       const store = tx.objectStore(BODY_STORE_NAME);
       const req = store.getAll();
       req.onsuccess = () => {
+        if (epoch !== bodyCacheEpoch) {
+          resolve(false);
+          return;
+        }
         const rows = (req.result || []) as LocalNoteBodyRecord[];
         let loadedAny = false;
         for (const r of rows) {
@@ -181,6 +205,7 @@ export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean
         resolve(loadedAny);
       };
       req.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
       resolve(false);
     }
@@ -233,6 +258,7 @@ export async function upsertNoteBodiesToLocalDb(
       for (const r of toPut) store.put(r);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -252,6 +278,7 @@ export async function removeNoteBodiesFromLocalDb(noteIds: string[]): Promise<vo
       for (const id of noteIds) store.delete(id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -296,6 +323,7 @@ export async function pruneOrphanNoteBodies(
       };
       tx.oncomplete = () => resolve(deletedCount);
       tx.onerror = () => resolve(0);
+      tx.onabort = () => resolve(0);
     } catch {
       resolve(0);
     }
@@ -323,6 +351,7 @@ export async function clearNotesLocalDb(): Promise<void> {
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }

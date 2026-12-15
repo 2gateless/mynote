@@ -549,7 +549,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         if (parent.closest('code, pre, script, style, button, .katex, mark')) {
           return NodeFilter.FILTER_REJECT;
         }
-        return node.nodeValue && re.test(node.nodeValue)
+        if (!node.nodeValue) return NodeFilter.FILTER_SKIP;
+        re.lastIndex = 0;
+        return re.test(node.nodeValue)
           ? NodeFilter.FILTER_ACCEPT
           : NodeFilter.FILTER_SKIP;
       },
@@ -797,6 +799,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       fastRenderedTitle = cachedDetail.title || '';
       fastRenderedImagesCount = cachedDetail.images?.length || 0;
       await openDetail(cachedDetail, from, reqToken, false);
+      if (reqToken !== detailRenderToken) return;
     } else if (cachedItem && !cachedItem.locked && reqToken === detailRenderToken) {
       // 2) Stale-While-Revalidate: 짧은 메모는 즉시 전체 표시, 긴 메모도 스니펫+로딩 표시로 1클릭 0ms 즉각 반응
       const snip = cachedItem.snippet || '';
@@ -844,12 +847,20 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (reqToken !== detailRenderToken) return;
       if (!note) {
         noteDetailCache.delete(noteId);
-        if (!fastRendered) showToast('해당 메모를 찾을 수 없어요');
+        showToast('해당 메모를 찾을 수 없어요');
+        if (fastRendered) goBackFromDetail();
         return;
       }
       if (note.locked && !verified) {
         const ok = await verifyLockPinForNote();
-        if (!ok || reqToken !== detailRenderToken) return;
+        if (reqToken !== detailRenderToken) return;
+        if (!ok) {
+          if (fastRendered) {
+            noteDetailCache.delete(noteId);
+            goBackFromDetail();
+          }
+          return;
+        }
       }
       if (!note.locked) {
         rememberDetailCache(note);
@@ -1119,16 +1130,22 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         if (!curNote?.id || !curTitle) return;
         convertBtn.disabled = true;
         convertBtn.textContent = '연결 중...';
+        let convertedAndDone = false;
         try {
           const sourceFull = await getSingleNote(sourceNoteId);
           if (!sourceFull || typeof sourceFull.body !== 'string') {
             showToast('대상 메모를 불러오지 못했어요');
             return;
           }
+          if (sourceFull.locked) {
+            showToast('잠긴 메모에는 자동 링크를 연결할 수 없어요');
+            return;
+          }
           const converted = linkFirstUnlinkedMention(sourceFull.body, curTitle);
           if (!converted.changed) {
             showToast('이미 링크로 연결되었거나 원문 형식이 달라 직접 편집이 필요해요');
             convertBtn.remove();
+            convertedAndDone = true;
             return;
           }
           const saved = await updateNoteWithIndex(sourceNoteId, { body: converted.body }, sourceFull);
@@ -1136,13 +1153,17 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           if (!updatedSource.locked) rememberDetailCache(updatedSource);
           deps.onCacheNoteUpdated?.(sourceNoteId, { body: converted.body, updatedAt: saved.updatedAt }, detailFrom);
           showToast(`"${sourceFull.title}" 메모에 [[${curTitle}]] 링크를 연결했어요 🔗`);
+          convertedAndDone = true;
           if (appState.currentNote?.id === curNote.id) {
             renderBacklinksForCurrentNote(curNote, detailRenderToken);
           }
         } catch (err: any) {
-          convertBtn.disabled = false;
-          convertBtn.textContent = '🔗 [[연결]]';
           showToast('링크 연결 실패: ' + (err?.message || '오류'));
+        } finally {
+          if (!convertedAndDone && convertBtn.isConnected) {
+            convertBtn.disabled = false;
+            convertBtn.textContent = '🔗 [[연결]]';
+          }
         }
         return;
       }
@@ -1237,7 +1258,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             note = latest;
             toggled = toggleMarkdownTaskAtIndex(latest.body || '', taskIdx, desiredChecked);
             if (!toggled.changed) {
-              await openDetail(latest, detailFrom);
+              if (appState.currentNote?.id === latest.id && currentScreen() === 'detail') {
+                await openDetail(latest, detailFrom);
+              }
               return;
             }
             savedRes = await updateNoteWithIndex(
@@ -1252,7 +1275,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         }
         note.body = toggled.body;
         note.updatedAt = savedRes.updatedAt;
-        appState.currentNote = note;
+        if (appState.currentNote?.id === note.id) {
+          appState.currentNote = note;
+        }
         if (!note.locked) rememberDetailCache(note);
         if (note.id) {
           deps.onCacheNoteUpdated?.(note.id, { body: toggled.body, updatedAt: savedRes.updatedAt }, detailFrom);
@@ -1342,32 +1367,37 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const btnPinDetail = $('btn-pin-detail');
   if (btnPinDetail) {
     btnPinDetail.onclick = async () => {
-      const note = await ensureFullCurrentNote();
-      if (!note?.id) return;
-      const oldNote = { ...note };
-      const nextPinned = !note.pinned;
-      const nextPinnedAt = nextPinned ? (note.pinnedAt || Timestamp.now()) : null;
-      const updatePayload: Partial<Note> = {
-        pinned: nextPinned,
-        pinnedAt: nextPinnedAt
-      };
+      if (btnPinDetail.dataset.busy === '1') return;
+      btnPinDetail.dataset.busy = '1';
       btnPinDetail.style.pointerEvents = 'none';
       try {
+        const note = await ensureFullCurrentNote();
+        if (!note?.id) return;
+        const oldNote = { ...note };
+        const nextPinned = !note.pinned;
+        const nextPinnedAt = nextPinned ? (note.pinnedAt || Timestamp.now()) : null;
+        const updatePayload: Partial<Note> = {
+          pinned: nextPinned,
+          pinnedAt: nextPinnedAt
+        };
         const savedRes = await updateNoteWithIndex(note.id, updatePayload, oldNote);
         note.pinned = nextPinned;
         note.pinnedAt = nextPinnedAt;
         note.updatedAt = savedRes.updatedAt;
         if (!note.locked) rememberDetailCache(note);
-        syncPinButtonUI(nextPinned);
-        const detailBodyEl = document.querySelector('.detail-body') as HTMLElement | null;
-        if (detailBodyEl) {
-          detailBodyEl.style.background = nextPinned ? '#F2EFE6' : 'var(--white)';
+        if (appState.currentNote?.id === note.id) {
+          syncPinButtonUI(nextPinned);
+          const detailBodyEl = document.querySelector('.detail-body') as HTMLElement | null;
+          if (detailBodyEl) {
+            detailBodyEl.style.background = nextPinned ? '#F2EFE6' : 'var(--white)';
+          }
         }
         deps.onCacheNoteUpdated?.(note.id, { ...updatePayload, updatedAt: savedRes.updatedAt }, detailFrom);
         showToast(nextPinned ? '상단에 핀 고정되었어요 📌' : '핀 고정이 해제되었어요');
       } catch (e: any) {
         showToast('핀 설정 변경 실패: ' + e.message);
       } finally {
+        btnPinDetail.dataset.busy = '';
         btnPinDetail.style.pointerEvents = '';
       }
     };

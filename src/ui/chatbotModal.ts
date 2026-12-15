@@ -225,11 +225,13 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     return `<div class="chat-stage-status"><div class="spinner" style="width:14px;height:14px;border-width:2px;margin:0"></div><span>✍️ 연관 메모 ${info.matchedCount}건을 바탕으로 답변을 작성하고 있어요...</span></div>`;
   }
 
+  let isPreparingQuestion = false;
   async function submitQuestion(rawText?: string) {
     if (isGenerating) {
       abortGeneration();
       return;
     }
+    if (isPreparingQuestion) return;
     const q = (rawText !== undefined ? rawText : (inputEl?.value || '')).trim();
     if (!q) {
       showToast('질문할 내용을 입력해주세요 💬');
@@ -237,28 +239,34 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       return;
     }
 
-    const ai = await deps.getAi();
-    if (!ai.hasAiCredentials() && appState.currentUser) {
-      await ai.syncAiConfigFromUserMeta(() =>
-        requestVerifiedPin(
-          'AI 설정 복호화',
-          '클라우드에 암호화된 API 키를 불러오려면 4자리 암호를 입력해주세요'
-        )
-      );
-    }
-    if (!ai.hasAiCredentials()) {
-      showToast('챗봇을 사용하려면 먼저 ⚙️ AI 설정에서 Gemini API 키를 등록해주세요 ✨');
-      closeChatbotModal(true);
-      await deps.openAiConfigModal();
-      return;
-    }
+    let ai: Awaited<ReturnType<typeof deps.getAi>>;
+    isPreparingQuestion = true;
+    try {
+      ai = await deps.getAi();
+      if (!ai.hasAiCredentials() && appState.currentUser) {
+        await ai.syncAiConfigFromUserMeta(() =>
+          requestVerifiedPin(
+            'AI 설정 복호화',
+            '클라우드에 암호화된 API 키를 불러오려면 4자리 암호를 입력해주세요'
+          )
+        );
+      }
+      if (!ai.hasAiCredentials()) {
+        showToast('챗봇을 사용하려면 먼저 ⚙️ AI 설정에서 Gemini API 키를 등록해주세요 ✨');
+        closeChatbotModal(true);
+        await deps.openAiConfigModal();
+        return;
+      }
 
-    deps.ensureSearchIndexReady();
-    deps.ensureAllNotesCache();
+      deps.ensureSearchIndexReady();
+      deps.ensureAllNotesCache();
 
-    if (inputEl && rawText === undefined) {
-      inputEl.value = '';
-      autoResizeInput();
+      if (inputEl && rawText === undefined) {
+        inputEl.value = '';
+        autoResizeInput();
+      }
+    } finally {
+      isPreparingQuestion = false;
     }
 
     lastUserQueryText = q;
@@ -362,6 +370,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
 
       const finalClean = res.answer.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
       const finalHtml = await parseMarkdownBody(finalClean);
+      if (abortCtrl.signal.aborted) return;
       assistantTurn.content = finalClean;
       assistantTurn.renderedHtml = finalHtml;
       assistantTurn.sources = res.sources;

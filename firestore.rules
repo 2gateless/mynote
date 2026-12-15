@@ -252,7 +252,8 @@ service cloud.firestore {
 
     // 1. 메모 본문 컬렉션
     match /notes/{noteId} {
-      allow read, delete: if isDocOwner();
+      allow get: if isAuthenticated() && (resource == null || resource.data.uid == request.auth.uid);
+      allow list, delete: if isDocOwner();
 
       allow create: if isAuthenticated() &&
                        uidMatchesAuth() &&

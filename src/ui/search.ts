@@ -1128,33 +1128,35 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
   if (btnBackfillEmbeddings) {
     btnBackfillEmbeddings.addEventListener('click', async () => {
-      const ai = await deps.getAi();
-      if (!ai.hasAiCredentials()) {
-        const tempKey = aiApiKeyInput?.value.trim() || '';
-        const tempProxy = aiProxyUrlInput?.value.trim() || '';
-        if (!tempKey && !tempProxy) {
-          showToast('먼저 Gemini API 키를 입력하고 저장해주세요');
-          return;
-        }
-        const wantCloudSync = aiSyncCloudCb ? aiSyncCloudCb.checked : false;
-        let pinForEnc: string | null = null;
-        if (wantCloudSync && appState.currentUser) {
-          closeAiConfigModal();
-          pinForEnc = await requestVerifiedPin(
-            'AI 설정 암호화 동기화',
-            'API 키를 AES-GCM으로 암호화하여 동기화하려면 4자리 암호를 입력해주세요'
-          );
-          openDialog(aiConfigModal);
-          if (!pinForEnc) {
-            showToast('암호 확인이 취소되었어요');
+      if (btnBackfillEmbeddings.disabled) return;
+      btnBackfillEmbeddings.disabled = true;
+      btnBackfillEmbeddings.textContent = '⏳ 준비 중...';
+      try {
+        const ai = await deps.getAi();
+        if (!ai.hasAiCredentials()) {
+          const tempKey = aiApiKeyInput?.value.trim() || '';
+          const tempProxy = aiProxyUrlInput?.value.trim() || '';
+          if (!tempKey && !tempProxy) {
+            showToast('먼저 Gemini API 키를 입력하고 저장해주세요');
             return;
           }
+          const wantCloudSync = aiSyncCloudCb ? aiSyncCloudCb.checked : false;
+          let pinForEnc: string | null = null;
+          if (wantCloudSync && appState.currentUser) {
+            closeAiConfigModal();
+            pinForEnc = await requestVerifiedPin(
+              'AI 설정 암호화 동기화',
+              'API 키를 AES-GCM으로 암호화하여 동기화하려면 4자리 암호를 입력해주세요'
+            );
+            openDialog(aiConfigModal);
+            if (!pinForEnc) {
+              showToast('암호 확인이 취소되었어요');
+              return;
+            }
+          }
+          await ai.saveAiConfig(tempKey, tempProxy, wantCloudSync, pinForEnc);
         }
-        await ai.saveAiConfig(tempKey, tempProxy, wantCloudSync, pinForEnc);
-      }
-      btnBackfillEmbeddings.disabled = true;
-      btnBackfillEmbeddings.textContent = '⏳ 변환 중...';
-      try {
+        btnBackfillEmbeddings.textContent = '⏳ 변환 중...';
         const res = await ai.backfillMissingEmbeddings((done, total, title) => {
           if (aiBackfillStatus) {
             aiBackfillStatus.textContent = `진행 중 (${done}/${total}): "${title}" 임베딩 생성 중...`;
@@ -1357,7 +1359,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       mouseDownScrollY = window.scrollY;
     });
 
-    searchResults.addEventListener('mouseup', () => {
+    window.addEventListener('mouseup', () => {
       isPointerDownOnSearchResults = false;
     });
 
@@ -1501,19 +1503,25 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
       const card = searchResults.querySelector(`.search-result-item[data-id="${CSS.escape(noteId)}"]`) as HTMLElement | null;
       if (card) {
+        const cachedNote = (appState.allNotesCache || []).find(n => n.id === noteId);
+        const effectiveLocked = updated.locked !== undefined ? !!updated.locked : !!cachedNote?.locked;
+        const effectiveTitle = updated.title !== undefined ? updated.title : cachedNote?.title;
         const titleEl = card.querySelector('.search-result-title');
-        if (titleEl) {
+        if (titleEl && (effectiveTitle !== undefined || updated.locked !== undefined)) {
           const badge = titleEl.querySelector('.ai-sim-badge')?.outerHTML || '';
-          titleEl.innerHTML = `${updated.locked ? '🔒 ' : ''}${escHtml(updated.title || '제목 없음')}${badge}`;
+          const titleText = effectiveTitle !== undefined ? effectiveTitle : (titleEl.textContent || '제목 없음');
+          titleEl.innerHTML = `${effectiveLocked ? '🔒 ' : ''}${escHtml(titleText || '제목 없음')}${badge}`;
         }
         const bodyEl = card.querySelector('.search-result-body');
-        if (bodyEl) {
-          const snip = (updated.body || '')
-            .replace(/!\[[^\]]*\]\([^)]*\)/g, '🖼️ ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .substring(0, 120);
-          bodyEl.textContent = updated.locked ? '🔒 잠긴 메모입니다' : snip;
+        if (bodyEl && (typeof updated.body === 'string' || updated.locked !== undefined)) {
+          const snip = typeof updated.body === 'string'
+            ? updated.body
+                .replace(/!\[[^\]]*\]\([^)]*\)/g, '🖼️ ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .substring(0, 120)
+            : (cachedNote?.snippet || bodyEl.textContent || '');
+          bodyEl.textContent = effectiveLocked ? '🔒 잠긴 메모입니다' : snip;
         }
       }
     },

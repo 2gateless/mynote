@@ -32,6 +32,7 @@ let cropRect: CropRect = { x: 0, y: 0, w: 1, h: 1 };
 let pendingResolve: ((blob: Blob | null) => void) | null = null;
 let isExporting = false;
 let dragRafId = 0;
+let cropSessionToken = 0;
 let resetActiveCropDrag: (() => void) | null = null;
 
 function releaseCanvas(canvas: HTMLCanvasElement | null) {
@@ -710,6 +711,7 @@ function ensureCropModalBindings() {
 }
 
 export function closeImageCropModalCancel() {
+  cropSessionToken++;
   if (pendingResolve || workCanvas || isDialogOpen('img-crop-modal')) {
     cleanupSessionAndFinish(null);
   }
@@ -717,12 +719,21 @@ export function closeImageCropModalCancel() {
 
 export async function openImageCropModal(file: File | Blob): Promise<Blob | null> {
   ensureCropModalBindings();
+  const tok = ++cropSessionToken;
   // 혹시 이전 세션 캔버스가 남아 있다면 먼저 안전하게 정리
   if (workCanvas || pendingResolve) {
     cleanupSessionAndFinish(null);
   }
 
   const loadedCanvas = await decodeToWorkingCanvas(file);
+  if (tok !== cropSessionToken) {
+    releaseCanvas(loadedCanvas);
+    return null;
+  }
+  if (workCanvas) {
+    releaseCanvas(workCanvas);
+    workCanvas = null;
+  }
   workCanvas = loadedCanvas;
   enhanceDocMode = false;
   ocrExtractMode = false;

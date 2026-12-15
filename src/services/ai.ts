@@ -244,15 +244,28 @@ export function getCachedNoteBody(noteId: string): string | undefined {
 }
 let memoryVectorMap: Map<string, LocalVectorRecord> | null = null;
 let memoryVectorUid: string | null = null;
+let vectorCacheEpoch = 0;
 // 레거시 인덱스(embeddingModel 누락) 문서를 1회 확인한 뒤 구버전임이 판명되면 세션 중 반복 getDocs를 방지하는 셋
 const checkedNonCurrentIds = new Set<string>();
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 let syncPromise: Promise<Map<string, LocalVectorRecord>> | null = null;
 
+function isEditorModalOpenInDom(): boolean {
+  if (typeof document === 'undefined') return false;
+  const el = document.getElementById('note-modal') as (HTMLElement & { open?: boolean }) | null;
+  if (!el) return false;
+  return Boolean(el.open || (el.style && el.style.display && el.style.display !== 'none'));
+}
+
 /**
  * 로그아웃 시 메모리 및 IndexedDB에 저장된 벡터·본문 캐시를 정리합니다.
  */
 export async function clearAiLocalCache(clearCredentials = false): Promise<void> {
+  vectorCacheEpoch++;
+  if (vectorEvictTimer) {
+    clearTimeout(vectorEvictTimer);
+    vectorEvictTimer = null;
+  }
   memoryVectorMap = null;
   memoryVectorUid = null;
   ragTopBodyCache.clear();
@@ -270,6 +283,7 @@ export async function clearAiLocalCache(clearCredentials = false): Promise<void>
           tx.objectStore(IDB_STORE).clear();
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch {
           resolve();
         }
@@ -313,9 +327,25 @@ function openVectorIdb(): Promise<IDBDatabase | null> {
           dbInst.createObjectStore(IDB_STORE, { keyPath: 'id' });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const dbInst = req.result;
+        dbInst.onclose = () => {
+          idbPromise = null;
+        };
+        dbInst.onversionchange = () => {
+          idbPromise = null;
+          try {
+            dbInst.close();
+          } catch {}
+        };
+        resolve(dbInst);
+      };
+      req.onerror = () => {
+        idbPromise = null;
+        resolve(null);
+      };
     } catch {
+      idbPromise = null;
       resolve(null);
     }
   });
@@ -363,6 +393,7 @@ async function loadVectorsFromIdb(uid: string): Promise<Map<string, LocalVectorR
         resolve(map);
       };
       req.onerror = () => resolve(map);
+      tx.onabort = () => resolve(map);
     } catch {
       resolve(map);
     }
@@ -395,6 +426,7 @@ async function putVectorsToIdb(records: LocalVectorRecord[]): Promise<void> {
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -417,6 +449,7 @@ async function deleteVectorsFromIdb(noteIds: string[]): Promise<void> {
       for (const id of noteIds) store.delete(id);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
@@ -767,6 +800,7 @@ function scheduleVectorMemoryEviction() {
  * (IndexedDB 영구 캐시는 그대로 유지되므로 다음 AI 검색 시 Firestore 읽기 0회로 즉시 복원)
  */
 export function releaseVectorMemoryCache() {
+  vectorCacheEpoch++;
   if (vectorEvictTimer) {
     clearTimeout(vectorEvictTimer);
     vectorEvictTimer = null;
@@ -794,22 +828,29 @@ async function ensureLocalVectorsSynced(allowStaleLocal = false): Promise<Map<st
   const uid = appState.currentUser?.uid;
   if (!uid) throw new Error('로그인이 필요합니다.');
 
+  const epoch = vectorCacheEpoch;
   // 인메모리 맵이 비어 있으면 먼저 로컬 IndexedDB에서 복원 (네트워크 읽기 0건)
-  if (!memoryVectorMap || memoryVectorUid !== uid) {
-    memoryVectorMap = await loadVectorsFromIdb(uid);
-    memoryVectorUid = uid;
+  let activeMap = memoryVectorMap && memoryVectorUid === uid ? memoryVectorMap : null;
+  if (!activeMap) {
+    activeMap = await loadVectorsFromIdb(uid);
+    if (epoch === vectorCacheEpoch && appState.currentUser?.uid === uid && !isEditorModalOpenInDom()) {
+      memoryVectorMap = activeMap;
+      memoryVectorUid = uid;
+      scheduleVectorMemoryEviction();
+    }
+  } else {
+    scheduleVectorMemoryEviction();
   }
-  scheduleVectorMemoryEviction();
 
   // 핵심 속도 최적화: 검색 실행 시 로컬 벡터가 이미 있으면 Firestore 증분 동기화를 기다리지 않고 즉시 반환
-  if (allowStaleLocal && memoryVectorMap.size > 0) {
+  if (allowStaleLocal && activeMap.size > 0) {
     if (!syncPromise) {
       syncPromise = doEnsureLocalVectorsSynced().finally(() => {
         syncPromise = null;
       });
       syncPromise.catch(() => {});
     }
-    return memoryVectorMap;
+    return activeMap;
   }
 
   if (syncPromise) return syncPromise;
@@ -823,10 +864,16 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
   const uid = appState.currentUser?.uid;
   if (!uid) throw new Error('로그인이 필요합니다.');
 
+  const epoch = vectorCacheEpoch;
   // 1) 인메모리 맵이 비어 있으면 먼저 로컬 IndexedDB에서 복원 (네트워크 읽기 0건)
-  if (!memoryVectorMap || memoryVectorUid !== uid) {
-    memoryVectorMap = await loadVectorsFromIdb(uid);
-    memoryVectorUid = uid;
+  let activeMap = memoryVectorMap && memoryVectorUid === uid ? memoryVectorMap : null;
+  if (!activeMap) {
+    activeMap = await loadVectorsFromIdb(uid);
+    if (epoch === vectorCacheEpoch && appState.currentUser?.uid === uid && !isEditorModalOpenInDom()) {
+      memoryVectorMap = activeMap;
+      memoryVectorUid = uid;
+      scheduleVectorMemoryEviction();
+    }
   }
 
   const indexItems = (appState.allNotesCache as NoteIndexItem[]) || [];
@@ -838,24 +885,34 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
   );
 
   // 로컬 캐시가 비어 있고 최초 부트스트랩 전이거나 인덱스에 현재 버전 임베딩 메모가 있는 경우에만 전체 1회 조회
-  if (memoryVectorMap.size === 0 && (!isBootstrapped || hasAnyIndexedEmbedding)) {
+  if (activeMap.size === 0 && (!isBootstrapped || hasAnyIndexedEmbedding)) {
     const q = query(collection(db, 'notes'), where('uid', '==', uid));
     const snap = await getDocs(q);
+    if (appState.currentUser?.uid !== uid || epoch !== vectorCacheEpoch) {
+      return activeMap;
+    }
     const toSave: LocalVectorRecord[] = [];
     snap.docs.forEach(d => {
       const rec = toVectorRecord(d.id, uid, d.data());
       if (rec) {
         toSave.push(rec);
-        setInMemoryVectorRecord(memoryVectorMap!, rec);
+        setInMemoryVectorRecord(activeMap, rec);
       }
     });
-    if (toSave.length > 0) {
+    if (toSave.length > 0 && appState.currentUser?.uid === uid && epoch === vectorCacheEpoch) {
       await putVectorsToIdb(toSave);
     }
-    try {
-      localStorage.setItem(bootstrapKey, '1');
-    } catch {}
-    return memoryVectorMap;
+    if (appState.currentUser?.uid === uid && epoch === vectorCacheEpoch) {
+      try {
+        localStorage.setItem(bootstrapKey, '1');
+      } catch {}
+      if (!isEditorModalOpenInDom()) {
+        memoryVectorMap = activeMap;
+        memoryVectorUid = uid;
+        scheduleVectorMemoryEviction();
+      }
+    }
+    return activeMap;
   }
 
   // 2) 증분 동기화(Delta Sync) 및 고아/잠금 레코드 정리:
@@ -869,7 +926,7 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
     const validIds = new Set<string>();
     for (const item of indexItems) {
       validIds.add(item.id);
-      const localRec = memoryVectorMap.get(item.id);
+      const localRec = activeMap.get(item.id);
 
       if (item.locked) {
         ragTopBodyCache.delete(item.id);
@@ -889,14 +946,16 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
     // 인덱스가 모든 카테고리에서 온전히 로드되었을 때만 고아 벡터 정리 (일부 카테고리 로딩 실패 시 정상 벡터 오삭제 방지)
     if (isIndexFullyLoaded) {
       const orphanIds: string[] = [];
-      for (const cachedId of memoryVectorMap.keys()) {
+      for (const cachedId of activeMap.keys()) {
         if (!validIds.has(cachedId)) {
           orphanIds.push(cachedId);
         }
       }
       if (orphanIds.length > 0) {
-        for (const id of orphanIds) memoryVectorMap.delete(id);
-        deleteVectorsFromIdb(orphanIds).catch(() => {});
+        for (const id of orphanIds) activeMap.delete(id);
+        if (appState.currentUser?.uid === uid && epoch === vectorCacheEpoch) {
+          deleteVectorsFromIdb(orphanIds).catch(() => {});
+        }
       }
     }
   }
@@ -906,6 +965,7 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
     // Firestore where(documentId(), 'in', chunk)로 최대 30개 단위 일괄 배치 조회하여 RTT 대폭 절감
     const FETCH_CONCURRENCY = 30;
     for (let i = 0; i < staleNoteIds.length; i += FETCH_CONCURRENCY) {
+      if (appState.currentUser?.uid !== uid || epoch !== vectorCacheEpoch) break;
       const chunk = staleNoteIds.slice(i, i + FETCH_CONCURRENCY);
       try {
         const qDocs = query(
@@ -914,12 +974,13 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
           where(documentId(), 'in', chunk)
         );
         const snap = await getDocs(qDocs);
+        if (appState.currentUser?.uid !== uid || epoch !== vectorCacheEpoch) break;
         snap.docs.forEach(d => {
           const rec = toVectorRecord(d.id, uid, d.data());
           if (rec) {
             checkedNonCurrentIds.delete(d.id);
             fetchedRecords.push(rec);
-            setInMemoryVectorRecord(memoryVectorMap!, rec);
+            setInMemoryVectorRecord(activeMap, rec);
           } else {
             checkedNonCurrentIds.add(d.id);
           }
@@ -930,6 +991,7 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
           chunk.map(async (noteId) => {
             try {
               const s = await getDoc(doc(db, 'notes', noteId));
+              if (appState.currentUser?.uid !== uid || epoch !== vectorCacheEpoch) return;
               if (!s.exists()) {
                 checkedNonCurrentIds.add(noteId);
                 return;
@@ -938,7 +1000,7 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
               if (r) {
                 checkedNonCurrentIds.delete(s.id);
                 fetchedRecords.push(r);
-                setInMemoryVectorRecord(memoryVectorMap!, r);
+                setInMemoryVectorRecord(activeMap, r);
               } else {
                 checkedNonCurrentIds.add(s.id);
               }
@@ -949,12 +1011,12 @@ async function doEnsureLocalVectorsSynced(): Promise<Map<string, LocalVectorReco
         );
       }
     }
-    if (fetchedRecords.length > 0) {
+    if (fetchedRecords.length > 0 && appState.currentUser?.uid === uid && epoch === vectorCacheEpoch) {
       await putVectorsToIdb(fetchedRecords);
     }
   }
 
-  return memoryVectorMap;
+  return activeMap;
 }
 
 export interface SemanticSearchOptions {
@@ -1790,16 +1852,29 @@ export async function generateRagAnswer(
   userQuery: string,
   topResults: SemanticSearchResult[],
   signal?: AbortSignal,
-  skipModels?: Set<string>
+  skipModels?: Set<string>,
+  promptOverride?: {
+    systemInstruction: string;
+    contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>;
+    maxOutputTokens?: number;
+  }
 ): Promise<string> {
   throwIfAborted(signal);
-  const payload = buildRagPromptPayload(userQuery, topResults);
-  if (payload.earlyReturn) {
-    return payload.earlyReturn;
+  let systemInstruction: string;
+  let promptText = '';
+  if (promptOverride) {
+    systemInstruction = promptOverride.systemInstruction;
+    promptText = promptOverride.contents
+      .map(c => c.parts.map(p => p.text).join('\n'))
+      .join('\n\n');
+  } else {
+    const payload = buildRagPromptPayload(userQuery, topResults);
+    if (payload.earlyReturn) {
+      return payload.earlyReturn;
+    }
+    systemInstruction = payload.systemInstruction!;
+    promptText = payload.promptText!;
   }
-
-  const systemInstruction = payload.systemInstruction!;
-  const promptText = payload.promptText!;
 
   const proxyUrl = getAiProxyUrl();
   if (proxyUrl) {
@@ -1840,6 +1915,10 @@ export async function generateRagAnswer(
     let useThinkingDisabled = true;
     for (let attempt = 0; attempt < 2; attempt++) {
       throwIfAborted(signal);
+      const genCfg = buildRagGenerationConfig(cleanModel, useThinkingDisabled);
+      if (promptOverride?.maxOutputTokens) {
+        genCfg.maxOutputTokens = promptOverride.maxOutputTokens;
+      }
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -1850,13 +1929,15 @@ export async function generateRagAnswer(
           systemInstruction: {
             parts: [{ text: systemInstruction }]
           },
-          contents: [
-            {
-              role: 'user',
-              parts: [{ text: promptText }]
-            }
-          ],
-          generationConfig: buildRagGenerationConfig(cleanModel, useThinkingDisabled)
+          contents: promptOverride
+            ? promptOverride.contents
+            : [
+                {
+                  role: 'user',
+                  parts: [{ text: promptText }]
+                }
+              ],
+          generationConfig: genCfg
         }),
         signal
       });
@@ -2100,6 +2181,10 @@ export async function backfillMissingEmbeddings(
       );
       const now = Timestamp.now();
       const firestoreBatch = writeBatch(db);
+      const batchIndexMeta = new Map<
+        string,
+        { categories: string[]; embeddingModel: string; embeddingUpdatedAt: Timestamp }
+      >();
 
       for (let j = 0; j < prepared.length; j++) {
         const { note } = prepared[j];
@@ -2113,7 +2198,7 @@ export async function backfillMissingEmbeddings(
         note.embedding = embedding;
         note.embeddingModel = EMBEDDING_VERSION;
         note.embeddingUpdatedAt = now;
-        indexMetaUpdates.set(note.id, {
+        batchIndexMeta.set(note.id, {
           categories: getNoteCategories(note),
           embeddingModel: EMBEDDING_VERSION,
           embeddingUpdatedAt: now
@@ -2121,6 +2206,10 @@ export async function backfillMissingEmbeddings(
       }
 
       await firestoreBatch.commit();
+
+      for (const [id, meta] of batchIndexMeta.entries()) {
+        indexMetaUpdates.set(id, meta);
+      }
 
       for (let j = 0; j < prepared.length; j++) {
         const { note } = prepared[j];
@@ -2606,7 +2695,9 @@ export async function askPersonalRagChatbotStream(params: {
     : allIndexItems;
 
   if (candidates.filter(c => !c.note.locked).length < 3 && boostNoteIds.size > 0) {
+    let unlockedCount = candidates.filter(c => !c.note.locked).length;
     for (const item of scopedItems) {
+      if (unlockedCount >= targetTopK) break;
       if (!item?.id || item.locked || existingIds.has(item.id)) continue;
       if (!boostNoteIds.has(item.id)) continue;
       existingIds.add(item.id);
@@ -2629,11 +2720,13 @@ export async function askPersonalRagChatbotStream(params: {
         score: 0.55,
         hasEmbedding: Boolean(item.embeddingModel === EMBEDDING_VERSION),
       });
-      if (candidates.length >= targetTopK) break;
+      unlockedCount++;
     }
   }
 
-  if (temporalHint && candidates.filter(c => !c.note.locked).length < (isBroad ? 5 : 3)) {
+  const currentUnlockedCount = candidates.filter(c => !c.note.locked).length;
+  const remainingSlots = Math.max(0, targetTopK - currentUnlockedCount);
+  if (temporalHint && remainingSlots > 0 && currentUnlockedCount < (isBroad ? 5 : 3)) {
     const timeMatched = scopedItems
       .filter(item => {
         if (!item?.id || item.locked || existingIds.has(item.id)) return false;
@@ -2648,7 +2741,7 @@ export async function askPersonalRagChatbotStream(params: {
         const aMs = Math.max(toMillis(a.updatedAt), toMillis(a.createdAt));
         return bMs - aMs;
       })
-      .slice(0, targetTopK - candidates.length);
+      .slice(0, remainingSlots);
 
     for (const item of timeMatched) {
       existingIds.add(item.id);
@@ -2704,6 +2797,16 @@ export async function askPersonalRagChatbotStream(params: {
 
   // 다시 잠금 여부 재확인(단건 조회 중 잠금 전환 감지 반영)
   const finalUnlocked = unlockedCandidates.filter(r => !r.note.locked && r.note.id);
+  if (finalUnlocked.length === 0) {
+    const lockMsg = `관련 메모 ${unlockedCandidates.length}건이 모두 🔒 **잠금 상태**로 전환되어 보안상 AI에게 본문을 전송할 수 없습니다. 해당 메모를 직접 열어 확인해 주세요.`;
+    onChunk?.(lockMsg);
+    return {
+      answer: lockMsg,
+      sources: [],
+      totalNotesCount: searchRes.totalNotesCount,
+      embeddedNotesCount: searchRes.embeddedNotesCount,
+    };
+  }
   const TOTAL_CONTEXT_CHAR_BUDGET = 11500;
   const perNoteBudget = Math.max(
     1050,
@@ -2949,13 +3052,18 @@ export async function askPersonalRagChatbotStream(params: {
     }
   }
 
-  // 모든 정적 후보가 실패하면 비스트리밍 동적 모델 폴백(callFastFlashText) 수행
+  // 모든 정적 후보가 실패한 경우 이미 실패한 정적 모델은 건너뛰고 동적 Flash 모델만 탐색하여 폴백
   throwIfAborted(signal);
-  const fallbackPrompt = multiTurnContents
-    .map(c => `[${c.role === 'model' ? '이전 AI 답변' : '사용자'}]\n${c.parts[0].text}`)
-    .join('\n\n');
-  const fallbackAnswer = await generateRagAnswer(cleanQuery, finalUnlocked, signal).catch(async () =>
-    callFastFlashText(systemInstruction, [{ text: fallbackPrompt }], false, signal, { maxOutputTokens: 4096 })
+  const fallbackAnswer = await generateRagAnswer(
+    cleanQuery,
+    finalUnlocked,
+    signal,
+    new Set(candidateModels),
+    {
+      systemInstruction,
+      contents: multiTurnContents,
+      maxOutputTokens: 4096,
+    }
   );
   onChunk?.(fallbackAnswer);
   return {
