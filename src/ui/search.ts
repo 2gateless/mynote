@@ -6,7 +6,6 @@ import {
   parseMarkdownBody,
   toMillis,
   scoreKoreanTitleMatch,
-  highlightKoreanTitleMatch,
   expandKoreanSearchQueryGroups,
   buildKwicSnippet
 } from '../utils/formatter';
@@ -28,8 +27,7 @@ export interface SearchModuleDeps {
   openNoteById: (
     noteId: string,
     from: string,
-    pushCurrentToHistory?: boolean,
-    highlightQuery?: string
+    pushCurrentToHistory?: boolean
   ) => Promise<void>;
   setDetailFrom: (from: string) => void;
   clearDetailHistory: () => void;
@@ -68,32 +66,6 @@ function isMobileImeTrailingDuplicate(newRaw: string, prevRaw: string, inputType
   const lastChar = prevRaw.slice(-1);
   if (!/[가-힣]/.test(lastChar)) return false;
   return newRaw === prevRaw + lastChar;
-}
-
-/**
- * 검색 결과의 제목 또는 미리보기 텍스트에서 검색 키워드를 <mark class="search-hl">로 하이라이트
- * XSS 및 HTML 태그 깨짐 방지를 위해 원본 텍스트를 정규식으로 분할 후 안전하게 이스케이프 결합
- */
-function highlightKeywords(rawText: string, keywords: string[]): string {
-  if (!rawText) return '';
-  const validTokens = Array.from(new Set(keywords.map(k => k.trim()).filter(k => k.length > 0)));
-  if (validTokens.length === 0) return escHtml(rawText);
-
-  const escapedTokens = validTokens.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  escapedTokens.sort((a, b) => b.length - a.length);
-
-  const regex = new RegExp(`(${escapedTokens.join('|')})`, 'gi');
-  const parts = rawText.split(regex);
-
-  return parts
-    .map(part => {
-      if (!part) return '';
-      if (validTokens.some(t => t.toLowerCase() === part.toLowerCase())) {
-        return `<mark class="search-hl">${escHtml(part)}</mark>`;
-      }
-      return escHtml(part);
-    })
-    .join('');
 }
 
 export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
@@ -640,10 +612,10 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         );
         const titleHtml = note.locked
           ? '🔒 ' + escHtml(note.title || '제목 없음')
-          : highlightKeywords(note.title || '제목 없음', searchTokens);
+          : escHtml(note.title || '제목 없음');
         const snippetHtml = note.locked
           ? '🔒 잠긴 메모입니다'
-          : highlightKeywords(snippet, searchTokens);
+          : escHtml(snippet);
 
         return `<div class="search-result-item" data-id="${escHtml(note.id || '')}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
           <div class="search-result-title">${titleHtml}${simBadge}</div>
@@ -724,16 +696,12 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     }).join('');
     const titleHtml = note.locked
       ? '🔒 ' + escHtml(note.title || '제목 없음')
-      : isChoseong
-        ? highlightKoreanTitleMatch(note.title || '제목 없음', rawQuery)
-        : highlightKeywords(note.title || '제목 없음', keywords);
+      : escHtml(note.title || '제목 없음');
     const fullBodyLower = note.locked ? undefined : getCachedPlainBodyLower(note.id);
     const kwicSnippet = buildKwicSnippet(note.snippet || '', fullBodyLower, keywords, 145);
     const snippetHtml = note.locked
       ? '🔒 잠긴 메모입니다'
-      : isChoseong
-        ? escHtml(kwicSnippet)
-        : highlightKeywords(kwicSnippet, keywords);
+      : escHtml(kwicSnippet);
 
     return `<div class="search-result-item" data-id="${escHtml(note.id)}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
       <div class="search-result-title">${titleHtml}</div>
@@ -951,7 +919,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
       deps.setSavedSearchScrollY(window.scrollY);
       deps.clearDetailHistory();
-      await deps.openNoteById(id, 'search', false, lastSearchedQuery);
+      await deps.openNoteById(id, 'search', false);
     } finally {
       isSelectingSearchResult = false;
     }
@@ -1195,7 +1163,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         deps.setSavedSearchScrollY(window.scrollY);
         deps.clearDetailHistory();
         deps.setDetailFrom('search');
-        deps.openNoteById(sourceChip.dataset.sourceId, 'search', false, lastSearchedQuery);
+        deps.openNoteById(sourceChip.dataset.sourceId, 'search', false);
         return;
       }
       const linkEl = target.closest('.note-link') as HTMLElement | null;
@@ -1205,7 +1173,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         deps.setSavedSearchScrollY(window.scrollY);
         deps.clearDetailHistory();
         deps.setDetailFrom('search');
-        deps.openNoteById(linkEl.dataset.noteId, 'search', false, lastSearchedQuery);
+        deps.openNoteById(linkEl.dataset.noteId, 'search', false);
       }
     });
 

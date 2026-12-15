@@ -2042,13 +2042,6 @@
     cursor: pointer;
     border-style: dashed;
   }
-  mark.detail-search-hit {
-    background: #FEF08A;
-    color: #1E293B;
-    padding: 1px 3px;
-    border-radius: 4px;
-    font-weight: 700;
-  }
   .ai-rag-sources {
     display: flex;
     flex-wrap: wrap;

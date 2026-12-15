@@ -20,7 +20,6 @@ import {
   parseMarkdownBody,
   normalizeWikiLinkKey,
   toggleMarkdownTaskAtIndex,
-  expandKoreanSearchQueryGroups,
   extractWikiLinkContextSnippet,
   linkFirstUnlinkedMention
 } from '../utils/formatter';
@@ -69,8 +68,7 @@ export interface ListDetailApi {
   openNoteById: (
     noteId: string,
     from: string,
-    pushCurrentToHistory?: boolean,
-    highlightQuery?: string
+    pushCurrentToHistory?: boolean
   ) => Promise<void>;
   openDetail: (note: Note, from?: string, existingToken?: number) => Promise<void>;
   goBackFromDetail: () => Promise<void>;
@@ -119,7 +117,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   let detailFrom = 'list';
   let savedSearchScrollY = 0;
   let savedListScrollY = 0;
-  let activeDetailHighlightQuery = '';
   let detailHistoryStack: { noteId: string; from: string }[] = [];
   let detailRenderToken = 0;
   let inFlightNoteId: string | null = null;
@@ -521,83 +518,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     decorateDetailImages(content);
     showAppScreen('detail');
 
-    // 검색 결과에서 진입한 경우 일치 키워드를 하이라이트하고 첫 번째 매칭 위치로 스크롤 이동
-    if (!isPartialPreview && !note.locked && activeDetailHighlightQuery) {
-      const bodyContainer = content.querySelector('.detail-body') as HTMLElement | null;
-      if (bodyContainer) {
-        applySearchHighlightAndScroll(bodyContainer, activeDetailHighlightQuery);
-      }
-    }
-
     // ⑤ 역방향 링크(Backlinks): scheduler.yield로 메인 스레드를 양보하며 비동기 스캔 (Long Task 방지)
     renderBacklinksForCurrentNote(note, token);
-  }
-
-  function applySearchHighlightAndScroll(container: HTMLElement, rawQuery: string) {
-    const { highlightTerms } = expandKoreanSearchQueryGroups(rawQuery);
-    const terms = Array.from(new Set(highlightTerms.filter(t => t.length >= 1))).sort(
-      (a, b) => b.length - a.length
-    );
-    if (terms.length === 0) return;
-    const escaped = terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    const re = new RegExp(`(${escaped.join('|')})`, 'gi');
-
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const parent = node.parentElement;
-        if (!parent) return NodeFilter.FILTER_REJECT;
-        if (parent.closest('code, pre, script, style, button, .katex, mark')) {
-          return NodeFilter.FILTER_REJECT;
-        }
-        if (!node.nodeValue) return NodeFilter.FILTER_SKIP;
-        re.lastIndex = 0;
-        return re.test(node.nodeValue)
-          ? NodeFilter.FILTER_ACCEPT
-          : NodeFilter.FILTER_SKIP;
-      },
-    });
-
-    const targetNodes: Text[] = [];
-    let curNode: Node | null;
-    while ((curNode = walker.nextNode()) !== null && targetNodes.length < 60) {
-      targetNodes.push(curNode as Text);
-    }
-    if (targetNodes.length === 0) return;
-
-    let firstMark: HTMLElement | null = null;
-    for (const textNode of targetNodes) {
-      const val = textNode.nodeValue || '';
-      re.lastIndex = 0;
-      const frag = document.createDocumentFragment();
-      let lastIdx = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(val)) !== null) {
-        if (m.index > lastIdx) {
-          frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
-        }
-        const mark = document.createElement('mark');
-        mark.className = 'detail-search-hit';
-        mark.textContent = m[0];
-        if (!firstMark) firstMark = mark;
-        frag.appendChild(mark);
-        lastIdx = m.index + m[0].length;
-        if (m[0].length === 0) re.lastIndex++;
-      }
-      if (lastIdx < val.length) {
-        frag.appendChild(document.createTextNode(val.slice(lastIdx)));
-      }
-      textNode.parentNode?.replaceChild(frag, textNode);
-    }
-
-    if (firstMark) {
-      requestAnimationFrame(() => {
-        try {
-          firstMark?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        } catch {
-          firstMark?.scrollIntoView();
-        }
-      });
-    }
   }
 
   function highlightTargetMentionHtml(snippetText: string, targetTitle: string): string {
@@ -671,7 +593,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
                 ? highlightTargetMentionHtml(snippet, noteTitleTrimmed)
                 : '<span style="opacity:0.75">본문 하단에서 이 메모를 참조하고 있습니다 (탭하여 이동)</span>';
 
-              return `<button type="button" class="backlink-card" data-backlink-id="${escHtml(rn.id)}" data-backlink-focus="${escHtml(noteTitleTrimmed)}">
+              return `<button type="button" class="backlink-card" data-backlink-id="${escHtml(rn.id)}">
                 <div class="backlink-card-top">
                   <span class="backlink-card-title">${cat ? cat.icon + ' ' : '📝 '}${escHtml(rn.title || '제목 없음')}</span>
                   <span class="backlink-card-meta">${catBadge}${dateStr ? ` · ${escHtml(dateStr)}` : ''}</span>
@@ -745,8 +667,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   async function openNoteById(
     noteId: string,
     from: string,
-    pushCurrentToHistory = false,
-    highlightQuery?: string
+    pushCurrentToHistory = false
   ) {
     if (!noteId) return;
     // 동일한 메모를 이미 불러오는 중일 때 중복 클릭이 들어오면 기존 요청을 취소하지 않고 유지
@@ -755,7 +676,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (from === 'list' && currentScreen() === 'list') {
       savedListScrollY = window.scrollY;
     }
-    activeDetailHighlightQuery = highlightQuery ? highlightQuery.trim() : '';
 
     const prevNoteId = currentScreen() === 'detail' && appState.currentNote?.id ? appState.currentNote.id : null;
     const prevFrom = detailFrom || 'list';
@@ -1104,7 +1024,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
               const icon = cat ? cat.icon : '📝';
               return `
                 <div class="unlinked-mention-card" data-unlinked-card="${escHtml(mn.id)}">
-                  <div class="unlinked-mention-body" data-backlink-id="${escHtml(mn.id)}" data-backlink-focus="${escHtml(curTitle)}" title="탭하여 해당 메모 열기">
+                  <div class="unlinked-mention-body" data-backlink-id="${escHtml(mn.id)}" title="탭하여 해당 메모 열기">
                     <div class="backlink-card-title" style="margin-bottom:3px">${icon} ${escHtml(mn.title || '제목 없음')}</div>
                     <div class="backlink-card-snippet">${highlightTargetMentionHtml(snippet, curTitle)}</div>
                   </div>
@@ -1213,8 +1133,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
       const backlinkBtn = targetEl.closest('[data-backlink-id]') as HTMLElement | null;
       if (backlinkBtn?.dataset.backlinkId) {
-        const focusTerm = backlinkBtn.dataset.backlinkFocus || '';
-        openNoteById(backlinkBtn.dataset.backlinkId, detailFrom || 'list', true, focusTerm);
+        openNoteById(backlinkBtn.dataset.backlinkId, detailFrom || 'list', true);
         return;
       }
       const brokenLink = targetEl.closest('.note-link.broken[data-broken-title]') as HTMLElement | null;

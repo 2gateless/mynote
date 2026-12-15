@@ -123,9 +123,9 @@ function getChatbot(): Promise<ChatbotModalApi> {
           warmFullBodySearchCache,
           releaseMemoryCaches: releaseTransientMemoryCaches,
           openAiConfigModal: () => searchApi.openAiConfigModal(),
-          openNoteFromChatbot: async (noteId, highlightQuery) => {
+          openNoteFromChatbot: async (noteId) => {
             listDetailApi.clearDetailHistory();
-            await listDetailApi.openNoteById(noteId, 'chatbot', false, highlightQuery);
+            await listDetailApi.openNoteById(noteId, 'chatbot', false);
           },
           openAddModal: (catId, prefillTitle) => noteModalApi.openAddModal(catId, prefillTitle),
         });
@@ -569,8 +569,8 @@ searchApi = initSearchModule({
   releaseSearchMemoryCaches: releaseTransientMemoryCaches,
   getSearchIndex,
   isNotesLoaded: () => hasNotesLoaded,
-  openNoteById: (id, from, push, highlightQuery) =>
-    listDetailApi.openNoteById(id, from, push, highlightQuery),
+  openNoteById: (id, from, push) =>
+    listDetailApi.openNoteById(id, from, push),
   setDetailFrom: (from) => listDetailApi.setDetailFrom(from),
   clearDetailHistory: () => listDetailApi.clearDetailHistory(),
   setSavedSearchScrollY: (y) => listDetailApi.setSavedSearchScrollY(y),

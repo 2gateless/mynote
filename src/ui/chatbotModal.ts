@@ -19,7 +19,7 @@ export interface ChatbotModalDeps {
   warmFullBodySearchCache?: () => void;
   releaseMemoryCaches?: () => void;
   openAiConfigModal: () => Promise<void>;
-  openNoteFromChatbot: (noteId: string, highlightQuery?: string) => Promise<void>;
+  openNoteFromChatbot: (noteId: string) => Promise<void>;
   openAddModal: (preferredCatId?: string | null, prefillTitle?: string) => void;
 }
 
@@ -66,7 +66,6 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   let activeAbortController: AbortController | null = null;
   let isGenerating = false;
   let savedMessagesScrollTop = 0;
-  let lastUserQueryText = '';
 
   function abortGeneration() {
     if (activeAbortController) {
@@ -269,7 +268,6 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       isPreparingQuestion = false;
     }
 
-    lastUserQueryText = q;
     const priorTurnsForContext: PersonalRagChatTurn[] = chatHistory
       .filter(t => !t.isError && t.content.trim().length > 0)
       .map(t => ({ role: t.role, content: t.content, sources: t.sources }));
@@ -502,7 +500,6 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     abortGeneration();
     chatHistory = [];
     savedMessagesScrollTop = 0;
-    lastUserQueryText = '';
     if (inputEl) {
       inputEl.value = '';
       autoResizeInput();
@@ -576,7 +573,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       if (sourceChip?.dataset.chatSourceId) {
         const targetId = sourceChip.dataset.chatSourceId;
         closeChatbotModal(true);
-        deps.openNoteFromChatbot(targetId, lastUserQueryText);
+        deps.openNoteFromChatbot(targetId);
         return;
       }
 
@@ -584,7 +581,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       if (wikiLink?.dataset.noteId) {
         const targetId = wikiLink.dataset.noteId;
         closeChatbotModal(true);
-        deps.openNoteFromChatbot(targetId, lastUserQueryText);
+        deps.openNoteFromChatbot(targetId);
         return;
       }
 
