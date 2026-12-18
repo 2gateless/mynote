@@ -1110,7 +1110,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         let s = scoreKoreanTitleMatch(n.title || '', kw);
         if (s === 0 && n.keywords) {
           const kwScore = scoreKoreanTitleMatch(n.keywords, kw);
-          if (kwScore > 0) s = Math.max(10, Math.floor(kwScore * 0.25));
+          if (kwScore >= 100) s = Math.max(10, Math.floor(kwScore * 0.2));
         }
         if (s > 0) {
           scored.push({ note: n, score: s });
@@ -1166,11 +1166,16 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const dupCatBadge = isDuplicateTitle && catInfo
         ? `<span class="note-link-item-tag" style="background:#EFECE1;color:var(--text)">${escHtml(catInfo.name)}</span>`
         : '';
+      const tagsBadges = getNoteTags(note).map(t => `<span class="note-link-item-tag">#${escHtml(t)}</span>`).join('');
+      const tagsRowHtml = dupCatBadge || tagsBadges
+        ? `<span class="note-link-item-tags">${dupCatBadge}${tagsBadges}</span>`
+        : '';
       return `<button type="button" class="note-link-item${activeCls}" data-link-insert="${escHtml(insertSpec)}">`
+        + `<span class="note-link-item-row">`
         + `<span class="note-link-item-cat" aria-hidden="true">${catInfo?.icon || '📝'}</span>`
         + `<span class="note-link-item-title">${titleHtml}</span>`
-        + dupCatBadge
-        + getNoteTags(note).map(t => `<span class="note-link-item-tag">#${escHtml(t)}</span>`).join('')
+        + `</span>`
+        + tagsRowHtml
         + `</button>`;
     }).join('');
 
