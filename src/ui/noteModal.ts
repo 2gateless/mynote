@@ -1107,7 +1107,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const scored: { note: NoteIndexItem; score: number }[] = [];
       for (const n of baseSorted) {
         if (n.id === appState.editingNoteId) continue;
-        const s = scoreKoreanTitleMatch(n.title || '', kw);
+        let s = scoreKoreanTitleMatch(n.title || '', kw);
+        if (s === 0 && n.keywords) {
+          const kwScore = scoreKoreanTitleMatch(n.keywords, kw);
+          if (kwScore > 0) s = Math.max(10, Math.floor(kwScore * 0.25));
+        }
         if (s > 0) {
           scored.push({ note: n, score: s });
         }

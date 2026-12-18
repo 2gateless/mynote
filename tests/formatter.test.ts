@@ -209,4 +209,20 @@ describe('formatter 유틸리티', () => {
     expect(kwic).toContain('아눈나키');
     expect(kwic.startsWith('…')).toBe(true);
   });
+
+  it('scoreKoreanTitleMatch는 다중 단어·부분 일치·띄어쓰기 차이·경미한 오타까지 호환해 제목을 검색하고 정확도 순으로 정렬해야 한다', () => {
+    const exactMulti = scoreKoreanTitleMatch('조선시대 한글 사용 편지', '조선시대 한글 편지');
+    const prefixAndPartial = scoreKoreanTitleMatch('조선 제22대 왕 정조, 한글 편지', '조선시대 한글 편지');
+    const partialOnly = scoreKoreanTitleMatch('군관 나신걸 한글 편지', '조선시대 한글 편지');
+    const typoMatch = scoreKoreanTitleMatch('조선시대 한글 사용 편지', '조선새대 한글 편지');
+    const noSpaceMatch = scoreKoreanTitleMatch('조선시대 한글 사용 편지', '조선시대 한글편지');
+    const unrelated = scoreKoreanTitleMatch('양자역학 슈뢰딩거 방정식', '조선시대 한글 편지');
+
+    expect(exactMulti).toBeGreaterThan(prefixAndPartial);
+    expect(prefixAndPartial).toBeGreaterThan(partialOnly);
+    expect(partialOnly).toBeGreaterThan(0);
+    expect(typoMatch).toBeGreaterThan(0);
+    expect(noSpaceMatch).toBeGreaterThan(0);
+    expect(unrelated).toBe(0);
+  });
 });

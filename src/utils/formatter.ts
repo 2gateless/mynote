@@ -787,8 +787,63 @@ export function buildKoreanImeTokenRegex(token: string): RegExp {
   return re;
 }
 
+function boundedEditDistance(a: string, b: string, maxDist: number): number {
+  const lenA = a.length;
+  const lenB = b.length;
+  if (Math.abs(lenA - lenB) > maxDist) return maxDist + 1;
+  if (a === b) return 0;
+
+  let prev = new Array<number>(lenB + 1);
+  let curr = new Array<number>(lenB + 1);
+  for (let j = 0; j <= lenB; j++) prev[j] = j;
+
+  for (let i = 1; i <= lenA; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const chA = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lenB; j++) {
+      const cost = chA === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(
+        prev[j] + 1,
+        curr[j - 1] + 1,
+        prev[j - 1] + cost
+      );
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[lenB];
+}
+
+function scoreFuzzyTitleToken(titleWords: string[], tokLower: string): number {
+  if (tokLower.length < 2 || titleWords.length === 0) return 0;
+  let best = 0;
+  const maxEdit = tokLower.length >= 6 ? 2 : 1;
+
+  for (const w of titleWords) {
+    if (w.length < 2) continue;
+    // 1) 오타 보정: 3글자 이상 단어에서 1~2글자 오타(예: "조선새대" ↔ "조선시대") 허용
+    if (tokLower.length >= 3 && w.length >= 3) {
+      const dist = boundedEditDistance(tokLower, w, maxEdit);
+      if (dist <= maxEdit) {
+        best = Math.max(best, dist === 1 ? 45 : 30);
+        continue;
+      }
+    }
+    // 2) 접두/어근 포함 보정: "조선시대" ↔ "조선"처럼 한쪽이 2글자 이상 공통 어근으로 시작
+    if (w.length >= 2 && (tokLower.startsWith(w) || w.startsWith(tokLower.slice(0, 2)))) {
+      best = Math.max(best, 25);
+    }
+  }
+  return best;
+}
+
 /**
- * 메모 링크 검색 시 한글 조합 중(초성·연음 중간 단계 포함)에도 엔터 없이 즉시 제목 매칭 점수 산출.
+ * 메모 링크 검색 시 한글 조합 중(초성·연음 중간 단계 포함) 및 다중 단어·띄어쓰기 차이·경미한 오타까지 호환해 제목 매칭 점수를 산출.
  * 매칭되지 않으면 0, 매칭되면 우선순위 점수(> 0)를 반환합니다.
  */
 export function scoreKoreanTitleMatch(title: string, rawQuery: string): number {
@@ -803,26 +858,76 @@ export function scoreKoreanTitleMatch(title: string, rawQuery: string): number {
   if (titleLower === qLower) return 1000;
   if (titleLower.startsWith(qLower)) return 600;
 
+  const titleNoSpace = titleLower.replace(/\s+/g, '');
+  const qNoSpace = qLower.replace(/\s+/g, '');
+  if (qNoSpace.length >= 2 && titleNoSpace === qNoSpace) return 900;
+  if (qNoSpace.length >= 2 && titleNoSpace.startsWith(qNoSpace)) return 560;
+
   const tokens = q.split(/\s+/).filter(Boolean);
-  let score = 100;
+  let directScore = 0;
+  let exactMatchedCount = 0;
+  let fuzzyScore = 0;
+  let fuzzyMatchedCount = 0;
+  let titleWords: string[] | null = null;
+
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     const tokLower = tok.toLowerCase();
     const directIdx = titleLower.indexOf(tokLower);
     if (directIdx !== -1) {
-      if (i === 0 && directIdx === 0) score += 400;
-      else if (directIdx === 0 || /[\s[\]()/_-]/.test(titleLower[directIdx - 1])) score += 120;
-      else score += 60;
+      exactMatchedCount++;
+      if (i === 0 && directIdx === 0) directScore += 400;
+      else if (directIdx === 0 || /[\s[\]()/_-]/.test(titleLower[directIdx - 1])) directScore += 120;
+      else directScore += 60;
       continue;
     }
     const imeRe = buildKoreanImeTokenRegex(tok);
     const m = imeRe.exec(titleTrimmed);
-    if (!m) return 0;
-    if (i === 0 && m.index === 0) score += 320;
-    else if (m.index === 0 || /[\s[\]()/_-]/.test(titleTrimmed[m.index - 1])) score += 90;
-    else score += 40;
+    if (m) {
+      exactMatchedCount++;
+      if (i === 0 && m.index === 0) directScore += 320;
+      else if (m.index === 0 || /[\s[\]()/_-]/.test(titleTrimmed[m.index - 1])) directScore += 90;
+      else directScore += 40;
+      continue;
+    }
+
+    if (!titleWords) {
+      titleWords = titleLower.split(/[\s,./()[\]_-]+/).filter(Boolean);
+    }
+    const fScore = scoreFuzzyTitleToken(titleWords, tokLower);
+    if (fScore > 0) {
+      fuzzyMatchedCount++;
+      fuzzyScore += fScore;
+    }
   }
-  return score;
+
+  // 1) 모든 검색 토큰이 직접/IME 매칭된 경우 (최우선 순위)
+  if (exactMatchedCount === tokens.length) {
+    return 100 + directScore;
+  }
+
+  // 2) 공백 차이("한글편지" ↔ "한글 편지")로 전체 문구가 포함되는 경우
+  if (qNoSpace.length >= 2 && titleNoSpace.includes(qNoSpace)) {
+    return 240;
+  }
+
+  // 3) 모든 토큰이 직접 매칭 + 오타/접두 보정으로 매칭된 경우 (예: "조선새대 한글 편지" → "조선시대 한글 사용 편지")
+  const totalCovered = exactMatchedCount + fuzzyMatchedCount;
+  if (tokens.length >= 2 && totalCovered === tokens.length && exactMatchedCount >= 1) {
+    return 80 + directScore + fuzzyScore;
+  }
+
+  // 4) 다중 단어 중 과반(또는 2개 이상) 핵심 토큰이 직접 일치하는 부분 일치
+  if (tokens.length >= 2 && exactMatchedCount >= Math.max(2, Math.ceil(tokens.length / 2))) {
+    return 30 + directScore + fuzzyScore;
+  }
+
+  // 5) 단일 단어(3글자 이상) 오타 허용 (1글자 이내)
+  if (tokens.length === 1 && tokens[0].length >= 3 && fuzzyScore >= 45) {
+    return fuzzyScore;
+  }
+
+  return 0;
 }
 
 /**
