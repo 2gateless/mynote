@@ -470,6 +470,13 @@ function createAbortError(): Error {
   return err;
 }
 
+const SPENDING_CAP_USER_MSG =
+  'Google AI Studio 월간 사용 한도(spending cap)를 초과했습니다. https://aistudio.google.com/spend 에서 프로젝트 한도를 조정하거나 결제 설정을 확인해 주세요.';
+
+function isSpendingCapErrorMessage(msg: string): boolean {
+  return /monthly spending cap|project spend cap|spending cap/i.test(msg || '');
+}
+
 export function isAbortError(err: any, signal?: AbortSignal): boolean {
   return err?.name === 'AbortError' || Boolean(signal?.aborted);
 }
@@ -1734,6 +1741,9 @@ export async function generateRagAnswerStream(
           useThinkingDisabled = false;
           continue;
         }
+        if (isSpendingCapErrorMessage(errorMsg)) {
+          throw new Error(SPENDING_CAP_USER_MSG);
+        }
         if ((res.status === 429 || res.status === 503) && attempt === 0) {
           await sleep(1200, signal);
           continue;
@@ -1838,7 +1848,7 @@ export async function generateRagAnswerStream(
       }
     } catch (e: any) {
       if (isAbortError(e, signal)) throw e;
-      if (e?.message?.includes('인증 오류')) throw e;
+      if (e?.message?.includes('인증 오류') || e?.message === SPENDING_CAP_USER_MSG) throw e;
       errors.push(`${model}: ${e?.message || String(e)}`);
     }
   }
@@ -1949,6 +1959,9 @@ export async function generateRagAnswer(
           useThinkingDisabled = false;
           continue;
         }
+        if (isSpendingCapErrorMessage(errorMsg)) {
+          throw new Error(SPENDING_CAP_USER_MSG);
+        }
         if ((res.status === 429 || res.status === 503) && attempt === 0) {
           await sleep(1500, signal);
           continue;
@@ -2005,7 +2018,7 @@ export async function generateRagAnswer(
       }
     } catch (e: any) {
       if (isAbortError(e, signal)) throw e;
-      if (e?.message?.includes('인증 오류')) throw e;
+      if (e?.message?.includes('인증 오류') || e?.message === SPENDING_CAP_USER_MSG) throw e;
       errors.push(`${model}: ${e?.message || String(e)}`);
     }
   }
@@ -2361,6 +2374,9 @@ async function callFastFlashText(
         if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
           useThinkingDisabled = false;
           continue;
+        }
+        if (isSpendingCapErrorMessage(errorMsg)) {
+          throw new Error(SPENDING_CAP_USER_MSG);
         }
         if ((res.status === 429 || res.status === 503) && attempt === 0) {
           await sleep(1200, signal);
@@ -2954,6 +2970,9 @@ export async function askPersonalRagChatbotStream(params: {
           useThinkingDisabled = false;
           continue;
         }
+        if (isSpendingCapErrorMessage(errorMsg)) {
+          throw new Error(SPENDING_CAP_USER_MSG);
+        }
         if ((res.status === 429 || res.status === 503) && attempt === 0) {
           await sleep(1200, signal);
           continue;
@@ -3047,7 +3066,7 @@ export async function askPersonalRagChatbotStream(params: {
       if (res.fatal) throw new Error(`Gemini API 인증 오류: ${res.errorMsg}`);
     } catch (e: any) {
       if (isAbortError(e, signal)) throw e;
-      if (e?.message?.includes('인증 오류')) throw e;
+      if (e?.message?.includes('인증 오류') || e?.message === SPENDING_CAP_USER_MSG) throw e;
       errors.push(`${model}: ${e?.message || String(e)}`);
     }
   }
