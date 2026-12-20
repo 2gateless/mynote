@@ -28,157 +28,35 @@ import {
   upsertNoteBodiesToLocalDb
 } from './notesCache';
 
-export const CATEGORIES: Record<string, { name: string; icon: string }> = {
-  memory:         { name: '기억',       icon: '💭' },
-  ref_science:    { name: '과학',       icon: '🔬' },
-  ref_art:        { name: '예술/종교',       icon: '🎨' },
-  nature:         { name: '식물/새/곤충',  icon: '🌿' },
-  it_history:     { name: 'IT/역사/문화', icon: '💻' },
-  ref_others:     { name: '좋은글/건강/기타',       icon: '📋' },
-  finance_realty: { name: '경제/금융/부동산', icon: '💰' },
-  office:         { name: '법률/사무실', icon: '💼' },
-  family:         { name: '가족/private', icon: '👨‍👩‍👧‍👦' },
+import {
+  SNIPPET_LEN,
+  CATEGORIES,
+  SUB_TAGS,
+  MAX_NOTES_PER_INDEX_SHARD,
+  MAX_INDEX_SHARD_BYTES,
+  getNoteCategories,
+  getNoteTags,
+  resolveLegacyEtcReplacement,
+  splitNotesIntoIndexShards,
+  dedupeIndexItems,
+  buildSafeNoteLinks,
+  toIndexItem,
+  isOfflineWriteError,
+  type NoteLikeRecord,
+} from './databaseIndex';
+
+export {
+  SNIPPET_LEN,
+  CATEGORIES,
+  SUB_TAGS,
+  MAX_NOTES_PER_INDEX_SHARD,
+  MAX_INDEX_SHARD_BYTES,
+  getNoteCategories,
+  getNoteTags,
+  resolveLegacyEtcReplacement,
+  splitNotesIntoIndexShards,
+  toIndexItem,
 };
-
-export const SUB_TAGS: Record<string, string[]> = {
-  ref_science: ['물리', '수학', '화학', '생명', '지구/지질', '돌/암석', '과학일반'],
-  ref_art: ['문학/철학', '미술', '음악', '종교', '언어/미학/책'],
-  nature: ['나무', '풀/꽃', '양치/선태', '균류/지의류', '새', '절지/곤충', '동/식물(포괄)'],
-  it_history: ['IT', '국가/역사/문화', '생활/화폐'],
-  finance_realty: ['경제', '금융/crypto', '부동산'],
-  ref_others: ['좋은글', '건강', '레시피', '여행', '영화', '기타'],
-  office: ['법률', '사무실'],
-  family: ['가족', 'private']
-};
-
-// 구버전 태그명 자동 치환 맵 (전역 고유 태그명)
-const LEGACY_TAG_RENAME_MAP: Record<string, string> = {
-  문학: '문학/철학',
-};
-
-// 카테고리별 구버전 '기타' 태그 치환 맵
-const CATEGORY_ETC_RENAME_MAP: Record<string, string> = {
-  ref_science: '과학일반',
-  ref_art: '언어/미학/책',
-  nature: '동/식물(포괄)',
-};
-
-// '기타'를 하위 태그로 그대로 유지하는 카테고리 목록 (좋은글/건강/기타)
-const CATS_KEEPING_ETC_TAG = new Set(['ref_others']);
-
-/**
- * 메모의 카테고리 구성을 기준으로 구버전 '기타' 태그를 치환할 새 태그명을 반환합니다.
- * 좋은글/건강/기타(ref_others) 전용 메모의 '기타'는 그대로 유지(null 반환)합니다.
- */
-function resolveLegacyEtcReplacement(data: any): string | null {
-  const cats = getNoteCategories(data);
-  if (cats.length === 0) return null;
-  const primary =
-    typeof data?.category === 'string' && data.category in CATEGORIES ? data.category : cats[0];
-  const ordered = [primary, ...cats.filter(c => c !== primary)];
-  for (const c of ordered) {
-    if (c in CATEGORY_ETC_RENAME_MAP) return CATEGORY_ETC_RENAME_MAP[c];
-    if (CATS_KEEPING_ETC_TAG.has(c)) return null;
-  }
-  return null;
-}
-
-function normalizeTagName(raw: string, etcReplacement: string | null): string {
-  const trimmed = raw.trim();
-  if (trimmed === '기타' && etcReplacement) {
-    return etcReplacement;
-  }
-  return LEGACY_TAG_RENAME_MAP[trimmed] || trimmed;
-}
-
-// 메모 객체에서 복수 카테고리 배열을 안전하게 추출 (구버전 단일 category 호환)
-export function getNoteCategories(data: any): string[] {
-  if (!data) return [];
-  if (Array.isArray(data.categories) && data.categories.length > 0) {
-    const valid = Array.from(new Set(data.categories.filter((c: any) => typeof c === 'string' && c in CATEGORIES))) as string[];
-    if (valid.length > 0) return valid;
-  }
-  if (typeof data.category === 'string' && data.category) {
-    return [data.category];
-  }
-  return [];
-}
-
-// 메모 객체에서 복수 태그 배열을 안전하게 추출 (구버전 단일 tag 및 변경된 레거시 태그명 자동 호환)
-export function getNoteTags(data: any): string[] {
-  if (!data) return [];
-  const etcReplacement = resolveLegacyEtcReplacement(data);
-  if (Array.isArray(data.tags)) {
-    return Array.from(
-      new Set(
-        data.tags
-          .filter((t: any) => typeof t === 'string' && t.trim() !== '')
-          .map((t: string) => normalizeTagName(t, etcReplacement))
-      )
-    ) as string[];
-  }
-  if (typeof data.tag === 'string' && data.tag.trim() !== '') {
-    return [normalizeTagName(data.tag, etcReplacement)];
-  }
-  return [];
-}
-
-// Firestore 단일 문서 1MiB 제한을 안전하게 회피하기 위한 오버플로우 샤드 임계값
-export const MAX_NOTES_PER_INDEX_SHARD = 550;
-export const MAX_INDEX_SHARD_BYTES = 700 * 1024; // 약 700KB 단위로 자동 분할
-
-const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-
-function estimateJsonUtf8Bytes(item: unknown): number {
-  try {
-    const str = JSON.stringify(item);
-    if (!str) return 128;
-    if (utf8Encoder) return utf8Encoder.encode(str).length;
-    let bytes = 0;
-    for (let i = 0; i < str.length; i++) {
-      bytes += str.charCodeAt(i) > 0x7f ? 3 : 1;
-    }
-    return bytes;
-  } catch {
-    return 512;
-  }
-}
-
-/**
- * 대량 메모 누적 시 Firestore 단일 문서 1MiB 한계를 넘지 않도록 인덱스 배열을 샤드 단위로 분할합니다.
- * - 일반적인 규모에서는 단일 샤드([notes])를 반환하므로 기존 문서 구조와 100% 호환되며 추가 읽기 비용이 없습니다.
- */
-export function splitNotesIntoIndexShards(
-  notes: NoteIndexItem[],
-  maxItemsPerShard = MAX_NOTES_PER_INDEX_SHARD,
-  maxBytesPerShard = MAX_INDEX_SHARD_BYTES
-): NoteIndexItem[][] {
-  if (!Array.isArray(notes) || notes.length === 0) return [[]];
-
-  const shards: NoteIndexItem[][] = [];
-  let currentShard: NoteIndexItem[] = [];
-  let currentBytes = 0;
-
-  for (const item of notes) {
-    const approxBytes = estimateJsonUtf8Bytes(item);
-
-    const exceedsCount = currentShard.length >= maxItemsPerShard;
-    const exceedsBytes = currentShard.length > 0 && currentBytes + approxBytes > maxBytesPerShard;
-
-    if (exceedsCount || exceedsBytes) {
-      shards.push(currentShard);
-      currentShard = [];
-      currentBytes = 0;
-    }
-    currentShard.push(item);
-    currentBytes += approxBytes;
-  }
-
-  if (currentShard.length > 0 || shards.length === 0) {
-    shards.push(currentShard);
-  }
-  return shards;
-}
 
 // 카테고리별 note_index 샤드 문서 참조 헬퍼
 // - shardIdx === 0: note_index/{uid}_{category} (기본 샤드, 기존과 동일)
@@ -192,16 +70,6 @@ interface CategoryShardState {
   notes: NoteIndexItem[];
   prevShardCount: number;
   exists: boolean;
-}
-
-function dedupeIndexItems(items: NoteIndexItem[]): NoteIndexItem[] {
-  const map = new Map<string, NoteIndexItem>();
-  for (const item of items) {
-    if (item && item.id) {
-      map.set(item.id, item);
-    }
-  }
-  return Array.from(map.values());
 }
 
 /**
@@ -291,8 +159,6 @@ function writeCategoryShardsInTx(
 // 인덱스 / 메모 CRUD (복수 카테고리 + 오버플로우 샤딩 + 전체 백링크 추출 지원)
 // ─────────────────────────────────────────────
 
-export const SNIPPET_LEN = 200;
-
 function requireUid(): string {
   if (!appState.currentUser) throw new Error('인증 정보가 없습니다.');
   return appState.currentUser.uid;
@@ -302,60 +168,8 @@ function metaRefOf(uid: string) {
   return doc(db, 'user_meta', uid);
 }
 
-// Firestore 보안 규칙(links <= 500개, 각 항목 <= 250자, 잠금 메모는 빈 배열)에 맞춘 위키 링크 배열 생성
-function buildSafeNoteLinks(body: unknown, isLocked: boolean): string[] {
-  if (isLocked || typeof body !== 'string' || !body) return [];
-  return extractWikiLinks(body)
-    .map(l => l.slice(0, 250))
-    .filter(Boolean)
-    .slice(0, 500);
-}
-
-// 메모 데이터 → 인덱스 항목 변환 (목록 표시 및 전체 백링크 추적에 필요한 필드 포함)
-export function toIndexItem(id: string, data: any, shardCategory?: string): NoteIndexItem {
-  const cats = getNoteCategories(data);
-  const primaryCat = shardCategory || data.category || cats[0] || '';
-  const effectiveCats = cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []);
-  const tags = getNoteTags({ ...data, category: primaryCat, categories: effectiveCats });
-  const isLocked = !!data.locked;
-  const links = isLocked
-    ? []
-    : typeof data.body === 'string'
-      ? extractWikiLinks(data.body)
-      : Array.isArray(data.links)
-        ? data.links
-        : [];
-
-  return {
-    id,
-    title: data.title || '',
-    category: primaryCat,
-    categories: cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []),
-    tag: tags[0] || '',
-    tags,
-    // 잠금 메모는 본문 미리보기와 링크 목록을 인덱스에 남기지 않음
-    snippet: isLocked ? '' : (typeof data.body === 'string' ? data.body.substring(0, SNIPPET_LEN) : (data.snippet || '')),
-    keywords: data.keywords || '',
-    links,
-    createdAt: data.createdAt || null,
-    updatedAt: data.updatedAt || null,
-    pinned: !!data.pinned,
-    pinnedAt: data.pinnedAt || null,
-    locked: isLocked,
-    embeddingUpdatedAt: data.embeddingUpdatedAt || null,
-    embeddingModel: data.embeddingModel || null,
-  };
-}
-
 // 오프라인 저장 시 추후 재빌드해야 할 더티 카테고리 기록 헬퍼
 const OFFLINE_DIRTY_CATS_KEY_PREFIX = 'mynote_offline_dirty_cats_v1_';
-
-function isOfflineWriteError(err: any): boolean {
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
-  const code = String(err?.code || '');
-  const msg = String(err?.message || '');
-  return code === 'unavailable' || /offline|unavailable|network error|failed to get document/i.test(msg);
-}
 
 function markOfflineDirtyCategories(uid: string, categories: string[]) {
   if (!uid || categories.length === 0) return;
@@ -904,7 +718,7 @@ export async function propagateNoteTitleRename(
 const TAG_MIGRATION_FLAG_PREFIX = 'mynote_tag_mig_v4_';
 let legacyTagMigrationPromise: Promise<number> | null = null;
 
-function hasRawLegacyTag(data: any): boolean {
+function hasRawLegacyTag(data: NoteLikeRecord | null | undefined): boolean {
   if (!data) return false;
   const rawList: string[] = [];
   if (typeof data.tag === 'string' && data.tag.trim()) rawList.push(data.tag.trim());
@@ -929,7 +743,7 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
   if (!uid || isEditorModalCurrentlyOpen()) return Promise.resolve(0);
 
   const flagKey = `${TAG_MIGRATION_FLAG_PREFIX}${uid}`;
-  const hasAnyInIndex = Array.isArray(currentIndexNotes) && currentIndexNotes.some(hasRawLegacyTag);
+      const hasAnyInIndex = Array.isArray(currentIndexNotes) && currentIndexNotes.some(n => hasRawLegacyTag(n as unknown as Record<string, unknown>));
   try {
     if (localStorage.getItem(flagKey) === '1' && !hasAnyInIndex) {
       return Promise.resolve(0);
@@ -945,7 +759,7 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
         getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tags', 'array-contains', '기타'))),
       ]);
 
-      const docMap = new Map<string, { category?: any; categories?: any; tag?: any; tags?: any }>();
+      const docMap = new Map<string, { category?: unknown; categories?: unknown; tag?: unknown; tags?: unknown }>();
       for (const d of [...snapLitSingle.docs, ...snapLitMulti.docs, ...snapEtcSingle.docs, ...snapEtcMulti.docs]) {
         if (docMap.has(d.id)) continue;
         const data = d.data();
@@ -1258,7 +1072,7 @@ export function subscribeAllNotes(
   const perCategory: Record<string, NoteIndexItem[]> = {};
   const initialLoaded = new Set<string>();
   const erroredCats = new Set<string>();
-  let updateTimer: any = null;
+  let updateTimer: ReturnType<typeof setTimeout> | null = null;
 
   for (const cat of categoryKeys) {
     perCategory[cat] = [];
@@ -1389,16 +1203,18 @@ export interface ParsedBackupNoteEntry {
   images: { url: string; path?: string }[];
 }
 
-function extractBackupMillis(raw: any): number | null {
+function extractBackupMillis(raw: unknown): number | null {
   if (!raw) return null;
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
   if (typeof raw === 'string') {
     const parsed = Date.parse(raw);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
   }
-  const sec = typeof raw._seconds === 'number' ? raw._seconds : typeof raw.seconds === 'number' ? raw.seconds : null;
+  if (typeof raw !== 'object') return null;
+  const ts = raw as { _seconds?: unknown; seconds?: unknown; _nanoseconds?: unknown; nanoseconds?: unknown };
+  const sec = typeof ts._seconds === 'number' ? ts._seconds : typeof ts.seconds === 'number' ? ts.seconds : null;
   if (sec !== null && sec > 0) {
-    const nsec = typeof raw._nanoseconds === 'number' ? raw._nanoseconds : typeof raw.nanoseconds === 'number' ? raw.nanoseconds : 0;
+    const nsec = typeof ts._nanoseconds === 'number' ? ts._nanoseconds : typeof ts.nanoseconds === 'number' ? ts.nanoseconds : 0;
     return Math.floor(sec * 1000 + nsec / 1e6);
   }
   return null;
@@ -1446,9 +1262,11 @@ export function parseBackupNotesJson(rawJsonText: string): ParsedBackupNoteEntry
     const keywords = typeof item.keywords === 'string' ? item.keywords.slice(0, 500) : '';
     const images = Array.isArray(item.images)
       ? item.images
-          .filter((img: any) => img && typeof img.url === 'string' && img.url.trim().length > 0)
+          .filter((img: unknown): img is { url: string; path?: unknown } =>
+            Boolean(img && typeof img === 'object' && typeof (img as { url?: unknown }).url === 'string' && ((img as { url: string }).url.trim().length > 0))
+          )
           .slice(0, 200)
-          .map((img: any) => (typeof img.path === 'string' ? { url: img.url, path: img.path } : { url: img.url }))
+          .map((img: { url: string; path?: unknown }) => (typeof img.path === 'string' ? { url: img.url, path: img.path } : { url: img.url }))
       : [];
 
     entries.push({

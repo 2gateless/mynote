@@ -43,6 +43,15 @@ import {
 
 export { isAbortError };
 
+import {
+  openVectorIdb,
+  clearAllVectorsInIdb,
+  loadVectorsFromIdb as loadVectorsFromIdbStore,
+  putVectorsToIdb as putVectorsToIdbStore,
+  deleteVectorFromIdb,
+  deleteVectorsFromIdb,
+  type LocalVectorRecord,
+} from './aiVectorStore';
 import { yieldToMain } from '../ui/dom';
 import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
 import { Note, NoteIndexItem } from '../types';
@@ -115,10 +124,7 @@ export type { TemporalFilterHint };
 // v2: 임베딩 모델 교체(gemini-embedding-001@768)에 따라 기기별 초기 동기화를 1회 다시 수행
 const BOOTSTRAP_FLAG_PREFIX = 'mynote_ai_vec_init_v2_';
 
-// IndexedDB 설정 (영구 로컬 벡터 & 본문 캐시 — 새로고침/재실행 시에도 Firestore 재조회 0회 보장)
-const IDB_NAME = 'mynote_ai_vector_cache_db';
-const IDB_VERSION = 1;
-const IDB_STORE = 'note_vectors';
+// (IndexedDB 상수 및 구현체는 ./aiVectorStore.ts로 분리)
 
 // 임베딩 모델: text-embedding-004는 2026-01-14 서비스 종료되어 gemini-embedding-001로 교체.
 // gemini-embedding-001의 기본 차원은 3072이므로 outputDimensionality로 768차원에 고정한다.
@@ -204,14 +210,7 @@ export interface SemanticSearchResult {
   bestChunkText?: string;
 }
 
-interface LocalVectorRecord {
-  id: string;
-  uid: string;
-  embedding: number[];
-  embeddingUpdatedMs: number;
-  model?: string; // EMBEDDING_VERSION (구버전 레코드에는 없음 → 로드 시 폐기)
-  normVec?: Float32Array; // 런타임 코사인 유사도 고속 계산용 단위 벡터 (IndexedDB 미저장)
-}
+// LocalVectorRecord 타입은 ./aiVectorStore.ts에서 import
 
 // 상위 매칭된 메모의 RAG 원문 컨텍스트용 경량 LRU 캐시 (최대 12건 · 전체 본문을 벡터 DB에 중복 저장하지 않음)
 const RAG_TOP_BODY_CACHE_MAX = 12;
@@ -265,7 +264,6 @@ let memoryVectorUid: string | null = null;
 let vectorCacheEpoch = 0;
 // 레거시 인덱스(embeddingModel 누락) 문서를 1회 확인한 뒤 구버전임이 판명되면 세션 중 반복 getDocs를 방지하는 셋
 const checkedNonCurrentIds = new Set<string>();
-let idbPromise: Promise<IDBDatabase | null> | null = null;
 let syncPromise: Promise<Map<string, LocalVectorRecord>> | null = null;
 
 function isEditorModalOpenInDom(): boolean {
@@ -293,20 +291,7 @@ export async function clearAiLocalCache(clearCredentials = false): Promise<void>
   syncPromise = null;
 
   try {
-    const idb = await openVectorIdb();
-    if (idb) {
-      await new Promise<void>((resolve) => {
-        try {
-          const tx = idb.transaction(IDB_STORE, 'readwrite');
-          tx.objectStore(IDB_STORE).clear();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
-          tx.onabort = () => resolve();
-        } catch {
-          resolve();
-        }
-      });
-    }
+    await clearAllVectorsInIdb();
   } catch (e) {
     console.warn('IndexedDB 벡터 캐시 초기화 실패:', e);
   }
@@ -329,149 +314,15 @@ export async function clearAiLocalCache(clearCredentials = false): Promise<void>
 }
 
 // ─────────────────────────────────────────────
-// 0. IndexedDB 영구 로컬 벡터 캐시 레이어
+// 0. IndexedDB 영구 로컬 벡터 캐시 레이어 (구현체: ./aiVectorStore.ts)
 // ─────────────────────────────────────────────
 
-function openVectorIdb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  if (idbPromise) return idbPromise;
-
-  idbPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-      req.onupgradeneeded = () => {
-        const dbInst = req.result;
-        if (!dbInst.objectStoreNames.contains(IDB_STORE)) {
-          dbInst.createObjectStore(IDB_STORE, { keyPath: 'id' });
-        }
-      };
-      req.onsuccess = () => {
-        const dbInst = req.result;
-        dbInst.onclose = () => {
-          idbPromise = null;
-        };
-        dbInst.onversionchange = () => {
-          idbPromise = null;
-          try {
-            dbInst.close();
-          } catch {}
-        };
-        resolve(dbInst);
-      };
-      req.onerror = () => {
-        idbPromise = null;
-        resolve(null);
-      };
-    } catch {
-      idbPromise = null;
-      resolve(null);
-    }
-  });
-  return idbPromise;
+function loadVectorsFromIdb(uid: string): Promise<Map<string, LocalVectorRecord>> {
+  return loadVectorsFromIdbStore(uid, EMBEDDING_DIM, isCurrentEmbedding, setInMemoryVectorRecord);
 }
 
-async function loadVectorsFromIdb(uid: string): Promise<Map<string, LocalVectorRecord>> {
-  const map = new Map<string, LocalVectorRecord>();
-  const idb = await openVectorIdb();
-  if (!idb) return map;
-
-  return new Promise((resolve) => {
-    try {
-      const tx = idb.transaction(IDB_STORE, 'readonly');
-      const store = tx.objectStore(IDB_STORE);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const rows = (req.result || []) as (LocalVectorRecord & { body?: string })[];
-        const staleIds: string[] = [];
-        const legacyBodyScrubRecords: LocalVectorRecord[] = [];
-        for (const r of rows) {
-          if (!r) continue;
-          if (r.uid === uid && isCurrentEmbedding(r.model, r.embedding)) {
-            if (r.body !== undefined) {
-              legacyBodyScrubRecords.push({
-                id: r.id,
-                uid: r.uid,
-                embedding: r.embedding,
-                embeddingUpdatedMs: r.embeddingUpdatedMs,
-                model: r.model,
-              });
-            }
-            setInMemoryVectorRecord(map, r);
-          } else if (r.uid === uid) {
-            // 구버전 모델(text-embedding-004 등) 벡터는 현재 질문 벡터와 비교할 수 없으므로 폐기
-            staleIds.push(r.id);
-          }
-        }
-        if (staleIds.length > 0) {
-          deleteVectorsFromIdb(staleIds).catch(() => {});
-        }
-        if (legacyBodyScrubRecords.length > 0) {
-          putVectorsToIdb(legacyBodyScrubRecords).catch(() => {});
-        }
-        resolve(map);
-      };
-      req.onerror = () => resolve(map);
-      tx.onabort = () => resolve(map);
-    } catch {
-      resolve(map);
-    }
-  });
-}
-
-async function putVectorsToIdb(records: LocalVectorRecord[]): Promise<void> {
-  if (records.length === 0) return;
-  const idb = await openVectorIdb();
-  if (!idb) return;
-
-  return new Promise((resolve) => {
-    try {
-      const tx = idb.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      for (const r of records) {
-        const embToStore =
-          Array.isArray(r.embedding) && r.embedding.length === EMBEDDING_DIM
-            ? r.embedding
-            : (r.normVec && r.normVec.length === EMBEDDING_DIM ? Array.from(r.normVec) : []);
-        if (embToStore.length !== EMBEDDING_DIM) continue;
-        // 런타임 전용 캐시(normVec) 및 중복 본문(body)은 제외하고 순수 벡터·메타만 IndexedDB에 저장
-        store.put({
-          id: r.id,
-          uid: r.uid,
-          embedding: embToStore,
-          embeddingUpdatedMs: r.embeddingUpdatedMs,
-          ...(r.model !== undefined ? { model: r.model } : {})
-        });
-      }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
-}
-
-async function deleteVectorFromIdb(noteId: string): Promise<void> {
-  return deleteVectorsFromIdb([noteId]);
-}
-
-async function deleteVectorsFromIdb(noteIds: string[]): Promise<void> {
-  if (noteIds.length === 0) return;
-  const idb = await openVectorIdb();
-  if (!idb) return;
-
-  return new Promise((resolve) => {
-    try {
-      const tx = idb.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      for (const id of noteIds) store.delete(id);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
+function putVectorsToIdb(records: LocalVectorRecord[]): Promise<void> {
+  return putVectorsToIdbStore(records, EMBEDDING_DIM);
 }
 
 // ─────────────────────────────────────────────
