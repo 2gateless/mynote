@@ -25,6 +25,24 @@ import {
   hydrateNoteBodiesFromLocalDb,
   upsertNoteBodiesToLocalDb
 } from './notesCache';
+import {
+  GEMINI_API_BASE,
+  SPENDING_CAP_USER_MSG,
+  buildGeminiHeaders,
+  createAbortError,
+  isSpendingCapErrorMessage,
+  isAbortError,
+  throwIfAborted,
+  sleep,
+  extractVisibleTextFromParts,
+  postGeminiWithRetry as postGeminiWithRetryClient,
+  streamGenerateContentSse,
+  type GeminiContentMessage,
+  type GeminiContentPart,
+} from './aiGeminiClient';
+
+export { isAbortError };
+
 import { yieldToMain } from '../ui/dom';
 import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
 import { Note, NoteIndexItem } from '../types';
@@ -462,84 +480,9 @@ async function deleteVectorsFromIdb(noteIds: string[]): Promise<void> {
 
 type EmbedTaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-
-function createAbortError(): Error {
-  const err = new Error('요청이 취소되었습니다.');
-  err.name = 'AbortError';
-  return err;
-}
-
-const SPENDING_CAP_USER_MSG =
-  'Google AI Studio 월간 사용 한도(spending cap)를 초과했습니다. https://aistudio.google.com/spend 에서 프로젝트 한도를 조정하거나 결제 설정을 확인해 주세요.';
-
-function isSpendingCapErrorMessage(msg: string): boolean {
-  return /monthly spending cap|project spend cap|spending cap/i.test(msg || '');
-}
-
-export function isAbortError(err: any, signal?: AbortSignal): boolean {
-  return err?.name === 'AbortError' || Boolean(signal?.aborted);
-}
-
-function throwIfAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) {
-    throw createAbortError();
-  }
-}
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(createAbortError());
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(createAbortError());
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-// 429 응답의 RetryInfo(예: "retryDelay": "23s")에서 대기 시간을 읽어옴 (없으면 null)
-function parseRetryDelayMs(errJson: any): number | null {
-  const details = errJson?.error?.details;
-  if (!Array.isArray(details)) return null;
-  for (const d of details) {
-    const raw = d?.retryDelay;
-    if (typeof raw === 'string') {
-      const sec = parseFloat(raw);
-      if (!Number.isNaN(sec)) return Math.ceil(sec * 1000);
-    }
-  }
-  return null;
-}
-
-// 429(할당량 초과)/503(일시 과부하)에 한해 지수 백오프로 재시도. 취소 및 그 외 오류는 즉시 throw
+// 429(할당량 초과)/503(일시 과부하)에 한해 지수 백오프로 재시도 (공통 클라이언트 위임)
 async function postGeminiWithRetry(url: string, body: unknown, apiKey: string, signal?: AbortSignal): Promise<any> {
-  for (let attempt = 0; ; attempt++) {
-    throwIfAborted(signal);
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify(body),
-      signal
-    });
-    if (res.ok) return res.json();
-
-    const errJson = await res.json().catch(() => ({}));
-    const errMsg = errJson?.error?.message || `HTTP ${res.status}`;
-    const retryable = res.status === 429 || res.status === 503;
-    if (!retryable || attempt >= EMBED_MAX_RETRIES) {
-      const err: any = new Error(`Gemini 임베딩 오류 (${res.status}): ${errMsg}`);
-      err.status = res.status;
-      throw err;
-    }
-    const waitMs = parseRetryDelayMs(errJson) ?? Math.min(60000, 5000 * 2 ** attempt);
-    console.warn(`임베딩 API ${res.status} — ${Math.round(waitMs / 1000)}초 후 재시도 (${attempt + 1}/${EMBED_MAX_RETRIES})`);
-    await sleep(waitMs, signal);
-  }
+  return postGeminiWithRetryClient(url, body, apiKey, EMBED_MAX_RETRIES, signal);
 }
 
 function assertEmbeddingValues(values: unknown): number[] {
@@ -689,7 +632,7 @@ export async function generateTextEmbeddingsBatch(
   if (!Array.isArray(embeddings) || embeddings.length !== cleanedList.length) {
     throw new Error('일괄 임베딩 응답 개수가 요청과 다릅니다.');
   }
-  return embeddings.map((e: any) => assertEmbeddingValues(e?.values));
+  return embeddings.map((e: { values?: unknown }) => assertEmbeddingValues(e?.values));
 }
 
 
@@ -1658,14 +1601,6 @@ function buildRagGenerationConfig(cleanModel: string, disableThinking = true): R
   return cfg;
 }
 
-function extractVisibleTextFromParts(parts: any[]): string {
-  // 내부 추론(thought: true) 토큰은 절대 화면 답변에 노출하지 않고 실제 출력 텍스트만 추출
-  return parts
-    .filter((p: any) => !p?.thought && typeof p?.text === 'string')
-    .map((p: any) => p.text)
-    .join('');
-}
-
 export async function generateRagAnswerStream(
   userQuery: string,
   topResults: SemanticSearchResult[],
@@ -1711,120 +1646,16 @@ export async function generateRagAnswerStream(
     throw new Error('Gemini API 키가 설정되지 않았습니다.');
   }
 
-  const tryStreamWithModel = async (
-    modelName: string
-  ): Promise<{ ok: boolean; status: number; answer?: string; errorMsg?: string; fatal?: boolean }> => {
-    const cleanModel = modelName.replace(/^models\//, '');
-    const url = `${GEMINI_API_BASE}/models/${cleanModel}:streamGenerateContent?alt=sse`;
-
-    let useThinkingDisabled = true;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      throwIfAborted(signal);
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: [{ text: promptText }] }],
-          generationConfig: buildRagGenerationConfig(cleanModel, useThinkingDisabled)
-        }),
-        signal
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
-        if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
-          useThinkingDisabled = false;
-          continue;
-        }
-        if (isSpendingCapErrorMessage(errorMsg)) {
-          throw new Error(SPENDING_CAP_USER_MSG);
-        }
-        if ((res.status === 429 || res.status === 503) && attempt === 0) {
-          await sleep(1200, signal);
-          continue;
-        }
-        const fatal = res.status === 401 || res.status === 403;
-        return { ok: false, status: res.status, errorMsg, fatal };
-      }
-
-      if (!res.body) {
-        return { ok: false, status: 500, errorMsg: '스트리밍 응답 본문이 없습니다.' };
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let accumulated = '';
-
-      const consumeSseLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) return;
-        const jsonStr = trimmed.slice(5).trim();
-        if (!jsonStr || jsonStr === '[DONE]') return;
-        try {
-          const chunkJson = JSON.parse(jsonStr);
-          const parts = chunkJson?.candidates?.[0]?.content?.parts || [];
-          const delta = extractVisibleTextFromParts(parts);
-          if (delta) {
-            accumulated += delta;
-            onChunk?.(accumulated);
-          }
-        } catch {
-          // 불완전 청크는 무시
-        }
-      };
-
-      try {
-        while (true) {
-          if (signal?.aborted) {
-            await reader.cancel().catch(() => {});
-            throw createAbortError();
-          }
-          const { value, done } = await reader.read();
-          if (done) {
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-              for (const tailLine of buffer.split(/\r?\n/)) {
-                consumeSseLine(tailLine);
-              }
-            }
-            break;
-          }
-          if (signal?.aborted) {
-            await reader.cancel().catch(() => {});
-            throw createAbortError();
-          }
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() ?? '';
-
-          for (const line of lines) {
-            consumeSseLine(line);
-          }
-        }
-      } catch (readErr) {
-        await reader.cancel().catch(() => {});
-        throw readErr;
-      }
-
-      const finalAnswer = accumulated.trim();
-      if (!finalAnswer) {
-        return {
-          ok: false,
-          status: 200,
-          errorMsg: `모델(${cleanModel})이 빈 응답을 반환했습니다.`
-        };
-      }
-      return { ok: true, status: 200, answer: finalAnswer };
-    }
-
-    return { ok: false, status: 503, errorMsg: `${cleanModel} 재시도 초과` };
-  };
+  const tryStreamWithModel = (modelName: string) =>
+    streamGenerateContentSse({
+      modelName,
+      apiKey,
+      systemInstruction,
+      contents: [{ role: 'user', parts: [{ text: promptText }] }],
+      buildGenerationConfig: buildRagGenerationConfig,
+      onChunk,
+      signal,
+    });
 
   const candidateModels = cachedWorkingFlashModel
     ? [cachedWorkingFlashModel, ...FLASH_MODELS.filter(m => m !== cachedWorkingFlashModel)]
@@ -1931,10 +1762,7 @@ export async function generateRagAnswer(
       }
       const res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
+        headers: buildGeminiHeaders(apiKey, true),
         body: JSON.stringify({
           systemInstruction: {
             parts: [{ text: systemInstruction }]
@@ -2029,14 +1857,16 @@ export async function generateRagAnswer(
     throwIfAborted(signal);
     const listUrl = `${GEMINI_API_BASE}/models`;
     const listRes = await fetch(listUrl, {
-      headers: { 'x-goog-api-key': apiKey },
+      headers: buildGeminiHeaders(apiKey, false),
       signal
     });
     if (listRes.ok) {
-      const listJson = await listRes.json();
+      const listJson = (await listRes.json()) as {
+        models?: Array<{ name?: unknown; supportedGenerationMethods?: unknown }>;
+      };
       // 고단가 Pro 모델을 배제하고 경량·저비용 Flash 계열 모델만 동적 폴백 허용
       const availableModels: string[] = (listJson?.models || [])
-        .filter((m: any) =>
+        .filter((m): m is { name: string; supportedGenerationMethods: string[] } =>
           Array.isArray(m?.supportedGenerationMethods) &&
           m.supportedGenerationMethods.includes('generateContent') &&
           typeof m?.name === 'string' &&
@@ -2047,7 +1877,7 @@ export async function generateRagAnswer(
           !m.name.includes('tts') &&
           !m.name.includes('audio')
         )
-        .map((m: any) => (m.name as string).replace(/^models\//, ''));
+        .map(m => m.name.replace(/^models\//, ''));
 
       // flash 모델을 우선 정렬
       availableModels.sort((a, b) => {
@@ -2112,13 +1942,13 @@ export async function backfillMissingEmbeddings(
           where(documentId(), 'in', chunk)
         );
         const snap = await getDocs(qDocs);
-        docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) } as Note));
+        docs = snap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, unknown>) } as Note));
       } catch (e) {
         docs = await Promise.all(
           chunk.map(async (id) => {
             try {
               const snap = await getDoc(doc(db, 'notes', id));
-              return snap.exists() ? ({ id: snap.id, ...(snap.data() as any) } as Note) : null;
+              return snap.exists() ? ({ id: snap.id, ...(snap.data() as Record<string, unknown>) } as Note) : null;
             } catch {
               return null;
             }
@@ -2142,7 +1972,7 @@ export async function backfillMissingEmbeddings(
     // 초기 캐시가 없는 경우 전체 컬렉션 조회로 폴백
     const q = query(collection(db, 'notes'), where('uid', '==', uid));
     const snap = await getDocs(q);
-    const allDocs = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) } as Note));
+    const allDocs = snap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, unknown>) } as Note));
     totalCount = allDocs.length;
     targets = allDocs.filter(n => !isCurrentEmbedding(n.embeddingModel, n.embedding));
 
@@ -2295,7 +2125,7 @@ export async function backfillMissingEmbeddings(
 
 async function callFastFlashText(
   systemInstruction: string,
-  userParts: any[],
+  userParts: GeminiContentPart[],
   wantJson = false,
   signal?: AbortSignal,
   extraOptions?: { maxOutputTokens?: number; onTruncated?: () => void }
@@ -2356,10 +2186,7 @@ async function callFastFlashText(
 
       const res = await fetch(url, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
+        headers: buildGeminiHeaders(apiKey, true),
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemInstruction }] },
           contents: [{ role: 'user', parts: userParts }],
@@ -2937,112 +2764,19 @@ export async function askPersonalRagChatbotStream(params: {
   const apiKey = requireApiKey();
   const multiTurnContents = buildMultiTurnGeminiContents(history, userPromptWithContext);
 
-  const tryChatStreamWithModel = async (
-    modelName: string
-  ): Promise<{ ok: boolean; status: number; answer?: string; errorMsg?: string; fatal?: boolean }> => {
-    const cleanModel = modelName.replace(/^models\//, '');
-    const url = `${GEMINI_API_BASE}/models/${cleanModel}:streamGenerateContent?alt=sse`;
-
-    let useThinkingDisabled = true;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      throwIfAborted(signal);
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: multiTurnContents,
-          generationConfig: {
-            ...buildRagGenerationConfig(cleanModel, useThinkingDisabled),
-            maxOutputTokens: 4096,
-          },
-        }),
-        signal,
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
-        if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
-          useThinkingDisabled = false;
-          continue;
-        }
-        if (isSpendingCapErrorMessage(errorMsg)) {
-          throw new Error(SPENDING_CAP_USER_MSG);
-        }
-        if ((res.status === 429 || res.status === 503) && attempt === 0) {
-          await sleep(1200, signal);
-          continue;
-        }
-        const fatal = res.status === 401 || res.status === 403;
-        return { ok: false, status: res.status, errorMsg, fatal };
-      }
-
-      if (!res.body) {
-        return { ok: false, status: 500, errorMsg: '스트리밍 응답 본문이 없습니다.' };
-      }
-
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buffer = '';
-      let accumulated = '';
-
-      const consumeLine = (line: string) => {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) return;
-        const jsonStr = trimmed.slice(5).trim();
-        if (!jsonStr || jsonStr === '[DONE]') return;
-        try {
-          const chunkJson = JSON.parse(jsonStr);
-          const parts = chunkJson?.candidates?.[0]?.content?.parts || [];
-          const delta = extractVisibleTextFromParts(parts);
-          if (delta) {
-            accumulated += delta;
-            onChunk?.(accumulated);
-          }
-        } catch {}
-      };
-
-      try {
-        while (true) {
-          if (signal?.aborted) {
-            await reader.cancel().catch(() => {});
-            throw createAbortError();
-          }
-          const { value, done } = await reader.read();
-          if (done) {
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-              for (const tail of buffer.split(/\r?\n/)) consumeLine(tail);
-            }
-            break;
-          }
-          if (signal?.aborted) {
-            await reader.cancel().catch(() => {});
-            throw createAbortError();
-          }
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split(/\r?\n/);
-          buffer = lines.pop() ?? '';
-          for (const line of lines) consumeLine(line);
-        }
-      } catch (readErr) {
-        await reader.cancel().catch(() => {});
-        throw readErr;
-      }
-
-      const finalAnswer = accumulated.trim();
-      if (!finalAnswer) {
-        return { ok: false, status: 200, errorMsg: `모델(${cleanModel})이 빈 응답을 반환했습니다.` };
-      }
-      return { ok: true, status: 200, answer: finalAnswer };
-    }
-
-    return { ok: false, status: 503, errorMsg: `${cleanModel} 재시도 초과` };
-  };
+  const tryChatStreamWithModel = (modelName: string) =>
+    streamGenerateContentSse({
+      modelName,
+      apiKey,
+      systemInstruction,
+      contents: multiTurnContents as GeminiContentMessage[],
+      buildGenerationConfig: (cleanModel, disableThinking) => ({
+        ...buildRagGenerationConfig(cleanModel, disableThinking),
+        maxOutputTokens: 4096,
+      }),
+      onChunk,
+      signal,
+    });
 
   const candidateModels = cachedWorkingFlashModel
     ? [cachedWorkingFlashModel, ...FLASH_MODELS.filter(m => m !== cachedWorkingFlashModel)]

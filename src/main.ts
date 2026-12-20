@@ -14,6 +14,7 @@ import {
   importNotesFromBackupJson
 } from './services/database';
 import { showToast } from './utils/toast';
+import { logIgnoredError } from './utils/logger';
 import {
   stripMarkupForSearch,
   extractWikiLinks,
@@ -232,13 +233,28 @@ function warmFullBodySearchCache() {
     });
 }
 
-function releaseTransientMemoryCaches() {
+function invalidateDerivedNoteCaches() {
   appState.searchIndex = null;
   isSearchIndexDirty = true;
   appState.notesByTitle = null;
   isNotesByTitleDirty = true;
   appState.sortedNotesByTitle = null;
   invalidateBacklinkGraph();
+}
+
+function syncCountsAndPersistCache(notes: NoteIndexItem[]) {
+  lastCounts = computeCountsFromNotes(notes);
+  try {
+    localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
+  } catch (err) {
+    logIgnoredError('countsCacheWrite', err);
+  }
+  applyCounts(lastCounts);
+  schedulePersistSearchCache(notes);
+}
+
+function releaseTransientMemoryCaches() {
+  invalidateDerivedNoteCaches();
   clearFormatterTransientCaches();
   releaseNoteBodiesMemoryCache();
   listDetailApi?.releaseDetailMemoryCache();
@@ -269,12 +285,7 @@ function updateNotesCache(notes: NoteIndexItem[], persist = true) {
   hasNotesLoaded = true;
   isSearchIndexReady = true;
   appState.allNotesCache = notes;
-  isSearchIndexDirty = true;
-  isNotesByTitleDirty = true;
-  appState.searchIndex = null;
-  appState.notesByTitle = null;
-  appState.sortedNotesByTitle = null;
-  invalidateBacklinkGraph();
+  invalidateDerivedNoteCaches();
 
   if (persist) {
     schedulePersistSearchCache(notes);
@@ -608,18 +619,8 @@ listDetailApi = initListDetailModule({
     removeNoteBodiesFromLocalDb([noteId]).catch(() => {});
     if (Array.isArray(appState.allNotesCache)) {
       appState.allNotesCache = appState.allNotesCache.filter(n => n.id !== noteId);
-      isSearchIndexDirty = true;
-      isNotesByTitleDirty = true;
-      appState.searchIndex = null;
-      appState.notesByTitle = null;
-      appState.sortedNotesByTitle = null;
-      invalidateBacklinkGraph();
-      lastCounts = computeCountsFromNotes(appState.allNotesCache);
-      try {
-        localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
-      } catch {}
-      applyCounts(lastCounts);
-      schedulePersistSearchCache(appState.allNotesCache);
+      invalidateDerivedNoteCaches();
+      syncCountsAndPersistCache(appState.allNotesCache);
       listDetailApi.syncListFromAllNotesCache(appState.allNotesCache, true);
     }
     syncHomeQuickPanelUI();
@@ -641,18 +642,8 @@ listDetailApi = initListDetailModule({
         restoredIndexItem,
         ...appState.allNotesCache.filter(n => n.id !== restoredIndexItem.id),
       ];
-      isSearchIndexDirty = true;
-      isNotesByTitleDirty = true;
-      appState.searchIndex = null;
-      appState.notesByTitle = null;
-      appState.sortedNotesByTitle = null;
-      invalidateBacklinkGraph();
-      lastCounts = computeCountsFromNotes(appState.allNotesCache);
-      try {
-        localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
-      } catch {}
-      applyCounts(lastCounts);
-      schedulePersistSearchCache(appState.allNotesCache);
+      invalidateDerivedNoteCaches();
+      syncCountsAndPersistCache(appState.allNotesCache);
       listDetailApi.syncListFromAllNotesCache(appState.allNotesCache, true);
     }
     syncHomeQuickPanelUI();
@@ -668,19 +659,8 @@ function handleCacheNoteCreated(newIndexItem: NoteIndexItem) {
   isSearchIndexReady = true;
   const base = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
   appState.allNotesCache = [newIndexItem, ...base.filter(n => n.id !== newIndexItem.id)];
-  isSearchIndexDirty = true;
-  isNotesByTitleDirty = true;
-  appState.searchIndex = null;
-  appState.notesByTitle = null;
-  appState.sortedNotesByTitle = null;
-
-  lastCounts = computeCountsFromNotes(appState.allNotesCache);
-  try {
-    localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
-  } catch {}
-  applyCounts(lastCounts);
-
-  schedulePersistSearchCache(appState.allNotesCache);
+  invalidateDerivedNoteCaches();
+  syncCountsAndPersistCache(appState.allNotesCache);
   noteModalApi?.refreshNoteLinkListIfOpen();
   listDetailApi?.syncListFromAllNotesCache(appState.allNotesCache, true);
   syncHomeQuickPanelUI();
@@ -715,18 +695,8 @@ function handleCacheNoteUpdated(
         snippet: updated.locked ? '' : (typeof updated.body === 'string' ? updated.body.substring(0, 200) : prev.snippet),
         links: updated.locked ? [] : (typeof updated.body === 'string' ? extractWikiLinks(updated.body) : prev.links),
       };
-      isSearchIndexDirty = true;
-      isNotesByTitleDirty = true;
-      appState.searchIndex = null;
-      appState.notesByTitle = null;
-      appState.sortedNotesByTitle = null;
-      invalidateBacklinkGraph();
-      lastCounts = computeCountsFromNotes(appState.allNotesCache);
-      try {
-        localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
-      } catch {}
-      applyCounts(lastCounts);
-      schedulePersistSearchCache(appState.allNotesCache);
+      invalidateDerivedNoteCaches();
+      syncCountsAndPersistCache(appState.allNotesCache);
       listDetailApi?.syncListFromAllNotesCache(appState.allNotesCache, true);
     }
   }
