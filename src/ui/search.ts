@@ -68,6 +68,32 @@ function isMobileImeTrailingDuplicate(newRaw: string, prevRaw: string, inputType
   return newRaw === prevRaw + lastChar;
 }
 
+/**
+ * 쉼표(,)로 구분된 keywords 문자열에 검색 토큰과 정확히 일치하는 단독 키워드가 있는지 판별합니다.
+ * 예: keywords="청도반시, 감, 홍시", variantLower="감" -> true / keywords="단감, 홍시" -> false
+ */
+export function hasExactKeywordToken(keywords: string | undefined | null, variantLower: string): boolean {
+  if (!keywords || !variantLower) return false;
+  const target = variantLower.trim().toLowerCase();
+  if (!target) return false;
+  return keywords
+    .split(',')
+    .some(tok => tok.trim().toLowerCase() === target);
+}
+
+/**
+ * 메모 제목을 공백·구두점 기준으로 분리했을 때 검색 토큰과 정확히 일치하는 단독 어절이 있는지 판별합니다.
+ * 예: titleLower="청도 감 고르는 법", variantLower="감" -> true / titleLower="감기약 복용법" -> false
+ */
+export function hasExactTitleWord(titleLower: string, variantLower: string): boolean {
+  if (!titleLower || !variantLower) return false;
+  const target = variantLower.trim().toLowerCase();
+  if (!target) return false;
+  return titleLower
+    .split(/[\s,.;:!?()\[\]{}"'“”‘’/·]+/)
+    .some(word => word === target);
+}
+
 export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   const searchInput = $('search-input') as HTMLInputElement | null;
   const searchClear = $('search-clear') as HTMLElement | null;
@@ -792,7 +818,9 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           for (const group of groups) {
             let groupBest = 0;
             for (const variant of group) {
-              if (matchesSearchToken(titleLower, variant, true)) groupBest = Math.max(groupBest, 120);
+              if (hasExactKeywordToken(n.keywords, variant)) groupBest = Math.max(groupBest, 180);
+              else if (hasExactTitleWord(titleLower, variant)) groupBest = Math.max(groupBest, 160);
+              else if (matchesSearchToken(titleLower, variant, true)) groupBest = Math.max(groupBest, 120);
               else if (matchesSearchToken(titleLower, variant)) groupBest = Math.max(groupBest, 90);
               else if (matchesSearchToken(metaLower, variant, true)) groupBest = Math.max(groupBest, 60);
               else if (matchesSearchToken(metaLower, variant)) groupBest = Math.max(groupBest, 45);
