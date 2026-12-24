@@ -900,7 +900,33 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     if (modalBox) modalBox.scrollTop = 0;
     if (focusTitle) {
       const titleEl = $('note-title') as HTMLInputElement | null;
-      try { titleEl?.focus({ preventScroll: true }); } catch {}
+      const token = modalSessionToken;
+      const applyTitleFocusAndCaret = (refreshSelection: boolean) => {
+        if (!titleEl || token !== modalSessionToken || !isDialogOpen('note-modal')) return;
+        const active = document.activeElement;
+        const canFocus =
+          active === titleEl ||
+          active === modalEl ||
+          active === modalBox ||
+          active === document.body ||
+          !active;
+        if (!canFocus) return;
+        try {
+          if (active !== titleEl) {
+            titleEl.focus({ preventScroll: true });
+          }
+          if (refreshSelection && titleEl.selectionStart === titleEl.selectionEnd) {
+            const pos = titleEl.value.length;
+            titleEl.setSelectionRange(pos, pos);
+          }
+        } catch {}
+      };
+      applyTitleFocusAndCaret(true);
+      // <dialog>의 @starting-style(opacity: 0) 및 slideUp/fadeIn 애니메이션 직후 커서(캐럿)가 실제로 껌벅이도록 재확인
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => applyTitleFocusAndCaret(titleEl?.value.length === 0));
+      });
+      setTimeout(() => applyTitleFocusAndCaret(titleEl?.value.length === 0), 240);
     } else if (modalBox) {
       // 기존 메모 수정 진입 시 #note-title 자동 포커스로 소프트 키보드가 갑자기 튀어나오며 화면이 덜컥거리는 현상 방지
       try { modalBox.focus({ preventScroll: true }); } catch {}

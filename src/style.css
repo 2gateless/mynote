@@ -1193,9 +1193,14 @@
   .form-input, .form-textarea {
     width: 100%; padding: 13px 16px; border-radius: 12px;
     border: 1.5px solid var(--sky-mid); background: var(--sky-light);
-    font-size: 15px; color: var(--text); outline: none; transition: border-color 0.2s; font-family: inherit;
+    font-size: 15px; color: var(--text); caret-color: var(--text); outline: none; transition: border-color 0.2s, box-shadow 0.2s; font-family: inherit;
   }
-  .form-input:focus, .form-textarea:focus { border-color: var(--sky-dark); background: white; }
+  .form-input:focus, .form-textarea:focus {
+    border-color: var(--sky-dark);
+    background: white;
+    caret-color: var(--text);
+    box-shadow: 0 0 0 2px rgba(106, 158, 186, 0.25);
+  }
   .form-textarea { min-height: clamp(240px, 48dvh, 480px); line-height: 1.55; resize: vertical; touch-action: pan-y; }
   .form-label-row {
     display: flex; align-items: center; justify-content: space-between;
