@@ -222,7 +222,7 @@ service cloud.firestore {
                (data.pinHashVer is string && data.pinHashVer.size() <= 16)) &&
              (!('pinFailCount' in data) ||
                (data.pinFailCount is number && data.pinFailCount >= 0 && data.pinFailCount <= 1000)) &&
-             (!('pinLockoutUntil' in data) || isValidTimeOrNull(data.pinLockoutUntil)) &&
+             (!('pinLockoutUntil' in data) || data.pinLockoutUntil == null || data.pinLockoutUntil is timestamp) &&
              (!('lastSecurityAlertAt' in data) || isValidTimeOrNull(data.lastSecurityAlertAt)) &&
              (!('geminiApiKey' in data) || data.geminiApiKey == null ||
                (data.geminiApiKey is string && data.geminiApiKey.size() <= 512)) &&
@@ -282,12 +282,13 @@ service cloud.firestore {
     // (일반 메모 저장 시 categoryCount/totalNotesCount만 업데이트하는 경우에는 PIN 규칙 평가 없이 즉시 통과)
     function isPinLockoutRespected() {
       return resource == null ||
-             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pinLockoutUntil', 'pinFailCount']) ||
+             !request.resource.data.diff(resource.data).affectedKeys().hasAny(['pinLockoutUntil', 'pinFailCount', 'pinHash', 'pinSalt', 'pinHashVer']) ||
              !('pinLockoutUntil' in resource.data) ||
              resource.data.pinLockoutUntil == null ||
              !(resource.data.pinLockoutUntil is timestamp) ||
              resource.data.pinLockoutUntil <= request.time ||
-             (('pinLockoutUntil' in request.resource.data) &&
+             (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['pinHash', 'pinSalt', 'pinHashVer']) &&
+              ('pinLockoutUntil' in request.resource.data) &&
               request.resource.data.pinLockoutUntil is timestamp &&
               request.resource.data.pinLockoutUntil >= resource.data.pinLockoutUntil &&
               (!('pinFailCount' in resource.data) ||

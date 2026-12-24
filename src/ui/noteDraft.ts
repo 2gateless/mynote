@@ -39,6 +39,7 @@ export interface NoteDraftControllerDeps {
     safeCats: string[];
     isEdit: boolean;
   }) => void;
+  getProtectedImageRefs?: () => Set<string>;
   deleteOrphanImages: (paths: string[]) => void;
 }
 
@@ -49,6 +50,7 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
   const btnDraftDiscard = $('btn-draft-discard') as HTMLButtonElement | null;
 
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const activeDiscardTimers = new Set<ReturnType<typeof setTimeout>>();
   let pendingRecoveryDraft: PendingRecoveryDraftInfo | null = null;
 
   function getActiveDraftKey(noteId?: string | null): string {
@@ -82,6 +84,10 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
       clearTimeout(draftSaveTimer);
       draftSaveTimer = null;
     }
+    for (const t of activeDiscardTimers) {
+      clearTimeout(t);
+    }
+    activeDiscardTimers.clear();
   }
 
   function hasPendingSaveTimer(): boolean {
@@ -198,28 +204,45 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
       btnDraftDiscard.addEventListener('click', () => {
         if (!pendingRecoveryDraft) return;
         const snapshotToDiscard = pendingRecoveryDraft;
-        const rawBackup = localStorage.getItem(snapshotToDiscard.key);
-        localStorage.removeItem(snapshotToDiscard.key);
+        let rawBackup: string | null = null;
+        try {
+          rawBackup = localStorage.getItem(snapshotToDiscard.key);
+          localStorage.removeItem(snapshotToDiscard.key);
+        } catch {}
         hideDraftRecoveryBanner();
 
         let undone = false;
+        const protectedRefs = deps.getProtectedImageRefs?.() || new Set<string>();
         const orphanImgs = Array.isArray(snapshotToDiscard.draft.uploadedImages)
-          ? snapshotToDiscard.draft.uploadedImages.map(i => i.path || i.url).filter(Boolean)
+          ? snapshotToDiscard.draft.uploadedImages
+              .filter(i => {
+                if (!i) return false;
+                if (i.url && protectedRefs.has(i.url)) return false;
+                if (i.path && protectedRefs.has(i.path)) return false;
+                return Boolean(i.path || i.url);
+              })
+              .map(i => i.path || i.url)
+              .filter(Boolean)
           : [];
         const cleanupTimer = orphanImgs.length > 0
           ? setTimeout(() => {
+              if (cleanupTimer) activeDiscardTimers.delete(cleanupTimer);
               if (!undone) {
                 deps.deleteOrphanImages(orphanImgs);
               }
             }, 5500)
           : null;
+        if (cleanupTimer) activeDiscardTimers.add(cleanupTimer);
 
         showToast('임시저장본을 비웠어요 🗑️', {
           actionLabel: '↩ 실행 취소',
           durationMs: 5200,
           onAction: () => {
             undone = true;
-            if (cleanupTimer) clearTimeout(cleanupTimer);
+            if (cleanupTimer) {
+              clearTimeout(cleanupTimer);
+              activeDiscardTimers.delete(cleanupTimer);
+            }
             if (rawBackup) {
               try {
                 localStorage.setItem(snapshotToDiscard.key, rawBackup);

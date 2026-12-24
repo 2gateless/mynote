@@ -163,7 +163,11 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const noteDetailCache = new Map<string, Note>();
 
   function rememberDetailCache(note: Note) {
-    if (!note?.id || note.locked) return;
+    if (!note?.id) return;
+    if (note.locked) {
+      noteDetailCache.delete(note.id);
+      return;
+    }
     if (noteDetailCache.has(note.id)) noteDetailCache.delete(note.id);
     noteDetailCache.set(note.id, note);
     if (noteDetailCache.size > MAX_DETAIL_CACHE) {
@@ -182,7 +186,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
    */
   function decorateDetailImages(container: HTMLElement) {
     const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
-      .filter(img => !img.closest('.video-drive-card') && !img.closest('.detail-img-frame'));
+      .filter(img => !img.closest('.video-drive-card') && !img.closest('.detail-img-frame') && !img.closest('a'));
     for (const img of imgs) {
       const parent = img.parentNode;
       if (!parent) continue;
@@ -682,7 +686,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     let verified = false;
     if (isNoteLockedInCache(noteId)) {
       const ok = await verifyLockPinForNote();
-      if (!ok) return;
+      if (!ok) {
+        document.querySelectorAll('.note-list-item.opening').forEach(el => el.classList.remove('opening'));
+        return;
+      }
       verified = true;
     }
     const reqToken = ++detailRenderToken;
@@ -699,6 +706,19 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const cachedItem =
       listNotesCache.find(n => n.id === noteId) ||
       (appState.allNotesCache || []).find(n => n.id === noteId);
+
+    // Chromium/Android PWA에서 비동기 getSingleNote/parseMarkdownBody 이후 pushState가 스킵되지 않도록
+    // 사용자 클릭 제스처가 살아 있는 동기 틱에서 즉시 상세 화면으로 전환
+    if (currentScreen() !== 'detail' && !(cachedDetail && !cachedDetail.locked) && !(cachedItem && !cachedItem.locked)) {
+      detailFrom = from || 'list';
+      const detailHeaderTitle = $('detail-header-title');
+      if (detailHeaderTitle) detailHeaderTitle.textContent = cachedItem?.title || '불러오는 중...';
+      const content = $('detail-content');
+      if (content) {
+        content.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:48px 16px;color:var(--text-light);font-size:14px"><div class="spinner" style="width:18px;height:18px;border-width:2px;margin:0"></div><span>메모를 불러오는 중...</span></div>`;
+      }
+      showAppScreen('detail');
+    }
 
     if (cachedDetail && !cachedDetail.locked) {
       if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
@@ -772,11 +792,16 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         return;
       }
       if (note.locked && !verified) {
+        // 다른 기기에서 잠금 전환된 메모의 캐시 평문이 PIN 모달 뒤에 노출되지 않도록 즉시 DOM/캐시 제거
+        noteDetailCache.delete(noteId);
+        if (fastRendered) {
+          const content = $('detail-content');
+          if (content) content.innerHTML = '';
+        }
         const ok = await verifyLockPinForNote();
         if (reqToken !== detailRenderToken) return;
         if (!ok) {
-          if (fastRendered) {
-            noteDetailCache.delete(noteId);
+          if (fastRendered || currentScreen() === 'detail') {
             goBackFromDetail();
           }
           return;
@@ -1174,20 +1199,11 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           if (conflictErr instanceof NoteConflictError) {
             const latest = await getSingleNote(note.id);
             if (!latest?.id) throw conflictErr;
-            note = latest;
-            toggled = toggleMarkdownTaskAtIndex(latest.body || '', taskIdx, desiredChecked);
-            if (!toggled.changed) {
-              if (appState.currentNote?.id === latest.id && currentScreen() === 'detail') {
-                await openDetail(latest, detailFrom);
-              }
-              return;
+            if (appState.currentNote?.id === latest.id && currentScreen() === 'detail') {
+              await openDetail(latest, detailFrom);
             }
-            savedRes = await updateNoteWithIndex(
-              latest.id,
-              { body: toggled.body },
-              latest,
-              { forceOverwrite: true }
-            );
+            showToast('다른 기기에서 수정된 메모예요. 최신 내용을 반영했으니 다시 체크해주세요');
+            return;
           } else {
             throw conflictErr;
           }
@@ -1231,37 +1247,40 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         .trim();
       const textToCopy = `${title}\n\n${cleanBody}`.trim();
 
-      // 2) 리치 텍스트(HTML): 마크다운 파싱 + 첨부 이미지 렌더링
-      let copied = false;
+      // 2) 리치 텍스트(HTML): Safari/iOS User Activation 유지를 위해 클릭 제스처 안에서 Promise<Blob> 기반 ClipboardItem으로 즉시 기록
+      let copiedRich = false;
+      let copiedPlain = false;
       try {
-        const bodyHtml = await parseMarkdownBody(rawBodyText);
-        const imgs = (note.images || []).filter(i => i?.url && !rawBodyText.includes(i.url));
-        const extraImgHtml = imgs.length > 0
-          ? `<div style="margin-top:16px;">${imgs.map(i => `<div><img src="${escHtml(i.url)}" style="max-width:100%;height:auto;margin:6px 0;" alt="이미지"></div>`).join('')}</div>`
-          : '';
-        const fullHtml = `<div>${title ? `<h2 style="margin:0 0 12px 0;">${escHtml(title)}</h2>` : ''}${bodyHtml}${extraImgHtml}</div>`;
-
         if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
-          const htmlBlob = new Blob([fullHtml], { type: 'text/html' });
+          const htmlBlobPromise = (async () => {
+            const bodyHtml = await parseMarkdownBody(rawBodyText);
+            const imgs = (note.images || []).filter(i => i?.url && !rawBodyText.includes(i.url));
+            const extraImgHtml = imgs.length > 0
+              ? `<div style="margin-top:16px;">${imgs.map(i => `<div><img src="${escHtml(i.url)}" style="max-width:100%;height:auto;margin:6px 0;" alt="이미지"></div>`).join('')}</div>`
+              : '';
+            const fullHtml = `<div>${title ? `<h2 style="margin:0 0 12px 0;">${escHtml(title)}</h2>` : ''}${bodyHtml}${extraImgHtml}</div>`;
+            return new Blob([fullHtml], { type: 'text/html' });
+          })();
+          htmlBlobPromise.catch(() => {});
           const textBlob = new Blob([textToCopy], { type: 'text/plain' });
           await navigator.clipboard.write([
             new ClipboardItem({
-              'text/html': htmlBlob,
+              'text/html': htmlBlobPromise,
               'text/plain': textBlob,
             }),
           ]);
-          copied = true;
+          copiedRich = true;
         }
       } catch (e) {
         console.warn('HTML clipboard write failed, falling back to plain text', e);
       }
 
       // 3) 폴백: HTML 복사 미지원 또는 실패 시 순수 텍스트 복사
-      if (!copied) {
+      if (!copiedRich) {
         try {
           if (navigator.clipboard?.writeText) {
             await navigator.clipboard.writeText(textToCopy);
-            copied = true;
+            copiedPlain = true;
           } else {
             const ta = document.createElement('textarea');
             ta.value = textToCopy;
@@ -1271,7 +1290,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             ta.select();
             document.execCommand('copy');
             document.body.removeChild(ta);
-            copied = true;
+            copiedPlain = true;
           }
         } catch {
           showToast('클립보드 복사에 실패했어요');
@@ -1279,7 +1298,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         }
       }
 
-      showToast('메모 내용(그림 포함)이 복사되었어요 📋');
+      showToast(copiedRich ? '메모 내용(그림 포함)이 복사되었어요 📋' : '메모 텍스트가 복사되었어요 📋');
     };
   }
 
@@ -1343,6 +1362,31 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const delCancel = $('del-cancel');
   if (delCancel) delCancel.onclick = () => closeDialog('del-modal');
 
+  function readPersistedPendingDeletes(): PersistedPendingDelete[] {
+    try {
+      const raw = localStorage.getItem(PENDING_DELETE_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter((item): item is PersistedPendingDelete => Boolean(item?.id && item?.uid));
+      }
+      if (parsed && typeof parsed === 'object' && parsed.id && parsed.uid) {
+        return [parsed as PersistedPendingDelete];
+      }
+    } catch {}
+    return [];
+  }
+
+  function writePersistedPendingDeletes(list: PersistedPendingDelete[]) {
+    try {
+      if (list.length === 0) {
+        localStorage.removeItem(PENDING_DELETE_STORAGE_KEY);
+      } else {
+        localStorage.setItem(PENDING_DELETE_STORAGE_KEY, JSON.stringify(list));
+      }
+    } catch {}
+  }
+
   function savePersistedPendingDelete(id: string, target: Note) {
     const uid = appState.currentUser?.uid || target.uid || '';
     if (!uid || !id) return;
@@ -1355,62 +1399,51 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       imagePaths: collectImagePaths(target),
       savedAt: Date.now(),
     };
-    try {
-      localStorage.setItem(PENDING_DELETE_STORAGE_KEY, JSON.stringify(payload));
-    } catch {}
+    const next = readPersistedPendingDeletes().filter(item => item.id !== id);
+    next.push(payload);
+    writePersistedPendingDeletes(next);
   }
 
   function clearPersistedPendingDelete(expectedId?: string) {
-    try {
-      if (expectedId) {
-        const raw = localStorage.getItem(PENDING_DELETE_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Partial<PersistedPendingDelete>;
-          if (parsed?.id && parsed.id !== expectedId) return;
-        }
-      }
-      localStorage.removeItem(PENDING_DELETE_STORAGE_KEY);
-    } catch {}
+    if (!expectedId) {
+      writePersistedPendingDeletes([]);
+      return;
+    }
+    const next = readPersistedPendingDeletes().filter(item => item.id !== expectedId);
+    writePersistedPendingDeletes(next);
   }
 
   async function resumeInterruptedDeletes() {
     const uid = appState.currentUser?.uid;
     if (!uid) return;
-    let persisted: PersistedPendingDelete | null = null;
-    try {
-      const raw = localStorage.getItem(PENDING_DELETE_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as PersistedPendingDelete;
-      if (!parsed?.id || parsed.uid !== uid) return;
-      if (pendingDeleteTask?.id === parsed.id) return;
-      persisted = parsed;
-    } catch {
-      clearPersistedPendingDelete();
-      return;
-    }
-    if (!persisted) return;
+    const persistedList = readPersistedPendingDeletes().filter(
+      item => item.uid === uid && pendingDeleteTask?.id !== item.id
+    );
+    if (persistedList.length === 0) return;
 
-    hiddenPendingDeleteIds.add(persisted.id);
-    noteDetailCache.delete(persisted.id);
-    listNotesCache = listNotesCache.filter(n => n.id !== persisted!.id);
-    deps.onCacheNoteDeleted(persisted.id, 'list');
-    try {
-      deps.onInvalidateEmbeddingPipeline(persisted.id);
-      await deleteNoteWithIndex(persisted.id, {
-        id: persisted.id,
-        uid: persisted.uid,
-        category: persisted.category,
-        categories: persisted.categories,
-      });
-      clearPersistedPendingDelete(persisted.id);
-      deps.getAi().then(ai => ai.removeVectorNoteCache(persisted!.id)).catch(() => {});
-      if (Array.isArray(persisted.imagePaths) && persisted.imagePaths.length > 0) {
-        deps.getImage().then(m => m.deleteImagesFromStorage(persisted!.imagePaths)).catch(console.error);
+    for (const persisted of persistedList) {
+      hiddenPendingDeleteIds.add(persisted.id);
+      noteDetailCache.delete(persisted.id);
+      listNotesCache = listNotesCache.filter(n => n.id !== persisted.id);
+      deps.onCacheNoteDeleted(persisted.id, 'list');
+      try {
+        deps.onInvalidateEmbeddingPipeline(persisted.id);
+        await deleteNoteWithIndex(persisted.id, {
+          id: persisted.id,
+          uid: persisted.uid,
+          category: persisted.category,
+          categories: persisted.categories,
+        });
+        clearPersistedPendingDelete(persisted.id);
+        deps.getAi().then(ai => ai.removeVectorNoteCache(persisted.id)).catch(() => {});
+        if (Array.isArray(persisted.imagePaths) && persisted.imagePaths.length > 0) {
+          deps.getImage().then(m => m.deleteImagesFromStorage(persisted.imagePaths)).catch(console.error);
+        }
+      } catch (err) {
+        console.warn('이전 세션 미완료 삭제 재실행 보류:', err);
+      } finally {
+        hiddenPendingDeleteIds.delete(persisted.id);
       }
-    } catch (err) {
-      console.warn('이전 세션 미완료 삭제 재실행 보류:', err);
-    } finally {
-      hiddenPendingDeleteIds.delete(persisted.id);
     }
   }
 

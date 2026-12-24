@@ -1,6 +1,7 @@
 // ── 이미지 뷰어 에셋 캐시 · PNG 변환 · 클립보드 복사 · 공유 · 다운로드 모듈 ──
 import { showToast } from '../utils/toast';
 import { logIgnoredError } from '../utils/logger';
+import { escHtml } from '../utils/formatter';
 
 let imageModPromise: Promise<typeof import('../utils/image')> | null = null;
 function getImageMod() {
@@ -17,8 +18,10 @@ function getImageMod() {
 const viewerBlobCache = new Map<string, Blob>();
 const viewerBlobInflight = new Map<string, Promise<Blob>>();
 const viewerPngCache = new Map<string, Blob>();
+const viewerPngInflight = new Map<string, Promise<Blob>>();
 const blobFetchFailedUrls = new Set<string>();
 const attachmentReadyUrls = new Set<string>();
+let viewerCacheEpoch = 0;
 let isDownloadBusy = false;
 let isCopyBusy = false;
 
@@ -27,8 +30,11 @@ function isAbortErr(err: unknown): boolean {
 }
 
 export function clearViewerAssetCaches(): void {
+  viewerCacheEpoch++;
   viewerBlobCache.clear();
+  viewerBlobInflight.clear();
   viewerPngCache.clear();
+  viewerPngInflight.clear();
   blobFetchFailedUrls.clear();
   attachmentReadyUrls.clear();
 }
@@ -93,7 +99,7 @@ function rememberViewerBlob(url: string, blob: Blob) {
   }
 }
 
-async function getOrFetchViewerBlob(url: string): Promise<Blob> {
+async function getOrFetchViewerBlob(url: string, epoch = viewerCacheEpoch): Promise<Blob> {
   const cached = viewerBlobCache.get(url);
   if (cached) return cached;
   const inflight = viewerBlobInflight.get(url);
@@ -103,11 +109,15 @@ async function getOrFetchViewerBlob(url: string): Promise<Blob> {
     const imgMod = await getImageMod();
     try {
       const blob = await imgMod.fetchImageBlobSafe(url);
-      blobFetchFailedUrls.delete(url);
-      rememberViewerBlob(url, blob);
+      if (epoch === viewerCacheEpoch) {
+        blobFetchFailedUrls.delete(url);
+        rememberViewerBlob(url, blob);
+      }
       return blob;
     } catch (err) {
-      blobFetchFailedUrls.add(url);
+      if (epoch === viewerCacheEpoch) {
+        blobFetchFailedUrls.add(url);
+      }
       throw err;
     }
   })();
@@ -116,29 +126,32 @@ async function getOrFetchViewerBlob(url: string): Promise<Blob> {
   try {
     return await p;
   } finally {
-    viewerBlobInflight.delete(url);
+    if (viewerBlobInflight.get(url) === p) {
+      viewerBlobInflight.delete(url);
+    }
   }
 }
 
 export function prefetchViewerAssetForSave(url: string) {
   if (!url) return;
+  const epoch = viewerCacheEpoch;
   if (!viewerBlobCache.has(url) && !viewerBlobInflight.has(url) && !blobFetchFailedUrls.has(url)) {
-    getOrFetchViewerBlob(url)
-      .then(blob => {
-        if (!viewerPngCache.has(url)) {
-          convertBlobToPngBlob(blob)
-            .then(png => rememberViewerPng(url, png))
+    getOrFetchViewerBlob(url, epoch)
+      .then(() => {
+        if (epoch !== viewerCacheEpoch) return;
+        if (!viewerPngCache.has(url) && !viewerPngInflight.has(url)) {
+          getOrCreateViewerPngBlob(url, epoch)
             .catch(err => logIgnoredError('viewerPngPrefetch', err));
         }
       })
       .catch(err => logIgnoredError('viewerBlobPrefetch', err));
   }
-  if (isAndroidDevice() && !attachmentReadyUrls.has(url)) {
+  if (isAndroidDevice() && isStandalonePwa() && !attachmentReadyUrls.has(url)) {
     getImageMod()
       .then(async m => {
-        if (!m.isFirebaseStorageUrl(url)) return;
+        if (epoch !== viewerCacheEpoch || !m.isFirebaseStorageUrl(url)) return;
         const ok = await m.ensureStorageAttachmentMetadata(url, makeDownloadFileName(url));
-        if (ok) attachmentReadyUrls.add(url);
+        if (ok && epoch === viewerCacheEpoch) attachmentReadyUrls.add(url);
       })
       .catch(err => logIgnoredError('viewerAttachmentMeta', err));
   }
@@ -204,7 +217,12 @@ async function convertBlobToPngBlob(blob: Blob): Promise<Blob> {
       source = img;
       srcW = img.naturalWidth;
       srcH = img.naturalHeight;
-      cleanup = () => URL.revokeObjectURL(objUrl);
+      cleanup = () => {
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute('src');
+        URL.revokeObjectURL(objUrl);
+      };
     } catch (err) {
       URL.revokeObjectURL(objUrl);
       throw err;
@@ -229,18 +247,37 @@ async function convertBlobToPngBlob(blob: Blob): Promise<Blob> {
   }
 }
 
-async function getOrCreateViewerPngBlob(url: string): Promise<Blob> {
+async function getOrCreateViewerPngBlob(url: string, epoch = viewerCacheEpoch): Promise<Blob> {
   const cachedPng = viewerPngCache.get(url);
   if (cachedPng) return cachedPng;
-  const rawBlob = viewerBlobCache.get(url) || await getOrFetchViewerBlob(url);
-  const pngBlob = await convertBlobToPngBlob(rawBlob);
-  rememberViewerPng(url, pngBlob);
-  return pngBlob;
+  const inflight = viewerPngInflight.get(url);
+  if (inflight) return inflight;
+
+  const p = (async () => {
+    const rawBlob = viewerBlobCache.get(url) || await getOrFetchViewerBlob(url, epoch);
+    if (epoch !== viewerCacheEpoch) throw new Error('뷰어가 닫혔습니다.');
+    const pngBlob = await convertBlobToPngBlob(rawBlob);
+    if (epoch === viewerCacheEpoch) {
+      rememberViewerPng(url, pngBlob);
+    }
+    return pngBlob;
+  })();
+
+  viewerPngInflight.set(url, p);
+  try {
+    return await p;
+  } finally {
+    if (viewerPngInflight.get(url) === p) {
+      viewerPngInflight.delete(url);
+    }
+  }
 }
 
 async function copyFallbackHtmlOrUrl(url: string): Promise<boolean> {
-  const safeUrl = url.replace(/"/g, '&quot;');
+  const isSafeImgScheme = /^(?:https?:\/\/|data:image\/)/i.test(url);
+  const safeUrl = escHtml(url);
   if (
+    isSafeImgScheme &&
     typeof navigator !== 'undefined' &&
     Boolean(navigator.clipboard?.write) &&
     typeof ClipboardItem !== 'undefined'
@@ -303,7 +340,7 @@ export async function copyImageToClipboard(url: string): Promise<boolean> {
       Boolean(navigator.clipboard?.write) &&
       typeof ClipboardItem !== 'undefined';
 
-    if (hasClipboardWrite && !blobFetchFailedUrls.has(url)) {
+    if (hasClipboardWrite) {
       const readyPng = viewerPngCache.get(url);
       if (readyPng) {
         try {
@@ -363,17 +400,19 @@ export async function shareImageFile(url: string): Promise<boolean> {
   if (!url || typeof navigator === 'undefined' || typeof navigator.share !== 'function') {
     return false;
   }
-  try {
-    const blob = viewerBlobCache.get(url) || await getOrFetchViewerBlob(url);
-    const fileName = makeDownloadFileName(url, blob.type);
-    const mime = blob.type || mimeFromExt(inferImageExt(url));
-    const file = new File([blob], fileName, { type: mime });
-    if (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] })) {
-      await navigator.share({ files: [file], title: 'MyNote 이미지' });
-      return true;
+  if (!blobFetchFailedUrls.has(url)) {
+    try {
+      const blob = viewerBlobCache.get(url) || await getOrFetchViewerBlob(url);
+      const fileName = makeDownloadFileName(url, blob.type);
+      const mime = blob.type || mimeFromExt(inferImageExt(url));
+      const file = new File([blob], fileName, { type: mime });
+      if (typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: 'MyNote 이미지' });
+        return true;
+      }
+    } catch (err) {
+      if (isAbortErr(err)) return true;
     }
-  } catch (err) {
-    if (isAbortErr(err)) return true;
   }
   try {
     await navigator.share({ title: 'MyNote 이미지', url });

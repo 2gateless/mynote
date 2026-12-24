@@ -165,7 +165,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   const mathIPhRe = new RegExp(`${phPrefix}MATHI(\\d+)END`, 'g');
 
   const codeBlocks: string[] = [];
-  let processed = rawBody.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+  let processed = rawBody.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, (match) => {
     const idx = codeBlocks.length;
     codeBlocks.push(match);
     return `${phPrefix}CODE${idx}END`;
@@ -179,14 +179,18 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     return `${phPrefix}LINK${idx}END`;
   });
 
-  // ② 동영상 URL 임시 플레이스홀더 치환 (카카오TV embed/channel 두 형식 및 Dailymotion www 유무 모두 호환)
+  // ② 동영상 URL 임시 플레이스홀더 치환 (카카오TV embed/channel 두 형식 및 Dailymotion www 유무 모두 호환, 문장 끝 구두점 제외)
   const videoEmbeds: string[] = [];
   processed = processed.replace(
     /(^|\s)(https?:\/\/(?:www\.)?(?:youtube\.com\/watch\?(?:[^\s<>"&]*&)*v=[A-Za-z0-9_-]{11}|youtu\.be\/[A-Za-z0-9_-]{11}|youtube\.com\/shorts\/[A-Za-z0-9_-]{11}|vimeo\.com\/\d+|tv\.naver\.com\/v\/\d+|tv\.kakao\.com\/(?:embed\/player\/cliplink\/\d+|channel\/\d+\/cliplink\/\d+)|dailymotion\.com\/video\/[a-zA-Z0-9]+|drive\.google\.com\/file\/d\/[A-Za-z0-9_-]+\/(?:view|preview))[^\s<>"]*)/g,
-    (_, prefix, url) => {
+    (_, prefix, rawUrl: string) => {
+      const trimmed = rawUrl.trim();
+      const tailMatch = trimmed.match(/[.,;:!?)]+$/);
+      const tail = tailMatch ? tailMatch[0] : '';
+      const cleanUrl = tail ? trimmed.slice(0, -tail.length) : trimmed;
       const idx = videoEmbeds.length;
-      videoEmbeds.push(url.trim());
-      return `${prefix}${phPrefix}VIDEO${idx}END`;
+      videoEmbeds.push(cleanUrl);
+      return `${prefix}${phPrefix}VIDEO${idx}END${tail}`;
     }
   );
 
@@ -332,11 +336,11 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     });
   }
 
-  // ⑨-a 상세 조회 화면에서는 체크리스트(- [ ] / - [x])를 원탭으로 완료 토글할 수 있도록 인덱스 부여 및 활성화
+  // ⑨-a 상세 조회 화면에서는 marked가 생성한 disabled 체크리스트(- [ ] / - [x])만 원탭 토글 대상으로 활성화
   if (options?.interactiveTasks) {
     let taskSeq = 0;
     parsedBody = parsedBody.replace(/<input\b([^>]*)>/gi, (full, attrs: string) => {
-      if (!/\btype=["']?checkbox["']?/i.test(attrs)) return full;
+      if (!/\btype=["']?checkbox["']?/i.test(attrs) || !/\bdisabled\b/i.test(attrs)) return full;
       const isChecked = /\bchecked\b/i.test(attrs);
       const idx = taskSeq++;
       return `<input type="checkbox" class="detail-task-cb" data-task-idx="${idx}"${isChecked ? ' checked' : ''} aria-label="체크리스트 항목 ${idx + 1} 완료 전환">`;
@@ -369,11 +373,13 @@ export function toggleMarkdownTaskAtIndex(
     return { body: rawBody, changed: false, checked: false };
   }
 
+  let taskPh = 'MYNOTEPHCBTASK';
+  while (rawBody.includes(taskPh)) taskPh += 'X';
   const codeBlocks: string[] = [];
-  let masked = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+  let masked = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, (match) => {
     const idx = codeBlocks.length;
     codeBlocks.push(match);
-    return `MYNOTEPHCBTASK${idx}END`;
+    return `${taskPh}${idx}END`;
   });
 
   let currentIdx = 0;
@@ -434,7 +440,7 @@ export function parseWikiLinkInner(rawInner: string): { targetId?: string; label
  */
 export function extractWikiLinks(rawBody: string): string[] {
   if (!rawBody) return [];
-  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ');
+  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, ' ');
   const out = new Set<string>();
   const re = /\[\[([^\n]+?)\]\]/g;
   let m: RegExpExecArray | null;
@@ -451,6 +457,7 @@ export interface WikiLinkReference {
   targetId?: string;
   label: string;
   normKey: string;
+  rawInner?: string;
 }
 
 /**
@@ -458,12 +465,13 @@ export interface WikiLinkReference {
  */
 export function extractWikiLinkDetails(rawBody: string): WikiLinkReference[] {
   if (!rawBody) return [];
-  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ');
+  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, ' ');
   const seen = new Set<string>();
   const refs: WikiLinkReference[] = [];
   const re = /\[\[([^\n]+?)\]\]/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(withoutCode)) !== null) {
+    const rawInner = m[1].trim();
     const { targetId, label } = parseWikiLinkInner(m[1]);
     const cleanLabel = label.trim();
     const normKey = normalizeWikiLinkKey(cleanLabel);
@@ -471,7 +479,7 @@ export function extractWikiLinkDetails(rawBody: string): WikiLinkReference[] {
     const dedupeKey = targetId ? `id:${targetId}` : normKey;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    refs.push({ targetId, label: cleanLabel, normKey });
+    refs.push({ targetId, label: cleanLabel, normKey, rawInner });
   }
   return refs;
 }
@@ -596,18 +604,21 @@ export function linkFirstUnlinkedMention(
     return { body: rawBody, changed: false };
   }
 
+  let protPh = 'MYNOTEPHPROTECT';
+  while (rawBody.includes(protPh)) protPh += 'X';
   const protectedBlocks: string[] = [];
   const maskToken = (match: string) => {
     const idx = protectedBlocks.length;
     protectedBlocks.push(match);
-    return `MYNOTEPHPROTECT${idx}END`;
+    return `${protPh}${idx}END`;
   };
 
   let masked = String(rawBody)
-    .replace(/```[\s\S]*?```|`[^`\n]+`/g, maskToken)
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, maskToken)
     .replace(/\[\[([^\n]+?)\]\]/g, maskToken)
     .replace(/!\[[^\]]*\]\([^)]*\)/g, maskToken)
     .replace(/\[[^\]]+\]\([^)]*\)/g, maskToken)
+    .replace(/<[^>]+>/g, maskToken)
     .replace(/https?:\/\/\S+/gi, maskToken);
 
   const escaped = escapeRegExpStr(cleanTarget);
@@ -626,7 +637,8 @@ export function linkFirstUnlinkedMention(
   }
 
   if (protectedBlocks.length > 0) {
-    masked = masked.replace(/MYNOTEPHPROTECT(\d+)END/g, (_, i) => protectedBlocks[parseInt(i, 10)]);
+    const protRe = new RegExp(`${protPh}(\\d+)END`, 'g');
+    masked = masked.replace(protRe, (_, i) => protectedBlocks[parseInt(i, 10)]);
   }
   return { body: masked, changed: true };
 }
@@ -641,11 +653,13 @@ export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTi
     return { body: rawBody, changed: false };
   }
 
+  let rnPh = 'MYNOTEPHRNCODE';
+  while (rawBody.includes(rnPh)) rnPh += 'X';
   const codeBlocks: string[] = [];
-  let masked = String(rawBody).replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+  let masked = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, (match) => {
     const idx = codeBlocks.length;
     codeBlocks.push(match);
-    return `MYNOTEPHRNCODE${idx}END`;
+    return `${rnPh}${idx}END`;
   });
 
   let changed = false;
@@ -654,6 +668,11 @@ export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTi
     if (parsed.targetId) {
       if ((targetNoteId && parsed.targetId === targetNoteId) || normalizeWikiLinkKey(parsed.label) === normOld) {
         const updated = `[[${parsed.targetId}|${cleanNew}]]`;
+        if (updated !== full) changed = true;
+        return updated;
+      }
+      if (normalizeWikiLinkKey(inner) === normOld) {
+        const updated = `[[${cleanNew}]]`;
         if (updated !== full) changed = true;
         return updated;
       }
@@ -670,7 +689,8 @@ export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTi
   if (!changed) return { body: rawBody, changed: false };
 
   if (codeBlocks.length > 0) {
-    masked = masked.replace(/MYNOTEPHRNCODE(\d+)END/g, (_, i) => codeBlocks[parseInt(i, 10)]);
+    const rnRe = new RegExp(`${rnPh}(\\d+)END`, 'g');
+    masked = masked.replace(rnRe, (_, i) => codeBlocks[parseInt(i, 10)]);
   }
   return { body: masked, changed: true };
 }
@@ -1092,13 +1112,13 @@ export function computeMarkdownFormatEdit(
     let transformed: string[];
     if (action === 'task') {
       const allTasks =
-        nonEmpty.length > 0 && nonEmpty.every(l => /^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/.test(l));
+        nonEmpty.length > 0 && nonEmpty.every(l => /^([ \t]*)[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)/.test(l));
       if (allTasks) {
-        transformed = lines.map(l => l.replace(/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/, '$1'));
+        transformed = lines.map(l => l.replace(/^([ \t]*)[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)/, '$1'));
       } else {
         transformed = lines.map((l, idx) => {
           if (lines.length > 1 && l.trim().length === 0 && idx > 0) return l;
-          if (/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/.test(l)) return l;
+          if (/^([ \t]*)[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)/.test(l)) return l;
           if (/^([ \t]*)[-*+][ \t]+/.test(l)) {
             return l.replace(/^([ \t]*)[-*+][ \t]+/, '$1- [ ] ');
           }
@@ -1108,14 +1128,14 @@ export function computeMarkdownFormatEdit(
     } else if (action === 'bullet') {
       const allBullets =
         nonEmpty.length > 0 &&
-        nonEmpty.every(l => /^([ \t]*)[-*+][ \t]+(?!\[[ xX]\][ \t])/.test(l));
+        nonEmpty.every(l => /^([ \t]*)[-*+][ \t]+(?!\[[ xX]\](?:[ \t]|$))/.test(l));
       if (allBullets) {
         transformed = lines.map(l => l.replace(/^([ \t]*)[-*+][ \t]+/, '$1'));
       } else {
         transformed = lines.map((l, idx) => {
           if (lines.length > 1 && l.trim().length === 0 && idx > 0) return l;
-          if (/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/.test(l)) {
-            return l.replace(/^([ \t]*)[-*+][ \t]+\[[ xX]\][ \t]+/, '$1- ');
+          if (/^([ \t]*)[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)/.test(l)) {
+            return l.replace(/^([ \t]*)[-*+][ \t]+\[[ xX]\](?:[ \t]+|$)/, '$1- ');
           }
           if (/^([ \t]*)[-*+][ \t]+/.test(l)) return l;
           return l.replace(/^([ \t]*)/, '$1- ');
@@ -1444,11 +1464,15 @@ export function buildKwicSnippet(
     .replace(/\s+/g, ' ')
     .trim();
 
-  const validTerms = terms.map(t => t.toLowerCase()).filter(Boolean);
+  const validTerms = Array.from(new Set(terms.map(t => t.toLowerCase()).filter(Boolean)));
   if (validTerms.length === 0) return cleanSnip.slice(0, maxLen);
 
+  // 긴 원본 검색어를 1글자 조사 제거 어근보다 우선 매칭 ("사과" 검색 시 앞부분의 "사람"에 걸려 점프 실패하는 문제 방지)
+  const primaryTerms = validTerms.filter(t => t.length >= 2);
+  const checkTerms = primaryTerms.length > 0 ? primaryTerms : validTerms;
+
   const snipLower = cleanSnip.toLowerCase();
-  if (validTerms.some(t => snipLower.includes(t))) {
+  if (checkTerms.some(t => snipLower.includes(t))) {
     return cleanSnip.slice(0, maxLen);
   }
 
@@ -1460,10 +1484,22 @@ export function buildKwicSnippet(
 
   const fullLower = fullClean.toLowerCase();
   let bestIdx = -1;
-  for (const t of validTerms) {
+  for (const t of checkTerms) {
     const idx = fullLower.indexOf(t);
     if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
       bestIdx = idx;
+    }
+  }
+  if (bestIdx === -1 && primaryTerms.length > 0) {
+    const fallbackTerms = validTerms.filter(t => t.length === 1);
+    if (fallbackTerms.some(t => snipLower.includes(t))) {
+      return cleanSnip.slice(0, maxLen);
+    }
+    for (const t of fallbackTerms) {
+      const idx = fullLower.indexOf(t);
+      if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+        bestIdx = idx;
+      }
     }
   }
   if (bestIdx === -1) return cleanSnip.slice(0, maxLen);

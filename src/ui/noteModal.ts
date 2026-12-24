@@ -378,6 +378,25 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
       }
     },
+    getProtectedImageRefs: () => {
+      const refs = new Set<string>();
+      const cur = appState.editingNoteId ? appState.currentNote : null;
+      if (cur) {
+        for (const img of cur.images || []) {
+          if (img?.url) refs.add(img.url);
+          if (img?.path) refs.add(img.path);
+        }
+        if (cur.body) {
+          const matches = cur.body.match(/https:\/\/[^\s)"'<]+/g) || [];
+          for (const u of matches) refs.add(u);
+        }
+      }
+      for (const img of appState.existingImages || []) {
+        if (img?.url) refs.add(img.url);
+        if (img?.path) refs.add(img.path);
+      }
+      return refs;
+    },
     deleteOrphanImages: (paths) => {
       deps.getImage().then(m => m.deleteImagesFromStorage(paths)).catch(console.error);
     },
@@ -914,6 +933,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     clearAwaitingExternalPicker();
     galleryPickNeedsCrop = false;
     closeImageSubModals();
+    closeDialog(noteLinkModal);
     appState.sortedNotesByTitle = null;
     releaseCaretMirror();
     closeDialog('note-modal');
@@ -921,10 +941,32 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     stopRecording();
     resetInlineImgBtn(true);
     if (!saved && sessionUploadedInlineImages.length > 0) {
-      const pathsToDelete = sessionUploadedInlineImages.map(i => i.path || i.url);
+      const cur = appState.editingNoteId ? appState.currentNote : null;
+      const savedRefs = new Set<string>();
+      if (cur) {
+        for (const img of cur.images || []) {
+          if (img?.url) savedRefs.add(img.url);
+          if (img?.path) savedRefs.add(img.path);
+        }
+      }
+      for (const img of appState.existingImages || []) {
+        if (img?.url) savedRefs.add(img.url);
+        if (img?.path) savedRefs.add(img.path);
+      }
+      const pathsToDelete = sessionUploadedInlineImages
+        .filter(i => {
+          if (i.url && savedRefs.has(i.url)) return false;
+          if (i.path && savedRefs.has(i.path)) return false;
+          if (cur?.body && i.url && cur.body.includes(i.url)) return false;
+          return true;
+        })
+        .map(i => i.path || i.url);
       sessionUploadedInlineImages = [];
-      deps.getImage().then(m => m.deleteImagesFromStorage(pathsToDelete)).catch(console.error);
+      if (pathsToDelete.length > 0) {
+        deps.getImage().then(m => m.deleteImagesFromStorage(pathsToDelete)).catch(console.error);
+      }
     }
+    appState.editingNoteId = null;
   }
 
   function requestCloseModal(saved = false): boolean {
@@ -1599,7 +1641,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     rawBody: string,
     images: NoteImage[],
     oldNote: Note
-  ): Promise<{ body: string; images: NoteImage[] }> {
+  ): Promise<{ body: string; images: NoteImage[]; failedCount: number }> {
     const oldUrls = new Set<string>();
     for (const img of oldNote.images || []) {
       if (img?.url) oldUrls.add(img.url);
@@ -1611,9 +1653,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       u => rawBody.includes(u) || images.some(img => img?.url === u)
     );
     if (urlsToClone.length === 0) {
-      return { body: rawBody, images };
+      return { body: rawBody, images, failedCount: 0 };
     }
 
+    let failedCount = 0;
     try {
       const imgMod = await deps.getImage();
       const urlMap = new Map<string, NoteImage>();
@@ -1627,11 +1670,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           );
           urlMap.set(srcUrl, uploaded);
         } catch (cloneErr) {
+          failedCount++;
           console.warn('충돌 사본 이미지 개별 복제 건너뜀 (원본 URL 유지):', cloneErr);
         }
       }
       if (urlMap.size === 0) {
-        return { body: rawBody, images };
+        return { body: rawBody, images, failedCount };
       }
       let nextBody = rawBody;
       for (const [oldUrl, cloned] of urlMap.entries()) {
@@ -1641,9 +1685,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         const cloned = img?.url ? urlMap.get(img.url) : undefined;
         return cloned ? { url: cloned.url, path: cloned.path } : img;
       });
-      return { body: nextBody, images: nextImages };
+      return { body: nextBody, images: nextImages, failedCount };
     } catch {
-      return { body: rawBody, images };
+      return { body: rawBody, images, failedCount: urlsToClone.length };
     }
   }
 
@@ -1685,6 +1729,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const saveSessionToken = modalSessionToken;
       const editingIdSnapshot = appState.editingNoteId;
       const currentNoteSnapshot = appState.currentNote ? { ...appState.currentNote } : null;
+      const uploadedAtSaveStart = new Set(sessionUploadedInlineImages.map(i => i.url));
       const isEdit = !!editingIdSnapshot;
       const prevPinned = isEdit ? !!currentNoteSnapshot?.pinned : false;
       const pinnedAt = pinned
@@ -1747,9 +1792,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
                 '([취소]를 누르면 편집 화면에 그대로 남습니다)'
               );
               if (saveAsCopy) {
-                const copyTitle = `(충돌 사본) ${title}`.slice(0, 60);
+                const copyTitle = `(충돌 사본) ${title}`.slice(0, 200);
                 const isolated = await cloneSharedImagesForConflictCopy(body, allImages, oldNote);
-                await createNoteWithIndex({
+                const copyPayload = {
                   category,
                   categories,
                   tag,
@@ -1761,16 +1806,37 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
                   pinnedAt: null,
                   locked,
                   keywords,
+                };
+                const copyNoteId = await createNoteWithIndex(copyPayload);
+                const copyIdxItem = toIndexItem(
+                  copyNoteId,
+                  {
+                    ...copyPayload,
+                    uid: appState.currentUser?.uid || '',
+                    createdAt: Timestamp.now(),
+                  },
+                  category
+                );
+                deps.onCacheNoteCreated?.(copyIdxItem);
+                runBackgroundEmbeddingPipeline({
+                  noteId: copyNoteId,
+                  uid: appState.currentUser?.uid || '',
+                  candidate: { ...candidateForEmbedding, title: copyTitle, body: isolated.body },
+                  isEdit: false,
                 });
                 if (unusedSessionInlinePaths.length > 0) {
                   deps.getImage().then(m => m.deleteImagesFromStorage(unusedSessionInlinePaths)).catch(console.error);
                 }
                 if (saveSessionToken === modalSessionToken) {
-                  sessionUploadedInlineImages = [];
+                  sessionUploadedInlineImages = sessionUploadedInlineImages.filter(i => !uploadedAtSaveStart.has(i.url));
                   clearDraft(editingIdSnapshot);
                   closeModal(true);
                 }
-                showToast('충돌 사본을 새 메모로 안전하게 저장했어요 🛡️');
+                showToast(
+                  isolated.failedCount > 0
+                    ? `충돌 사본 저장 완료 🛡️ (이미지 ${isolated.failedCount}장은 원본과 URL을 공유합니다)`
+                    : '충돌 사본을 새 메모로 안전하게 저장했어요 🛡️'
+                );
               }
               return;
             }
@@ -1925,9 +1991,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
       }
       if (saveSessionToken === modalSessionToken) {
-        sessionUploadedInlineImages = [];
-        clearDraft(editingIdSnapshot);
-        closeModal(true);
+        const addedDuringSave = sessionUploadedInlineImages.filter(i => !uploadedAtSaveStart.has(i.url));
+        const hasConcurrentEdit =
+          addedDuringSave.length > 0 ||
+          (bodyEl && stripImageUploadPlaceholders(bodyEl.value).trim() !== body) ||
+          (titleEl && titleEl.value.trim() !== title);
+        sessionUploadedInlineImages = addedDuringSave;
+        if (hasConcurrentEdit) {
+          scheduleSaveDraft();
+          showToast('저장하는 동안 추가된 내용이 있어요. 한 번 더 저장해주세요 ✍️');
+        } else {
+          clearDraft(editingIdSnapshot);
+          closeModal(true);
+        }
       }
     } catch (e: any) {
       console.error('메모 저장 실패:', e);
@@ -1979,6 +2055,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     // closedby="any" 라이트 디스미스로 닫힌 경우에도 커서 복원 및 상태 정리가 누락되지 않도록 보강
     noteLinkModal.addEventListener('close', () => {
       activeNoteLinkIndex = -1;
+      triggeredLinkByDoubleBracket = false;
       resetNoteLinkModalViewportStyle();
       syncNoteModalViewportHeight(true);
       if (savedNoteLinkPosition) {
@@ -2215,6 +2292,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     prefix: string,
     openCropEditor: boolean
   ) {
+    if (!isDialogOpen('note-modal') || isSaving) {
+      inputEl.value = '';
+      clearAwaitingExternalPicker();
+      bodyInsertState.cancelExternalPicker();
+      return;
+    }
     // 핵심: input.value = '' 초기화나 동적 import 대기 전에 onchange의 동기 틱에서 즉시 파일 스트림 읽기를 시작하여
     // Android content:// 임시 파일 권한 해제(NotReadableError)를 원천 방지합니다.
     const safeBlobPromise = snapshotImageInputToBlob(file);
@@ -2570,6 +2653,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         return;
       }
       if (!shouldCrop && files.length > 1) {
+        if (!isDialogOpen('note-modal') || isSaving) {
+          inlineImgInput.value = '';
+          clearAwaitingExternalPicker();
+          bodyInsertState.cancelExternalPicker();
+          return;
+        }
         // 다중 사진 선택: 동기 틱에서 모든 파일 바이트 스냅샷을 즉시 시작하고 커서 위치에 순차 플레이스홀더 선삽입
         const blobPromises = files.map(f => snapshotImageInputToBlob(f));
         const token = modalSessionToken;
@@ -2639,6 +2728,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const files = (e.target as HTMLInputElement).files;
       const file = files && files.length > 0 ? files[0] : null;
       if (!file) {
+        ocrImgInput.value = '';
+        clearAwaitingExternalPicker();
+        bodyInsertState.cancelExternalPicker();
+        return;
+      }
+      if (!isDialogOpen('note-modal') || isSaving) {
         ocrImgInput.value = '';
         clearAwaitingExternalPicker();
         bodyInsertState.cancelExternalPicker();
@@ -2729,18 +2824,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         showToast('먼저 메모 제목이나 본문 내용을 입력해주세요 ✏️');
         return;
       }
-      const ai = await ensureAiReadyForAuthoring();
-      if (!ai) return;
-
       const token = modalSessionToken;
-      const selectedCats = getSelectedCategoriesFromUI();
-      const allowedTags = Array.from(new Set(selectedCats.flatMap(cid => SUB_TAGS[cid] || [])));
-      const isLockedDraft = Boolean(($('note-locked') as HTMLInputElement | null)?.checked);
-
       btnAiSuggestMeta.disabled = true;
       const prevLabel = btnAiSuggestMeta.textContent;
-      btnAiSuggestMeta.textContent = '⏳ 분석 중...';
+      btnAiSuggestMeta.textContent = '⏳ 준비 중...';
       try {
+        const ai = await ensureAiReadyForAuthoring();
+        if (!ai || token !== modalSessionToken) return;
+
+        const selectedCats = getSelectedCategoriesFromUI();
+        const allowedTags = Array.from(new Set(selectedCats.flatMap(cid => SUB_TAGS[cid] || [])));
+        const isLockedDraft = Boolean(($('note-locked') as HTMLInputElement | null)?.checked);
+
+        btnAiSuggestMeta.textContent = '⏳ 분석 중...';
         const suggested = await ai.suggestNoteTagsAndKeywords({
           title: titleVal,
           // 잠금 메모는 임베딩 보안 정책과 일관되게 외부 AI API에 본문을 보내지 않고 제목만으로 추천
@@ -2820,7 +2916,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   async function handleClipboardImagePaste(e: ClipboardEvent) {
-    if (!noteBodyEl || isAnySubDialogOpen()) return;
+    if (!noteBodyEl || isSaving || isAnySubDialogOpen()) return;
     const imageFiles = extractClipboardImageFiles(e.clipboardData);
     if (imageFiles.length === 0) return;
 
@@ -2889,11 +2985,14 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   if (noteLockedCb) {
     noteLockedCb.addEventListener('change', async () => {
       if (noteLockedCb.checked && !getStoredLockPin()) {
+        const token = modalSessionToken;
         // PIN 확인/설정 완료 전까지는 체크박스를 먼저 false로 유지하여 미설정 상태로 저장되는 경합 차단
         setLockToggleUI(false);
         await syncPinFromUserMeta();
+        if (token !== modalSessionToken) return;
         if (!getStoredLockPin()) {
           const ok = await openPinModal('setup', true);
+          if (token !== modalSessionToken) return;
           if (!ok) {
             setLockToggleUI(false);
             scheduleSaveDraft();

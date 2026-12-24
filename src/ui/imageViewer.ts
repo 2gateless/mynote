@@ -216,6 +216,8 @@ export function initImageViewer() {
         preloadPrevImg.decoding = 'async';
       }
       if (preloadPrevImg.src !== prevUrl) preloadPrevImg.src = prevUrl;
+    } else if (preloadPrevImg) {
+      preloadPrevImg.removeAttribute('src');
     }
   }
 
@@ -274,9 +276,20 @@ export function initImageViewer() {
   /**
    * 갤러리에서 이전(-1) 또는 다음(+1) 이미지로 순환 이동합니다.
    */
+  let stepRafId = 0;
+
   function stepGallery(delta: 1 | -1) {
     const total = galleryUrls.length;
     if (!viewerImg || total <= 1) return;
+
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (stepRafId) {
+      cancelAnimationFrame(stepRafId);
+      stepRafId = 0;
+    }
 
     galleryIndex = computeWrappedGalleryIndex(galleryIndex, delta, total);
     const nextUrl = galleryUrls[galleryIndex];
@@ -302,7 +315,8 @@ export function initImageViewer() {
       viewerPanX = enterOffset;
       viewerImg.style.opacity = '0.45';
       updateViewerTransform(false);
-      requestAnimationFrame(() => {
+      stepRafId = requestAnimationFrame(() => {
+        stepRafId = 0;
         viewerPanX = 0;
         if (viewerImg) viewerImg.style.opacity = '1';
         updateViewerTransform(true);
@@ -337,6 +351,14 @@ export function initImageViewer() {
   }
 
   function cleanupImageViewerResources() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (stepRafId) {
+      cancelAnimationFrame(stepRafId);
+      stepRafId = 0;
+    }
     isPanning = false;
     isPinching = false;
     isSwipingGallery = false;
@@ -763,10 +785,11 @@ export function initImageViewer() {
         lastViewerTouchEnd = 0;
         return;
       }
-      lastViewerTouchEnd = now;
+      lastViewerTouchEnd = hasMoved ? 0 : now;
     });
 
     viewerViewport.addEventListener('touchcancel', () => {
+      clearTimeout(longPressTimer);
       isPanning = false;
       isPinching = false;
       if (isSwipingGallery) {
@@ -785,7 +808,9 @@ export function initImageViewer() {
   // 네이티브 <dialog> 닫기(Esc/플랫폼 뒤로가기) 시 줌 상태 초기화 및 이미지 비트맵 해제
   if (viewer) {
     viewer.addEventListener('close', () => {
-      cleanupImageViewerResources();
+      if (!isDialogOpen(viewer)) {
+        cleanupImageViewerResources();
+      }
     });
   }
 
@@ -798,6 +823,14 @@ export function initImageViewer() {
     showPopover?: () => void;
     hidePopover?: () => void;
   }) | null;
+  if (ctxMenu) {
+    ctxMenu.addEventListener('toggle', (e: Event) => {
+      if ((e as Event & { newState?: string }).newState === 'closed') {
+        ctxMenuUrl = null;
+        ctxMenuTargetImg = null;
+      }
+    });
+  }
 
   function showImgCtxMenu(x: number, y: number, url: string, sourceImg?: HTMLImageElement | null) {
     if (!ctxMenu) return;

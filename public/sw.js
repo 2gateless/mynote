@@ -1,9 +1,10 @@
 // MyNote 오프라인 앱 셸 캐싱용 서비스 워커
 // - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
 // - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
-const CACHE_NAME = 'mynote-shell-v7';
-const ASSETS_CACHE_NAME = 'mynote-assets-v7';
-const MAX_CACHE_ENTRIES = 65;
+const CACHE_NAME = 'mynote-shell-v8';
+const ASSETS_CACHE_NAME = 'mynote-assets-v8';
+const MAX_CACHE_ENTRIES = 120;
+const MAX_SHELL_ENTRIES = 20;
 
 async function trimCache(cacheName, maxItems) {
   try {
@@ -25,8 +26,10 @@ function fetchWithTimeout(req, options, timeoutMs) {
   return fetch(req, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(timer));
 }
 
-self.addEventListener('install', () => {
-  self.skipWaiting();
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -50,7 +53,8 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Vite 빌드 해시 에셋은 내용이 불변이므로 Cache-First로 즉시 로드하되 상한 초과 시 오래된 항목 정리
-  if (url.pathname.includes('/assets/')) {
+  const assetsPrefix = `${new URL(self.registration.scope).pathname}assets/`;
+  if (url.pathname.startsWith(assetsPrefix)) {
     event.respondWith(
       caches.open(ASSETS_CACHE_NAME).then((cache) =>
         cache.match(req).then((cached) => {
@@ -85,15 +89,19 @@ self.addEventListener('fetch', (event) => {
           (await caches.match(self.registration.scope, { ignoreSearch: true })) ||
           (await caches.match(`${self.registration.scope}index.html`, { ignoreSearch: true }));
       }
-      const timeoutMs = cachedFallback ? 1200 : 4500;
+      const timeoutMs = cachedFallback ? 2500 : 4500;
       try {
         const res = isNav
           ? await fetchWithTimeout(req, { cache: 'no-cache' }, timeoutMs)
-          : await fetch(req);
+          : await fetchWithTimeout(req, {}, 8000);
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
+          const cacheKey = isNav ? new Request(url.origin + url.pathname) : req;
           event.waitUntil(
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {})
+            caches.open(CACHE_NAME)
+              .then((cache) => cache.put(cacheKey, clone))
+              .then(() => trimCache(CACHE_NAME, MAX_SHELL_ENTRIES))
+              .catch(() => {})
           );
         }
         return res;

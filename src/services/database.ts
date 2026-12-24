@@ -185,12 +185,12 @@ function markOfflineDirtyCategories(uid: string, categories: string[]) {
 /**
  * 오프라인 상태에서 작성·수정·삭제된 메모가 있을 경우 온라인 복귀 시 해당 카테고리의 샤드 인덱스와 카운트를 자동 동기화합니다.
  */
-let offlineFlushPromise: Promise<void> | null = null;
+let offlineFlushState: { uid: string; promise: Promise<void> } | null = null;
 export async function flushOfflineCategoryIndexes(): Promise<void> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const uid = appState.currentUser?.uid;
   if (!uid) return;
-  if (offlineFlushPromise) return offlineFlushPromise;
+  if (offlineFlushState && offlineFlushState.uid === uid) return offlineFlushState.promise;
 
   const key = `${OFFLINE_DIRTY_CATS_KEY_PREFIX}${uid}`;
   let dirtyCats: string[] = [];
@@ -200,13 +200,10 @@ export async function flushOfflineCategoryIndexes(): Promise<void> {
   } catch {}
   if (!Array.isArray(dirtyCats) || dirtyCats.length === 0) return;
 
-  offlineFlushPromise = (async () => {
-    try {
-      const validCats = dirtyCats.filter(c => typeof c === 'string' && c in CATEGORIES);
-      const processedSet = new Set(validCats);
-      for (const catId of validCats) {
-        await rebuildCategoryIndex(catId);
-      }
+  const p = (async () => {
+    const processedSet = new Set<string>();
+    const persistRemaining = () => {
+      if (processedSet.size === 0) return;
       try {
         const latestRaw = localStorage.getItem(key);
         if (latestRaw) {
@@ -227,14 +224,30 @@ export async function flushOfflineCategoryIndexes(): Promise<void> {
           localStorage.removeItem(key);
         }
       } catch {}
+    };
+    try {
+      const validCats = Array.from(new Set(dirtyCats.filter(c => typeof c === 'string' && c in CATEGORIES)));
+      for (const catId of validCats) {
+        if (appState.currentUser?.uid !== uid) break;
+        await rebuildCategoryIndex(catId);
+        processedSet.add(catId);
+      }
+      if (appState.currentUser?.uid === uid && processedSet.size === validCats.length && appState.isAllNotesComplete) {
+        const uniqueTotal = (appState.allNotesCache || []).length;
+        if (uniqueTotal >= 0) {
+          await setDoc(metaRefOf(uid), { totalNotesCount: uniqueTotal }, { merge: true }).catch(() => {});
+        }
+      }
     } catch (e) {
       console.warn('오프라인 인덱스 지연 동기화 보류:', e);
     } finally {
-      offlineFlushPromise = null;
+      persistRemaining();
+      if (offlineFlushState?.uid === uid) offlineFlushState = null;
     }
   })();
 
-  return offlineFlushPromise;
+  offlineFlushState = { uid, promise: p };
+  return p;
 }
 
 // 새 메모 생성: 메모 문서 + 선택된 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리 (오프라인 시 로컬 캐시 배치 폴백)
@@ -422,9 +435,14 @@ export async function updateNoteWithIndex(
         if (noteSnap.exists()) {
           t.update(noteRef, data);
         } else {
-          t.set(noteRef, { ...merged, uid, createdAt: baseOld.createdAt || nowTs });
+          const restorePayload: Record<string, unknown> = { ...merged, uid, createdAt: baseOld.createdAt || nowTs };
+          delete restorePayload.id;
+          t.set(noteRef, restorePayload);
         }
         const countUpdates: Record<string, any> = {};
+        if (!noteSnap.exists()) {
+          countUpdates.totalNotesCount = increment(1);
+        }
 
         allCats.forEach((c) => {
           const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
@@ -652,6 +670,7 @@ export async function rebuildCategoryIndex(catId: string) {
   const bodyUpdates: Array<{ id: string; body?: string; locked?: boolean; updatedMs?: number }> = [];
 
   for (const d of [...snapSingle.docs, ...snapMulti.docs]) {
+    if (map.has(d.id)) continue;
     const data = d.data();
     map.set(d.id, toIndexItem(d.id, data, catId));
     bodyUpdates.push({
@@ -699,14 +718,23 @@ export async function propagateNoteTitleRename(
 
   if (candidates.length === 0) return 0;
 
+  const uid = appState.currentUser?.uid;
+  if (!uid) return 0;
   let updatedCount = 0;
   for (const cand of candidates) {
+    if (appState.currentUser?.uid !== uid) break;
     try {
       const full = await getSingleNote(cand.id);
-      if (!full || typeof full.body !== 'string') continue;
+      if (!full || full.locked || typeof full.body !== 'string') continue;
+      if (appState.currentUser?.uid !== uid) break;
       const replaced = replaceRenamedWikiLinks(full.body, oldTitle, newTitle, renamedNoteId);
       if (!replaced.changed) continue;
-      await updateNoteWithIndex(cand.id, { body: replaced.body }, full);
+      await updateNoteWithIndex(
+        cand.id,
+        { body: replaced.body },
+        full,
+        { expectedUpdatedMs: toMillis(full.updatedAt) || 0 }
+      );
       updatedCount++;
     } catch (e) {
       console.warn(`위키 링크 제목 자동 갱신 실패 (${cand.id}):`, e);
@@ -716,7 +744,6 @@ export async function propagateNoteTitleRename(
 }
 
 const TAG_MIGRATION_FLAG_PREFIX = 'mynote_tag_mig_v4_';
-let legacyTagMigrationPromise: Promise<number> | null = null;
 
 function hasRawLegacyTag(data: NoteLikeRecord | null | undefined): boolean {
   if (!data) return false;
@@ -737,20 +764,21 @@ function hasRawLegacyTag(data: NoteLikeRecord | null | undefined): boolean {
  * 남아 있는 기존 메모 문서(notes)와 카테고리 샤드 인덱스(note_index)를 영구 일괄 마이그레이션합니다.
  * (좋은글/건강/기타 카테고리의 '기타'는 유지하며, 최초 1회 완료 후 추가 네트워크 조회 0회)
  */
+let legacyTagMigState: { uid: string; promise: Promise<number> } | null = null;
 export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Promise<number> {
-  if (legacyTagMigrationPromise) return legacyTagMigrationPromise;
   const uid = appState.currentUser?.uid;
   if (!uid || isEditorModalCurrentlyOpen()) return Promise.resolve(0);
+  if (legacyTagMigState && legacyTagMigState.uid === uid) return legacyTagMigState.promise;
 
   const flagKey = `${TAG_MIGRATION_FLAG_PREFIX}${uid}`;
-      const hasAnyInIndex = Array.isArray(currentIndexNotes) && currentIndexNotes.some(n => hasRawLegacyTag(n as unknown as Record<string, unknown>));
+  const hasAnyInIndex = Array.isArray(currentIndexNotes) && currentIndexNotes.some(n => hasRawLegacyTag(n));
   try {
     if (localStorage.getItem(flagKey) === '1' && !hasAnyInIndex) {
       return Promise.resolve(0);
     }
   } catch {}
 
-  legacyTagMigrationPromise = (async () => {
+  const p = (async () => {
     try {
       const [snapLitSingle, snapLitMulti, snapEtcSingle, snapEtcMulti] = await Promise.all([
         getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tag', '==', '문학'))),
@@ -758,6 +786,7 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
         getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tag', '==', '기타'))),
         getDocs(query(collection(db, 'notes'), where('uid', '==', uid), where('tags', 'array-contains', '기타'))),
       ]);
+      if (appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) return 0;
 
       const docMap = new Map<string, { category?: unknown; categories?: unknown; tag?: unknown; tags?: unknown }>();
       for (const d of [...snapLitSingle.docs, ...snapLitMulti.docs, ...snapEtcSingle.docs, ...snapEtcMulti.docs]) {
@@ -784,7 +813,12 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
 
       const entries = Array.from(docMap.entries());
       const BATCH_LIMIT = 400;
+      let aborted = false;
       for (let i = 0; i < entries.length; i += BATCH_LIMIT) {
+        if (appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) {
+          aborted = true;
+          break;
+        }
         const slice = entries.slice(i, i + BATCH_LIMIT);
         const batch = writeBatch(db);
         for (const [noteId, meta] of slice) {
@@ -797,8 +831,10 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
         }
         await batch.commit();
       }
+      if (aborted) return 0;
 
       if (entries.length > 0 || hasAnyInIndex) {
+        if (appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) return 0;
         const targetCats = Array.from(touchedCats).filter(c => c in CATEGORIES);
         if (targetCats.length > 0) {
           await runTransaction(db, async (t) => {
@@ -822,19 +858,21 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
         }
       }
 
-      try {
-        localStorage.setItem(flagKey, '1');
-      } catch {}
+      if (appState.currentUser?.uid === uid && !isEditorModalCurrentlyOpen()) {
+        try {
+          localStorage.setItem(flagKey, '1');
+        } catch {}
+      }
       return entries.length;
     } catch (e) {
       console.warn('레거시 태그 마이그레이션 오류:', e);
       return 0;
     } finally {
-      legacyTagMigrationPromise = null;
+      if (legacyTagMigState?.uid === uid) legacyTagMigState = null;
     }
   })();
-
-  return legacyTagMigrationPromise;
+  legacyTagMigState = { uid, promise: p };
+  return p;
 }
 
 /**
@@ -848,13 +886,13 @@ function isEditorModalCurrentlyOpen(): boolean {
   return Boolean(el.open || (el.style && el.style.display && el.style.display !== 'none'));
 }
 
-let bodySyncPromise: Promise<boolean> | null = null;
+let bodySyncState: { uid: string; promise: Promise<boolean> } | null = null;
 export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
-  if (bodySyncPromise) return bodySyncPromise;
   const uid = appState.currentUser?.uid;
   if (!uid || isEditorModalCurrentlyOpen()) return Promise.resolve(false);
+  if (bodySyncState && bodySyncState.uid === uid) return bodySyncState.promise;
 
-  bodySyncPromise = (async () => {
+  const p = (async () => {
     try {
       const allItems = appState.allNotesCache || [];
       if (allItems.length === 0) return false;
@@ -890,7 +928,7 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
         updatedAny = true;
       }
 
-      const CHUNK_SIZE = 20;
+      const CHUNK_SIZE = 30;
       for (let i = 0; i < missingIds.length; i += CHUNK_SIZE) {
         // 메모 작성·수정 모달이 열리거나 로그아웃하면 즉시 백그라운드 본문 동기화를 중단하여 편집 반응성 및 계정 분리 보호
         if (isEditorModalCurrentlyOpen() || appState.currentUser?.uid !== uid) break;
@@ -924,11 +962,12 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
       }
       return updatedAny;
     } finally {
-      bodySyncPromise = null;
+      if (bodySyncState?.uid === uid) bodySyncState = null;
     }
   })();
 
-  return bodySyncPromise;
+  bodySyncState = { uid, promise: p };
+  return p;
 }
 
 export function subscribeUserMeta(
@@ -1015,14 +1054,18 @@ function subscribeCategoryShardsInternal(
       const unsub = onSnapshot(
         catIndexRef(uid, catId, shardIdx),
         snap => {
+          if (isDisposed) return;
           shardNotes.set(shardIdx, snap.exists() ? (snap.data()?.notes || []) : []);
           loadedShards.add(shardIdx);
           emitIfReady();
         },
         err => {
+          if (isDisposed) return;
           console.warn(`오버플로우 샤드 구독 오류 (${catId}__s${shardIdx}):`, err);
           overflowUnsubs.delete(shardIdx);
+          loadedShards.add(shardIdx);
           onError?.(err);
+          emitIfReady();
         }
       );
       overflowUnsubs.set(shardIdx, unsub);
@@ -1032,6 +1075,7 @@ function subscribeCategoryShardsInternal(
   const primaryUnsub = onSnapshot(
     catIndexRef(uid, catId, 0),
     snap => {
+      if (isDisposed) return;
       if (!snap.exists()) {
         activeShardCount = 1;
         syncOverflowListeners(1);
@@ -1109,14 +1153,23 @@ export function subscribeAllNotes(
           }
         } else {
           const mergedCats = Array.from(new Set([...getNoteCategories(existing), ...getNoteCategories(item), c]));
-          const cloned = byId.get(item.id) === item ? { ...existing } : { ...existing };
-          cloned.categories = mergedCats;
-          if ((!cloned.links || cloned.links.length === 0) && Array.isArray(item.links) && item.links.length > 0) {
-            cloned.links = item.links;
+          const existingMs = Math.max(toMillis(existing.updatedAt), toMillis(existing.createdAt));
+          const itemMs = Math.max(toMillis(item.updatedAt), toMillis(item.createdAt));
+          const newer = itemMs > existingMs ? item : existing;
+          const older = itemMs > existingMs ? existing : item;
+          const isAnyLocked = Boolean(existing.locked || item.locked);
+          const cloned: NoteIndexItem = {
+            ...newer,
+            categories: mergedCats,
+            locked: isAnyLocked,
+            ...(isAnyLocked ? { snippet: '', links: [] } : {}),
+          };
+          if (!isAnyLocked && (!cloned.links || cloned.links.length === 0) && Array.isArray(older.links) && older.links.length > 0) {
+            cloned.links = older.links;
           }
-          if (!cloned.embeddingUpdatedAt && item.embeddingUpdatedAt) {
-            cloned.embeddingUpdatedAt = item.embeddingUpdatedAt;
-            cloned.embeddingModel = item.embeddingModel || cloned.embeddingModel;
+          if (!cloned.embeddingUpdatedAt && older.embeddingUpdatedAt) {
+            cloned.embeddingUpdatedAt = older.embeddingUpdatedAt;
+            cloned.embeddingModel = older.embeddingModel || cloned.embeddingModel;
           }
           byId.set(item.id, cloned);
         }
@@ -1304,8 +1357,13 @@ export async function importNotesFromBackupJson(rawJsonText: string): Promise<{
     return { totalInFile: 0, importedCount: 0, skippedExistingCount: 0 };
   }
 
-  const existingNotes = await fetchAllUserNotesForExport(true);
-  const existingIds = new Set(existingNotes.map(n => n.id).filter(Boolean));
+  let existingIds: Set<string>;
+  if (appState.isAllNotesComplete && Array.isArray(appState.allNotesCache) && appState.allNotesCache.length > 0) {
+    existingIds = new Set(appState.allNotesCache.map(n => n.id).filter((id): id is string => Boolean(id)));
+  } else {
+    const existingNotes = await fetchAllUserNotesForExport(true);
+    existingIds = new Set(existingNotes.map(n => n.id).filter((id): id is string => Boolean(id)));
+  }
 
   const toImport: ParsedBackupNoteEntry[] = [];
   let skippedExistingCount = 0;
@@ -1326,75 +1384,87 @@ export async function importNotesFromBackupJson(rawJsonText: string): Promise<{
   }
 
   const affectedCats = new Set<string>();
-  const localBodyRows: { id: string; body: string; locked: boolean; updatedMs: number }[] = [];
-  const CHUNK_SIZE = 200;
+  const CHUNK_COUNT_LIMIT = 200;
+  const CHUNK_BYTES_LIMIT = 4 * 1024 * 1024;
+  let committedAnyChunk = false;
 
-  for (let offset = 0; offset < toImport.length; offset += CHUNK_SIZE) {
-    const slice = toImport.slice(offset, offset + CHUNK_SIZE);
-    const batch = writeBatch(db);
-    const nowTs = Timestamp.now();
+  try {
+    let offset = 0;
+    while (offset < toImport.length) {
+      const batch = writeBatch(db);
+      const nowTs = Timestamp.now();
+      const batchBodyRows: { id: string; body?: string; locked: boolean; updatedMs: number }[] = [];
+      let batchCount = 0;
+      let batchBytes = 0;
 
-    for (const entry of slice) {
-      const safeId =
-        entry.id && /^[A-Za-z0-9_-]{4,128}$/.test(entry.id) && !existingIds.has(entry.id)
-          ? entry.id
-          : '';
-      const noteRef = safeId ? doc(db, 'notes', safeId) : doc(collection(db, 'notes'));
-      existingIds.add(noteRef.id);
+      while (offset < toImport.length && batchCount < CHUNK_COUNT_LIMIT) {
+        const entry = toImport[offset];
+        const estBytes = (entry.body.length + entry.title.length + entry.keywords.length) * 3 + 1024;
+        if (batchCount > 0 && batchBytes + estBytes > CHUNK_BYTES_LIMIT) {
+          break;
+        }
+        offset++;
+        batchCount++;
+        batchBytes += estBytes;
 
-      const createdAt = entry.createdAtMs ? Timestamp.fromMillis(entry.createdAtMs) : nowTs;
-      const updatedAt = entry.updatedAtMs ? Timestamp.fromMillis(entry.updatedAtMs) : createdAt;
-      const pinnedAt = entry.pinned
-        ? (entry.pinnedAtMs ? Timestamp.fromMillis(entry.pinnedAtMs) : createdAt)
-        : null;
+        const safeId =
+          entry.id && /^[A-Za-z0-9_-]{4,128}$/.test(entry.id) && !existingIds.has(entry.id)
+            ? entry.id
+            : '';
+        const noteRef = safeId ? doc(db, 'notes', safeId) : doc(collection(db, 'notes'));
+        existingIds.add(noteRef.id);
 
-      const safeLinks = entry.locked
-        ? []
-        : extractWikiLinks(entry.body)
-            .map(l => l.slice(0, 250))
-            .filter(Boolean)
-            .slice(0, 500);
+        const createdAt = entry.createdAtMs ? Timestamp.fromMillis(entry.createdAtMs) : nowTs;
+        const updatedAt = entry.updatedAtMs ? Timestamp.fromMillis(entry.updatedAtMs) : createdAt;
+        const pinnedAt = entry.pinned
+          ? (entry.pinnedAtMs ? Timestamp.fromMillis(entry.pinnedAtMs) : createdAt)
+          : null;
 
-      batch.set(noteRef, {
-        uid,
-        title: entry.title,
-        category: entry.category,
-        categories: entry.categories,
-        tag: entry.tag,
-        tags: entry.tags,
-        keywords: entry.keywords,
-        body: entry.body,
-        images: entry.images,
-        pinned: entry.pinned,
-        pinnedAt,
-        locked: entry.locked,
-        links: safeLinks,
-        createdAt,
-        updatedAt,
-      });
+        const safeLinks = buildSafeNoteLinks(entry.body, entry.locked);
 
-      entry.categories.forEach(c => affectedCats.add(c));
-      localBodyRows.push({
-        id: noteRef.id,
-        body: entry.body,
-        locked: entry.locked,
-        updatedMs: updatedAt.toMillis(),
-      });
+        batch.set(noteRef, {
+          uid,
+          title: entry.title,
+          category: entry.category,
+          categories: entry.categories,
+          tag: entry.tag,
+          tags: entry.tags,
+          keywords: entry.keywords,
+          body: entry.body,
+          images: entry.images,
+          pinned: entry.pinned,
+          pinnedAt,
+          locked: entry.locked,
+          links: safeLinks,
+          createdAt,
+          updatedAt,
+        });
+
+        entry.categories.forEach(c => affectedCats.add(c));
+        batchBodyRows.push({
+          id: noteRef.id,
+          ...(entry.locked ? {} : { body: entry.body }),
+          locked: entry.locked,
+          updatedMs: updatedAt.toMillis(),
+        });
+      }
+
+      await batch.commit();
+      committedAnyChunk = true;
+      if (batchBodyRows.length > 0) {
+        upsertNoteBodiesToLocalDb(uid, batchBodyRows).catch(() => {});
+      }
+      await new Promise(resolve => setTimeout(resolve, 0));
     }
-
-    await batch.commit();
-    await new Promise(resolve => setTimeout(resolve, 0));
+  } finally {
+    if (committedAnyChunk) {
+      for (const catId of affectedCats) {
+        await rebuildCategoryIndex(catId).catch(e => console.warn(`복원 후 인덱스 재빌드 실패 (${catId}):`, e));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      await setDoc(metaRefOf(uid), { totalNotesCount: existingIds.size }, { merge: true }).catch(() => {});
+    }
   }
-
-  if (localBodyRows.length > 0) {
-    upsertNoteBodiesToLocalDb(uid, localBodyRows).catch(() => {});
-  }
-
-  for (const catId of affectedCats) {
-    await rebuildCategoryIndex(catId);
-    await new Promise(resolve => setTimeout(resolve, 0));
-  }
-  await setDoc(metaRefOf(uid), { totalNotesCount: existingIds.size }, { merge: true });
 
   return {
     totalInFile: entries.length,

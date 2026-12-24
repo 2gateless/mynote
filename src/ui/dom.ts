@@ -82,7 +82,7 @@ export function isDialogOpen(idOrEl: string | HTMLElement | null): boolean {
   if (typeof HTMLDialogElement !== 'undefined' && el instanceof HTMLDialogElement) {
     return el.open;
   }
-  return el.style.display !== 'none';
+  return Boolean(el.style.display && el.style.display !== 'none');
 }
 
 /**
@@ -137,9 +137,28 @@ export function insertAtCursor(
 
   const normalizedText = text.replace(/\r\n/g, '\n');
 
+  if (normalizedText === ta.value.slice(start, end)) {
+    if (selection?.preventScroll) {
+      ta.scrollTop = prevScrollTop;
+    }
+    const defaultNext = start + normalizedText.length;
+    const nextStart =
+      selection?.selectStartOffset !== undefined ? start + selection.selectStartOffset : defaultNext;
+    const nextEnd =
+      selection?.selectEndOffset !== undefined ? start + selection.selectEndOffset : nextStart;
+    try {
+      ta.setSelectionRange(nextStart, nextEnd);
+    } catch {}
+    return;
+  }
+
   // 브라우저 네이티브 실행취소(Ctrl+Z) 스택을 보존하기 위해 execCommand('insertText')를 우선 시도
   let insertedWithUndo = false;
-  if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+  if (
+    typeof document !== 'undefined' &&
+    document.activeElement === ta &&
+    typeof document.execCommand === 'function'
+  ) {
     try {
       const prevVal = ta.value;
       const ok = document.execCommand('insertText', false, normalizedText);
@@ -187,13 +206,16 @@ export function renderUserBar(user: Pick<User, 'displayName' | 'email' | 'photoU
     nameEl.textContent = displayName;
   }
   if (av) {
-    if (user.photoURL) {
+    const safePhoto =
+      typeof user.photoURL === 'string' && /^https:\/\//i.test(user.photoURL) ? user.photoURL : '';
+    const initial = (user.displayName || user.email || 'U')[0].toUpperCase();
+    if (safePhoto) {
       const existingImg = av.querySelector('img');
       if (
         av.className === 'user-bar-avatar' &&
         existingImg &&
-        (existingImg.getAttribute('data-photo-url') === user.photoURL ||
-          existingImg.getAttribute('src') === user.photoURL)
+        (existingImg.getAttribute('data-photo-url') === safePhoto ||
+          existingImg.getAttribute('src') === safePhoto)
       ) {
         return;
       }
@@ -201,12 +223,16 @@ export function renderUserBar(user: Pick<User, 'displayName' | 'email' | 'photoU
       av.className = 'user-bar-avatar';
       // innerHTML 대신 DOM API로 생성 (URL 이스케이프 문제 방지 및 중복 재렌더링 깜빡임 차단)
       const img = document.createElement('img');
-      img.src = user.photoURL;
-      img.setAttribute('data-photo-url', user.photoURL);
+      img.referrerPolicy = 'no-referrer';
+      img.src = safePhoto;
+      img.setAttribute('data-photo-url', safePhoto);
       img.alt = '';
+      img.onerror = () => {
+        av.textContent = initial;
+        av.className = 'user-bar-avatar-default';
+      };
       av.appendChild(img);
     } else {
-      const initial = (user.displayName || 'U')[0].toUpperCase();
       if (av.className === 'user-bar-avatar-default' && av.textContent === initial && !av.querySelector('img')) {
         return;
       }

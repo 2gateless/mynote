@@ -66,6 +66,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   let activeAbortController: AbortController | null = null;
   let isGenerating = false;
   let savedMessagesScrollTop = 0;
+  let chatSessionToken = 0;
 
   function abortGeneration() {
     if (activeAbortController) {
@@ -239,9 +240,13 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     }
 
     let ai: Awaited<ReturnType<typeof deps.getAi>>;
+    const prepToken = chatSessionToken;
     isPreparingQuestion = true;
     try {
       ai = await deps.getAi();
+      if (prepToken !== chatSessionToken || !modalEl || !isDialogOpen(modalEl) || !appState.currentUser) {
+        return;
+      }
       if (!ai.hasAiCredentials() && appState.currentUser) {
         await ai.syncAiConfigFromUserMeta(() =>
           requestVerifiedPin(
@@ -249,6 +254,9 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
             '클라우드에 암호화된 API 키를 불러오려면 4자리 암호를 입력해주세요'
           )
         );
+      }
+      if (prepToken !== chatSessionToken || !modalEl || !isDialogOpen(modalEl) || !appState.currentUser) {
+        return;
       }
       if (!ai.hasAiCredentials()) {
         showToast('챗봇을 사용하려면 먼저 ⚙️ AI 설정에서 Gemini API 키를 등록해주세요 ✨');
@@ -497,6 +505,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   }
 
   function clearChatbotSession() {
+    chatSessionToken++;
     abortGeneration();
     chatHistory = [];
     savedMessagesScrollTop = 0;
@@ -599,6 +608,11 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       if ((e.target as HTMLElement).id === 'chatbot-modal') {
         closeChatbotModal(false);
       }
+    });
+    modalEl.addEventListener('close', () => {
+      chatSessionToken++;
+      abortGeneration();
+      resetChatbotViewport();
     });
     modalEl.addEventListener('cancel', e => {
       e.preventDefault();

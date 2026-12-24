@@ -4,6 +4,7 @@ import {
   extractVisibleTextFromParts,
   isSpendingCapErrorMessage,
   parseRetryDelayMs,
+  postGeminiWithRetry,
   SPENDING_CAP_USER_MSG,
   streamGenerateContentSse,
 } from '../src/services/aiGeminiClient';
@@ -37,9 +38,42 @@ describe('aiGeminiClient 유틸리티', () => {
     expect(isSpendingCapErrorMessage('quota exceeded')).toBe(false);
   });
 
-  it('parseRetryDelayMs는 retryDelay 초 단위를 ms로 변환한다', () => {
+  it('parseRetryDelayMs는 retryDelay 초 단위를 ms로 변환하고 범위를 클램핑한다', () => {
     expect(parseRetryDelayMs({ error: { details: [{ retryDelay: '12.5s' }] } })).toBe(12500);
+    expect(parseRetryDelayMs({ error: { details: [{ retryDelay: '0s' }] } })).toBe(1000);
+    expect(parseRetryDelayMs({ error: { details: [{ retryDelay: '-5s' }] } })).toBe(1000);
+    expect(parseRetryDelayMs({ error: { details: [{ retryDelay: '999s' }] } })).toBe(60000);
+    expect(parseRetryDelayMs({ error: { details: [{ retryDelay: 'Infinitys' }] } })).toBeNull();
     expect(parseRetryDelayMs({ error: { details: [] } })).toBeNull();
+  });
+});
+
+describe('postGeminiWithRetry', () => {
+  it('spending cap 초과 응답 시 재시도 없이 즉시 사용자 안내 메시지로 예외를 던진다', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({ error: { message: 'Your project has exceeded its monthly spending cap.' } }),
+        { status: 429 }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      postGeminiWithRetry('https://example.com/embed', { text: 'a' }, 'dummy', 3)
+    ).rejects.toThrow(SPENDING_CAP_USER_MSG);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('401/403 오류는 재시도하지 않고 status를 담아 즉시 예외를 던진다', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: 'API key invalid' } }), { status: 403 })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      postGeminiWithRetry('https://example.com/embed', { text: 'a' }, 'dummy', 3)
+    ).rejects.toMatchObject({ status: 403 });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -137,5 +171,27 @@ describe('streamGenerateContentSse', () => {
         buildGenerationConfig: () => ({}),
       })
     ).rejects.toThrow(SPENDING_CAP_USER_MSG);
+  });
+
+  it('SSE 스트림 내부 error 페이로드가 오면 빈 응답 대신 해당 오류를 반환한다', async () => {
+    const encoder = new TextEncoder();
+    const errStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"error":{"message":"stream internal failure"}}\n\n')
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(errStream, { status: 200 })));
+
+    const res = await streamGenerateContentSse({
+      modelName: 'gemini-2.5-flash',
+      apiKey: 'dummy',
+      systemInstruction: 'sys',
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      buildGenerationConfig: () => ({}),
+    });
+    expect(res).toEqual({ ok: false, status: 500, errorMsg: 'stream internal failure' });
   });
 });

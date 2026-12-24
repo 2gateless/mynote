@@ -583,16 +583,20 @@ function ensureCropModalBindings() {
   if (btnConfirm) {
     btnConfirm.onclick = async () => {
       if (!workCanvas || isExporting) return;
+      const tok = cropSessionToken;
       isExporting = true;
       btnConfirm.disabled = true;
       const prevText = btnConfirm.textContent;
       btnConfirm.textContent = '처리 중...';
       try {
         const blob = await exportCroppedBlob();
+        if (tok !== cropSessionToken) return;
         cleanupSessionAndFinish(blob);
       } catch (e: any) {
-        isExporting = false;
-        showToast('이미지 편집 실패: ' + (e?.message || '오류'));
+        if (tok === cropSessionToken) {
+          isExporting = false;
+          showToast('이미지 편집 실패: ' + (e?.message || '오류'));
+        }
       } finally {
         btnConfirm.disabled = false;
         btnConfirm.textContent = prevText || '✓ 확인 · 메모에 올리기';

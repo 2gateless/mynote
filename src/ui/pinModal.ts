@@ -7,6 +7,7 @@ import { doc, getDoc, setDoc, collection, addDoc, Timestamp } from 'firebase/fir
 import { db } from '../services/firebase';
 import { appState } from '../state';
 import { showToast } from '../utils/toast';
+import { escHtml } from '../utils/formatter';
 import { openDialog, closeDialog } from './dom';
 
 const LEGACY_LOCK_PIN_STORAGE_KEY = 'mynote_lock_pin';
@@ -544,7 +545,10 @@ function updateLockoutUI() {
     if (iconEl) iconEl.textContent = '🚫';
     if (titleEl) titleEl.textContent = '암호 입력 24시간 차단됨';
     if (descEl) {
-      descEl.innerHTML = `암호 5회 연속 오류로 24시간 동안 잠겼습니다.<br><b style="color:var(--danger)">${ALERT_EMAIL}</b>으로 보안 경고가 통지되었습니다.`;
+      const notifyNote = ALERT_WEBHOOK_URL
+        ? `<b style="color:var(--danger)">${escHtml(ALERT_EMAIL)}</b>으로 보안 경고가 통지되었습니다.`
+        : `보안 감사 로그에 기록되었습니다.`;
+      descEl.innerHTML = `암호 5회 연속 오류로 24시간 동안 잠겼습니다.<br>${notifyNote}`;
     }
     setErrorMsg(`⏳ 남은 잠금 시간: ${formatRemainingTime(remMs)}`, false);
   } else {
@@ -709,21 +713,21 @@ export async function changeLockPinFlow(): Promise<boolean> {
       pinVerifiedSessionUid = uid;
       pinVerifiedSessionUntil = Date.now() + PIN_SESSION_GRACE_MS;
     }
-    // 클라우드 암호화 동기화 중인 AI API 키가 로컬에 있으면 새 PIN으로 즉시 재암호화하여 타 기기 복호화 불일치 방지
+    // 클라우드 암호화 동기화 중인 AI API 키는 반드시 새 PIN으로 재암호화 완료까지 대기하여 타 기기 복호화 불일치 방지
     if (newPinOnce && appState.currentUser) {
       try {
         if (localStorage.getItem('mynote_ai_cloud_sync_enabled') === '1') {
-          import('../services/ai')
-            .then(async ai => {
-              const key = ai.getGeminiApiKey();
-              const proxy = ai.getAiProxyUrl();
-              if (key || proxy) {
-                await ai.saveAiConfig(key, proxy, true, newPinOnce);
-              }
-            })
-            .catch(err => console.warn('PIN 변경 후 AI 설정 재암호화 동기화 오류:', err));
+          const ai = await import('../services/ai');
+          let key = ai.getGeminiApiKey();
+          let proxy = ai.getAiProxyUrl();
+          if (key || proxy) {
+            await ai.saveAiConfig(key, proxy, true, newPinOnce);
+          }
         }
-      } catch {}
+      } catch (err) {
+        console.warn('PIN 변경 후 AI 설정 재암호화 동기화 오류:', err);
+        showToast('⚠️ PIN은 변경되었지만 클라우드 AI 키 재암호화에 실패했어요. AI 설정에서 다시 저장해주세요.', { durationMs: 6000 });
+      }
     }
     showToast('잠금 암호(PIN)가 변경되었어요 🔑');
   }
@@ -874,9 +878,13 @@ function handleFourDigitsEntered() {
       if (failCount >= MAX_FAIL_COUNT) {
         const lockoutUntil = Date.now() + LOCKOUT_DURATION_MS;
         localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(lockoutUntil));
-        // 이메일 통지 발송 & Firestore 보안 기록
-        sendLockoutEmailNotification(failCount, lockoutUntil);
-        showToast(`⚠️ 암호 5회 연속 오류로 24시간 동안 잠겼습니다. 관리자 메일(${ALERT_EMAIL})로 통지되었습니다.`);
+        // 이메일/보안 로그 기록 시도
+        sendLockoutEmailNotification(failCount, lockoutUntil).catch(() => {});
+        showToast(
+          ALERT_WEBHOOK_URL
+            ? `⚠️ 암호 5회 연속 오류로 24시간 동안 잠겼습니다. 관리자 메일(${ALERT_EMAIL})로 통지되었습니다.`
+            : '⚠️ 암호 5회 연속 오류로 24시간 동안 잠겼습니다. 보안 로그에 기록되었습니다.'
+        );
         startLockoutTimer();
       } else {
         if (appState.currentUser) {
@@ -922,8 +930,6 @@ function resetDigits() {
 }
 
 export function initPinModal() {
-  getStoredLockPin();
-
   const keypad = $('pin-keypad');
   if (keypad) {
     keypad.addEventListener('click', (e) => {
@@ -969,6 +975,7 @@ export function initPinModal() {
       }
       return;
     }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key >= '0' && e.key <= '9') {
       e.preventDefault();
       appendDigit(e.key);

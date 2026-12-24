@@ -26,6 +26,10 @@ export interface GeminiContentPart {
     mimeType: string;
     data: string;
   };
+  inline_data?: {
+    mime_type: string;
+    data: string;
+  };
   [key: string]: unknown;
 }
 
@@ -110,7 +114,9 @@ export function parseRetryDelayMs(errJson: GeminiErrorPayload | null | undefined
     const raw = d?.retryDelay;
     if (typeof raw === 'string') {
       const sec = parseFloat(raw);
-      if (!Number.isNaN(sec)) return Math.ceil(sec * 1000);
+      if (Number.isFinite(sec)) {
+        return Math.max(1000, Math.min(60000, Math.ceil(sec * 1000)));
+      }
     }
   }
   return null;
@@ -150,6 +156,11 @@ export async function postGeminiWithRetry<T = unknown>(
 
     const errJson = (await res.json().catch(() => ({}))) as GeminiErrorPayload;
     const errMsg = errJson?.error?.message || `HTTP ${res.status}`;
+    if (isSpendingCapErrorMessage(errMsg)) {
+      const err: GeminiHttpError = new Error(SPENDING_CAP_USER_MSG);
+      err.status = res.status;
+      throw err;
+    }
     const retryable = res.status === 429 || res.status === 503;
     if (!retryable || attempt >= maxRetries) {
       const err: GeminiHttpError = new Error(`Gemini 임베딩 오류 (${res.status}): ${errMsg}`);
@@ -183,7 +194,8 @@ export async function streamGenerateContentSse(
   const url = `${GEMINI_API_BASE}/models/${cleanModel}:streamGenerateContent?alt=sse`;
 
   let useThinkingDisabled = true;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let retriedTransient = false;
+  for (let loop = 0; loop < 4; loop++) {
     throwIfAborted(signal);
     const res = await fetch(url, {
       method: 'POST',
@@ -206,7 +218,8 @@ export async function streamGenerateContentSse(
       if (isSpendingCapErrorMessage(errorMsg)) {
         throw new Error(SPENDING_CAP_USER_MSG);
       }
-      if ((res.status === 429 || res.status === 503) && attempt === 0) {
+      if ((res.status === 429 || res.status === 503) && !retriedTransient) {
+        retriedTransient = true;
         await sleep(1200, signal);
         continue;
       }
@@ -222,6 +235,7 @@ export async function streamGenerateContentSse(
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let accumulated = '';
+    let streamErrorMsg: string | null = null;
 
     const consumeSseLine = (line: string) => {
       const trimmed = line.trim();
@@ -230,8 +244,13 @@ export async function streamGenerateContentSse(
       if (!jsonStr || jsonStr === '[DONE]') return;
       try {
         const chunkJson = JSON.parse(jsonStr) as {
+          error?: { message?: string };
           candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
         };
+        if (chunkJson?.error?.message) {
+          streamErrorMsg = chunkJson.error.message;
+          return;
+        }
         const parts = chunkJson?.candidates?.[0]?.content?.parts || [];
         const delta = extractVisibleTextFromParts(parts);
         if (delta) {
@@ -273,6 +292,13 @@ export async function streamGenerateContentSse(
     } catch (readErr) {
       await reader.cancel().catch(() => {});
       throw readErr;
+    }
+
+    if (streamErrorMsg) {
+      if (isSpendingCapErrorMessage(streamErrorMsg)) {
+        throw new Error(SPENDING_CAP_USER_MSG);
+      }
+      return { ok: false, status: 500, errorMsg: streamErrorMsg };
     }
 
     const finalAnswer = accumulated.trim();

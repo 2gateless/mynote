@@ -294,16 +294,20 @@ export function getActiveAppScreen(): string {
 }
 
 export function currentScreen(): string {
-  if (isDialogOpen('pin-modal')) return 'pin-modal';
-  if (isDialogOpen('ai-config-modal')) return 'ai-config-modal';
-  if (isDialogOpen('chatbot-modal')) return 'chatbot-modal';
-  if (isDialogOpen('export-modal')) return 'export-modal';
-  if (isDialogOpen('img-crop-modal')) return 'img-crop-modal';
-  if (isDialogOpen('img-source-modal')) return 'img-source-modal';
-  if (isDialogOpen('img-viewer')) return 'img-viewer';
-  if (isDialogOpen('note-link-modal')) return 'note-link-modal';
-  if (isDialogOpen('note-modal')) return 'modal';
-  if (isDialogOpen('del-modal')) return 'del-modal';
+  const isTrackedOpen = (id: string) => {
+    const el = document.getElementById(id);
+    return Boolean(el && isDialogOpen(el) && !el.dataset.noHistorySync);
+  };
+  if (isTrackedOpen('pin-modal')) return 'pin-modal';
+  if (isTrackedOpen('ai-config-modal')) return 'ai-config-modal';
+  if (isTrackedOpen('chatbot-modal')) return 'chatbot-modal';
+  if (isTrackedOpen('export-modal')) return 'export-modal';
+  if (isTrackedOpen('img-crop-modal')) return 'img-crop-modal';
+  if (isTrackedOpen('img-source-modal')) return 'img-source-modal';
+  if (isTrackedOpen('img-viewer')) return 'img-viewer';
+  if (isTrackedOpen('note-link-modal')) return 'note-link-modal';
+  if (isTrackedOpen('note-modal')) return 'modal';
+  if (isTrackedOpen('del-modal')) return 'del-modal';
   return getActiveAppScreen();
 }
 
@@ -323,13 +327,16 @@ export function showAppScreen(name: string, options?: { preserveScroll?: boolean
   // View Transition 비동기 콜백 대기 전, 사용자 클릭 이벤트 컨텍스트 안에서 즉시 히스토리 스택을 동기화
   syncNavigationHistory();
 
+  const clearDetachedDetailIfNeeded = () => {
+    if (getActiveAppScreen() !== 'detail') {
+      const detailContent = document.getElementById('detail-content');
+      if (detailContent && detailContent.childElementCount > 0) {
+        detailContent.innerHTML = '';
+      }
+    }
+  };
   if (name !== 'detail') {
     stopAllVideos();
-    // 상세 화면 이탈 시 숨겨진 고해상도 이미지 DOM의 디코딩 비트맵 메모리를 즉시 반환
-    const detailContent = document.getElementById('detail-content');
-    if (detailContent && detailContent.childElementCount > 0) {
-      detailContent.innerHTML = '';
-    }
   }
   const applySwitch = () => {
     document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
@@ -362,6 +369,7 @@ export function showAppScreen(name: string, options?: { preserveScroll?: boolean
       activeViewTransition = vt;
       vt.finished?.finally(() => {
         if (activeViewTransition === vt) activeViewTransition = null;
+        clearDetachedDetailIfNeeded();
       }).catch(() => {});
       return;
     } catch {
@@ -370,6 +378,7 @@ export function showAppScreen(name: string, options?: { preserveScroll?: boolean
     }
   }
   applySwitch();
+  clearDetachedDetailIfNeeded();
 }
 
 export function showRootScreen(name: string) {
@@ -447,7 +456,13 @@ export function registerServiceWorker() {
 
   if (!(import.meta as any).env?.PROD) return;
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (refreshing) return;
+      refreshing = true;
+      window.location.reload();
+    });
+    const doRegister = () => {
       const base = (import.meta as any).env?.BASE_URL || '/mynote/';
       navigator.serviceWorker
         .register(`${base}sw.js`, { scope: base })
@@ -459,8 +474,10 @@ export function registerServiceWorker() {
               if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
                 showToast('새 버전이 준비되었어요 ✨', {
                   actionLabel: '새로고침',
-                  durationMs: 8000,
-                  onAction: () => window.location.reload(),
+                  durationMs: 12000,
+                  onAction: () => {
+                    newWorker.postMessage({ type: 'SKIP_WAITING' });
+                  },
                 });
               }
             });
@@ -469,6 +486,11 @@ export function registerServiceWorker() {
         .catch(err => {
           console.warn('Service Worker 등록 실패:', err);
         });
-    });
+    };
+    if (document.readyState === 'complete') {
+      doRegister();
+    } else {
+      window.addEventListener('load', doRegister, { once: true });
+    }
   }
 }

@@ -15,6 +15,10 @@ describe('한글 1글자·단독 키워드 검색 순위 헬퍼', () => {
     expect(hasExactTitleWord('청도 감 고르는 법', '감')).toBe(true);
     expect(hasExactTitleWord('감, 대추, 배', '감')).toBe(true);
     expect(hasExactTitleWord('감(청도반시)', '감')).toBe(true);
+    expect(hasExactTitleWord('감-보관법', '감')).toBe(true);
+    expect(hasExactTitleWord('감|홍시 비교', '감')).toBe(true);
+    expect(hasExactTitleWord('<감> 영양성분', '감')).toBe(true);
+    expect(hasExactTitleWord('React 학습 노트', 'react')).toBe(true);
     expect(hasExactTitleWord('감기약 복용법', '감')).toBe(false);
     expect(hasExactTitleWord('감사합니다', '감')).toBe(false);
     expect(hasExactTitleWord('', '감')).toBe(false);

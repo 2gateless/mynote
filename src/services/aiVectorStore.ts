@@ -48,6 +48,11 @@ export function openVectorIdb(): Promise<IDBDatabase | null> {
         idbPromise = null;
         resolve(null);
       };
+      req.onblocked = () => {
+        logIgnoredError('vectorIdbBlocked', new Error('IndexedDB version change blocked'));
+        idbPromise = null;
+        resolve(null);
+      };
     } catch (err) {
       logIgnoredError('vectorIdbOpen', err);
       idbPromise = null;
@@ -65,8 +70,14 @@ export async function clearAllVectorsInIdb(): Promise<void> {
       const tx = idb.transaction(IDB_STORE, 'readwrite');
       tx.objectStore(IDB_STORE).clear();
       tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.onerror = () => {
+        logIgnoredError('vectorIdbClearTx', tx.error);
+        resolve();
+      };
+      tx.onabort = () => {
+        logIgnoredError('vectorIdbClearAbort', tx.error);
+        resolve();
+      };
     } catch (err) {
       logIgnoredError('vectorIdbClear', err);
       resolve();
@@ -78,7 +89,8 @@ export async function loadVectorsFromIdb(
   uid: string,
   embeddingDim: number,
   isCurrentEmbedding: (model: unknown, embedding: unknown) => embedding is number[],
-  onAcceptRecord: (map: Map<string, LocalVectorRecord>, rec: LocalVectorRecord) => void
+  onAcceptRecord: (map: Map<string, LocalVectorRecord>, rec: LocalVectorRecord) => void,
+  isCancelled?: () => boolean
 ): Promise<Map<string, LocalVectorRecord>> {
   const map = new Map<string, LocalVectorRecord>();
   const idb = await openVectorIdb();
@@ -88,13 +100,29 @@ export async function loadVectorsFromIdb(
     try {
       const tx = idb.transaction(IDB_STORE, 'readonly');
       const store = tx.objectStore(IDB_STORE);
-      const req = store.getAll();
+      const staleIds: string[] = [];
+      const legacyBodyScrubRecords: LocalVectorRecord[] = [];
+      const req = store.openCursor();
       req.onsuccess = () => {
-        const rows = (req.result || []) as (LocalVectorRecord & { body?: string })[];
-        const staleIds: string[] = [];
-        const legacyBodyScrubRecords: LocalVectorRecord[] = [];
-        for (const r of rows) {
-          if (!r) continue;
+        if (isCancelled?.()) {
+          resolve(map);
+          return;
+        }
+        const cursor = req.result;
+        if (!cursor) {
+          if (!isCancelled?.()) {
+            if (staleIds.length > 0) {
+              deleteVectorsFromIdb(staleIds).catch(() => {});
+            }
+            if (legacyBodyScrubRecords.length > 0) {
+              putVectorsToIdb(legacyBodyScrubRecords, embeddingDim).catch(() => {});
+            }
+          }
+          resolve(map);
+          return;
+        }
+        const r = cursor.value as (LocalVectorRecord & { body?: string }) | undefined;
+        if (r) {
           if (r.uid === uid && isCurrentEmbedding(r.model, r.embedding)) {
             if (r.body !== undefined) {
               legacyBodyScrubRecords.push({
@@ -111,16 +139,20 @@ export async function loadVectorsFromIdb(
             staleIds.push(r.id);
           }
         }
-        if (staleIds.length > 0) {
-          deleteVectorsFromIdb(staleIds).catch(() => {});
-        }
-        if (legacyBodyScrubRecords.length > 0) {
-          putVectorsToIdb(legacyBodyScrubRecords, embeddingDim).catch(() => {});
-        }
+        cursor.continue();
+      };
+      req.onerror = () => {
+        logIgnoredError('vectorIdbLoadCursor', req.error);
         resolve(map);
       };
-      req.onerror = () => resolve(map);
-      tx.onabort = () => resolve(map);
+      tx.onerror = () => {
+        logIgnoredError('vectorIdbLoadTx', tx.error);
+        resolve(map);
+      };
+      tx.onabort = () => {
+        logIgnoredError('vectorIdbLoadAbort', tx.error);
+        resolve(map);
+      };
     } catch (err) {
       logIgnoredError('vectorIdbLoad', err);
       resolve(map);
@@ -156,8 +188,14 @@ export async function putVectorsToIdb(
         });
       }
       tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.onerror = () => {
+        logIgnoredError('vectorIdbPutTx', tx.error);
+        resolve();
+      };
+      tx.onabort = () => {
+        logIgnoredError('vectorIdbPutAbort', tx.error);
+        resolve();
+      };
     } catch (err) {
       logIgnoredError('vectorIdbPut', err);
       resolve();
@@ -180,8 +218,14 @@ export async function deleteVectorsFromIdb(noteIds: string[]): Promise<void> {
       const store = tx.objectStore(IDB_STORE);
       for (const id of noteIds) store.delete(id);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
-      tx.onabort = () => resolve();
+      tx.onerror = () => {
+        logIgnoredError('vectorIdbDeleteTx', tx.error);
+        resolve();
+      };
+      tx.onabort = () => {
+        logIgnoredError('vectorIdbDeleteAbort', tx.error);
+        resolve();
+      };
     } catch (err) {
       logIgnoredError('vectorIdbDelete', err);
       resolve();

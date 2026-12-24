@@ -20,7 +20,7 @@ export function cleanTextForEmbedding(raw: string, maxChars = 4200): string {
 
 // 한국어 자연어 질문에서 문장부호를 제거하고 핵심 어근(조사/어미 제거본 포함) 그룹을 추출
 const KO_SUFFIX_RE =
-  /(?:이라서|이라고|이라는|이라도|이라며|인가요|할까요|일까요|였나요|였는지|인지요|에서부터|으로부터|에게서|한테서|에서는|으로는|에게는|한테는|이라도|이지만|이니까|이므로|이라|이란|이나|이며|이고|이야|이지|인가|인지|였지|였나|는데|은데|던데|나요|가요|까요|어요|아요|해요|세요|줘요|해줘|알려줘|찾아줘|정리해줘|비교해줘|요약해줘|에서|에게|한테|으로|부터|까지|처럼|같이|보다|마다|조차|마저|밖에|대로|만큼|은|는|이|가|을|를|의|에|로|와|과|도|만|란|나|며|고|야|지)$/;
+  /(?:이라서|이라고|이라는|이라도|이라며|인가요|할까요|일까요|였나요|였는지|인지요|에서부터|으로부터|에게서|한테서|에서는|으로는|에게는|한테는|이지만|이니까|이므로|이라|이란|이나|이며|이고|이야|이지|인가|인지|였지|였나|는데|은데|던데|나요|가요|까요|어요|아요|해요|세요|줘요|해줘|알려줘|찾아줘|정리해줘|비교해줘|요약해줘|에서|에게|한테|으로|부터|까지|처럼|같이|보다|마다|조차|마저|밖에|대로|만큼|은|는|이|가|을|를|의|에|로|와|과|도|만)$/;
 
 export function extractQueryTermGroups(query: string): string[][] {
   const cleaned = query
@@ -49,7 +49,8 @@ export function extractQueryTermGroups(query: string): string[][] {
     if (seen.has(key)) continue;
     seen.add(key);
 
-    const variants = stem !== word ? [stem, word] : [word];
+    // 원본 단어를 항상 0번에 두고 조사/어미 제거 어근을 보조 변형으로 추가 (이미지→이미 등 오인식 carry-over 방지)
+    const variants = stem !== word ? [word, stem] : [word];
     groups.push(variants);
   }
   return groups;
@@ -270,8 +271,9 @@ export function buildRagBodyExcerpt(rawBody: string, queryTermGroups: string[][]
   if (matchIdx !== -1) {
     const headLen = Math.floor(maxChars * 0.45);
     const windowLen = maxChars - headLen - 15;
-    const start = Math.max(headLen, matchIdx - Math.floor(windowLen * 0.35));
-    const end = Math.min(cleaned.length, start + windowLen);
+    const rawStart = Math.max(headLen, matchIdx - Math.floor(windowLen * 0.35));
+    const end = Math.min(cleaned.length, rawStart + windowLen);
+    const start = Math.max(headLen, end - windowLen);
     return `${cleaned.slice(0, headLen)}\n\n...(중략)...\n\n${cleaned.slice(start, end)}`;
   }
 

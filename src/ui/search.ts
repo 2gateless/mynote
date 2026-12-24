@@ -85,12 +85,13 @@ export function hasExactKeywordToken(keywords: string | undefined | null, varian
  * 메모 제목을 공백·구두점 기준으로 분리했을 때 검색 토큰과 정확히 일치하는 단독 어절이 있는지 판별합니다.
  * 예: titleLower="청도 감 고르는 법", variantLower="감" -> true / titleLower="감기약 복용법" -> false
  */
-export function hasExactTitleWord(titleLower: string, variantLower: string): boolean {
-  if (!titleLower || !variantLower) return false;
+export function hasExactTitleWord(title: string, variantLower: string): boolean {
+  if (!title || !variantLower) return false;
   const target = variantLower.trim().toLowerCase();
   if (!target) return false;
-  return titleLower
-    .split(/[\s,.;:!?()\[\]{}"'“”‘’/·]+/)
+  return title
+    .toLowerCase()
+    .split(/[\s,.;:!?()\[\]{}"'“”‘’/·\-—–_+|&~*#@<>=、「」『』《》【】〈〉]+/)
     .some(word => word === target);
 }
 
@@ -424,6 +425,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
       let lastStreamRenderAt = 0;
       let streamRenderPending = false;
+      let streamRenderTimer: ReturnType<typeof setTimeout> | null = null;
       let latestStreamText = '';
 
       const renderStreamBody = async (markdownText: string) => {
@@ -439,27 +441,37 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         }
       };
 
-      const answerMarkdown = await ai.generateRagAnswerStream(
-        queryText,
-        results,
-        (accumulated) => {
-          if (token !== aiSearchSessionToken || signal.aborted) return;
-          latestStreamText = accumulated;
-          const now = Date.now();
-          if (!streamRenderPending && now - lastStreamRenderAt >= 110) {
-            lastStreamRenderAt = now;
-            renderStreamBody(accumulated).catch(() => {});
-          } else if (!streamRenderPending) {
-            streamRenderPending = true;
-            setTimeout(() => {
-              streamRenderPending = false;
-              lastStreamRenderAt = Date.now();
-              if (latestStreamText) renderStreamBody(latestStreamText).catch(() => {});
-            }, 110);
-          }
-        },
-        signal
-      );
+      let answerMarkdown: string;
+      try {
+        answerMarkdown = await ai.generateRagAnswerStream(
+          queryText,
+          results,
+          (accumulated) => {
+            if (token !== aiSearchSessionToken || signal.aborted) return;
+            latestStreamText = accumulated;
+            const now = Date.now();
+            if (!streamRenderPending && now - lastStreamRenderAt >= 110) {
+              lastStreamRenderAt = now;
+              renderStreamBody(accumulated).catch(() => {});
+            } else if (!streamRenderPending) {
+              streamRenderPending = true;
+              streamRenderTimer = setTimeout(() => {
+                streamRenderTimer = null;
+                streamRenderPending = false;
+                lastStreamRenderAt = Date.now();
+                if (latestStreamText) renderStreamBody(latestStreamText).catch(() => {});
+              }, 110);
+            }
+          },
+          signal
+        );
+      } finally {
+        if (streamRenderTimer) {
+          clearTimeout(streamRenderTimer);
+          streamRenderTimer = null;
+        }
+        streamRenderPending = false;
+      }
       if (token !== aiSearchSessionToken || signal.aborted) return;
 
       const cleanAnswer = answerMarkdown.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
@@ -764,6 +776,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       abortActiveAiSearch();
       resetAiSearchButton();
       isAiSearchActive = false;
+      pendingRagContext = null;
       if (aiRagContainer) {
         aiRagContainer.style.display = 'none';
         aiRagContainer.innerHTML = '';
@@ -792,6 +805,13 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         : searchIdx;
 
       const cleanQueryLower = keyword.trim().toLowerCase();
+      // 조사 제거로 생성된 1글자 어근("종이"→"종", "사과"→"사")이 최상위 단독 일치 가산점(180/160)을 가로채지 않도록 원본 토큰만 별도 기록
+      const originalQueryTokens = new Set(
+        cleanQueryLower
+          .split(/\s+/)
+          .map(t => t.replace(/^[?!.,;:'"“”‘’()\[\]{}]+|[?!.,;:'"“”‘’()\[\]{}]+$/g, ''))
+          .filter(Boolean)
+      );
       let isPartialOrFallback = false;
 
       let matchedScored: { note: NoteIndexItem; rank: number; latestMs: number }[] = [];
@@ -818,22 +838,23 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           for (const group of groups) {
             let groupBest = 0;
             for (const variant of group) {
-              if (hasExactKeywordToken(n.keywords, variant)) groupBest = Math.max(groupBest, 180);
-              else if (hasExactTitleWord(titleLower, variant)) groupBest = Math.max(groupBest, 160);
-              else if (matchesSearchToken(titleLower, variant, true)) groupBest = Math.max(groupBest, 120);
-              else if (matchesSearchToken(titleLower, variant)) groupBest = Math.max(groupBest, 90);
-              else if (matchesSearchToken(metaLower, variant, true)) groupBest = Math.max(groupBest, 60);
-              else if (matchesSearchToken(metaLower, variant)) groupBest = Math.max(groupBest, 45);
+              const isOriginal = originalQueryTokens.has(variant);
+              if (isOriginal && hasExactKeywordToken(n.keywords, variant)) groupBest = Math.max(groupBest, 180);
+              else if (isOriginal && hasExactTitleWord(titleLower, variant)) groupBest = Math.max(groupBest, 160);
+              else if (matchesSearchToken(titleLower, variant, true)) groupBest = Math.max(groupBest, isOriginal ? 120 : 80);
+              else if (matchesSearchToken(titleLower, variant)) groupBest = Math.max(groupBest, isOriginal ? 90 : 55);
+              else if (matchesSearchToken(metaLower, variant, true)) groupBest = Math.max(groupBest, isOriginal ? 60 : 35);
+              else if (matchesSearchToken(metaLower, variant)) groupBest = Math.max(groupBest, isOriginal ? 45 : 25);
               else if (
                 matchesSearchToken(entry.text, variant, true) ||
                 (fullBodyLower && matchesSearchToken(fullBodyLower, variant, true))
               ) {
-                groupBest = Math.max(groupBest, 22);
+                groupBest = Math.max(groupBest, isOriginal ? 22 : 12);
               } else if (
                 matchesSearchToken(entry.text, variant) ||
                 (fullBodyLower && matchesSearchToken(fullBodyLower, variant))
               ) {
-                groupBest = Math.max(groupBest, 10);
+                groupBest = Math.max(groupBest, isOriginal ? 10 : 6);
               }
             }
             rank += groupBest;
@@ -874,13 +895,13 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
       // DOM 과부하 방지: 상위 SEARCH_RENDER_LIMIT(40건)만 우선 시그니처 비교 및 렌더링
       const visibleSlice = results.slice(0, SEARCH_RENDER_LIMIT);
-      const signature = `${scopeCatId || 'ALL'}::${keyword}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}`).join(';;')}`;
+      const signature = `${scopeCatId || 'ALL'}::${keyword}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}|${toMillis(n.updatedAt)}|${getNoteTags(n).join(',')}|${getNoteCategories(n).join(',')}|${n.locked ? 0 : (getCachedPlainBodyLower(n.id)?.length || 0)}`).join(';;')}`;
       if (fromCacheSync && signature === lastRenderedSearchSignature) {
         return;
       }
       lastRenderedSearchSignature = signature;
       lastKeywordResults = results;
-      lastKeywordTerms = highlightTerms;
+      lastKeywordTerms = Array.from(new Set([...Array.from(originalQueryTokens), ...highlightTerms]));
       lastKeywordRawQuery = keyword;
       lastKeywordIsChoseong = isChoseongQuery;
       lastKeywordShownCount = visibleSlice.length;
@@ -1037,6 +1058,8 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         resetAiSearchButton();
         lastSearchedQuery = '';
         isAiSearchActive = false;
+        pendingRagContext = null;
+        lastKeywordResults = [];
         lastRenderedSearchSignature = '';
         if (aiRagContainer) {
           aiRagContainer.style.display = 'none';
@@ -1492,6 +1515,17 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       return null;
     },
     syncSearchResultOnNoteUpdated: (noteId, updated, detailFrom) => {
+      if (pendingRagContext) {
+        const hit = pendingRagContext.results.find(r => r?.note?.id === noteId);
+        if (hit) {
+          if (updated.locked !== undefined) {
+            hit.note.locked = !!updated.locked;
+            if (updated.locked) hit.note.body = '';
+          }
+          if (updated.title !== undefined) hit.note.title = updated.title;
+          if (typeof updated.body === 'string' && !hit.note.locked) hit.note.body = updated.body;
+        }
+      }
       if (detailFrom !== 'search' || !searchResults) return;
       if (!isAiSearchActive && lastSearchedQuery) {
         doSearch(lastSearchedQuery, true);
@@ -1504,8 +1538,15 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         const effectiveTitle = updated.title !== undefined ? updated.title : cachedNote?.title;
         const titleEl = card.querySelector('.search-result-title');
         if (titleEl && (effectiveTitle !== undefined || updated.locked !== undefined)) {
-          const badge = titleEl.querySelector('.ai-sim-badge')?.outerHTML || '';
-          const titleText = effectiveTitle !== undefined ? effectiveTitle : (titleEl.textContent || '제목 없음');
+          const badgeEl = titleEl.querySelector('.ai-sim-badge');
+          const badge = badgeEl?.outerHTML || '';
+          const fallbackRaw = Array.from(titleEl.childNodes)
+            .filter(node => node !== badgeEl)
+            .map(node => node.textContent || '')
+            .join('')
+            .replace(/^\s*🔒\s*/, '')
+            .trim();
+          const titleText = effectiveTitle !== undefined ? effectiveTitle : (fallbackRaw || '제목 없음');
           titleEl.innerHTML = `${effectiveLocked ? '🔒 ' : ''}${escHtml(titleText || '제목 없음')}${badge}`;
         }
         const bodyEl = card.querySelector('.search-result-body');
@@ -1522,6 +1563,21 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
     },
     syncSearchResultOnNoteDeleted: (noteId, detailFrom) => {
+      if (pendingRagContext) {
+        pendingRagContext.results = pendingRagContext.results.filter(r => r?.note?.id !== noteId);
+        const unlockedCount = Math.min(4, pendingRagContext.results.filter(r => !r?.note?.locked).length);
+        const triggerBtn = aiRagContainer?.querySelector('#btn-run-rag-answer');
+        if (triggerBtn) {
+          triggerBtn.innerHTML = `<span>✨</span><span>AI 종합 답변 보기${unlockedCount > 0 ? ` (${unlockedCount}건)` : ''}</span>`;
+        }
+        if (pendingRagContext.results.length === 0) {
+          pendingRagContext = null;
+          if (aiRagContainer) {
+            aiRagContainer.style.display = 'none';
+            aiRagContainer.innerHTML = '';
+          }
+        }
+      }
       if (!searchResults) return;
       if (!isAiSearchActive && lastSearchedQuery && detailFrom === 'search') {
         doSearch(lastSearchedQuery, true);

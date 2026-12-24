@@ -4,6 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="referrer" content="strict-origin-when-cross-origin">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://apis.google.com https://*.firebaseapp.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; media-src 'self' data: blob: https:; frame-src 'self' https:; connect-src 'self' https: wss:; object-src 'none'; base-uri 'self'; form-action 'self';">
 <title>MyNote</title>
 <link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
 <link rel="dns-prefetch" href="https://generativelanguage.googleapis.com">
@@ -14,7 +15,6 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="MyNote">
-<meta name="browsermode" content="application">
   <style>
     /* 외부 CSS/JS 다운로드 전 미스타일 화면(로그인·접근거부·비활성 서브화면·모달) 찰나 노출(FOUC) 원천 차단 */
     html, body { background: #F7F4EB; color: #1C1C1E; margin: 0; padding: 0; }
@@ -178,7 +178,7 @@
       <span aria-hidden="true">✏️</span>
       <span>새 메모</span>
     </button>
-    <div class="app-footer">2026 Winter, Antigravity, JHS v2.4</div>
+    <div class="app-footer">2026 Winter, Antigravity, JHS v2.5</div>
     <script>
       /* JS 모듈(Firebase SDK 등) 다운로드 전 첫 페인트(0ms)에 총 메모 개수·카테고리 개수·유저바를 즉시 렌더링 */
       (function() {
@@ -211,16 +211,23 @@
             if (nameEl) nameEl.textContent = user.displayName || user.email || '';
             var av = document.getElementById('user-bar-avatar');
             if (av) {
-              if (user.photoURL) {
+              var safePhoto = (typeof user.photoURL === 'string' && /^https:\/\//i.test(user.photoURL)) ? user.photoURL : '';
+              var initial = (user.displayName || user.email || 'U')[0].toUpperCase();
+              if (safePhoto) {
                 av.className = 'user-bar-avatar';
                 var img = document.createElement('img');
-                img.src = user.photoURL;
-                img.setAttribute('data-photo-url', user.photoURL);
+                img.referrerPolicy = 'no-referrer';
+                img.src = safePhoto;
+                img.setAttribute('data-photo-url', safePhoto);
                 img.alt = '';
+                img.onerror = function() {
+                  av.textContent = initial;
+                  av.className = 'user-bar-avatar-default';
+                };
                 av.appendChild(img);
               } else {
                 av.className = 'user-bar-avatar-default';
-                av.textContent = (user.displayName || 'U')[0].toUpperCase();
+                av.textContent = initial;
               }
             }
           }
@@ -272,7 +279,7 @@
     </div>
     <div class="form-group">
       <label class="form-label" for="note-title">제목</label>
-      <input class="form-input" id="note-title" placeholder="메모 제목" maxlength="60">
+      <input class="form-input" id="note-title" placeholder="메모 제목" maxlength="200">
     </div>
     <div class="form-group">
       <label class="form-label" for="cat-multiselect-trigger">카테고리 (폴더 · 복수 선택 가능)</label>

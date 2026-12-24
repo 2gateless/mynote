@@ -109,7 +109,7 @@ function getDb(): Promise<IDBDatabase | null> {
 /**
  * IndexedDB에 메모 인덱스 목록 영구 저장 (비동기)
  */
-export async function saveNotesToLocalDb(notes: NoteIndexItem[]): Promise<void> {
+export async function saveNotesToLocalDb(notes: NoteIndexItem[], uid?: string): Promise<void> {
   if (!Array.isArray(notes)) return;
   const db = await getDb();
   if (!db) return;
@@ -118,7 +118,7 @@ export async function saveNotesToLocalDb(notes: NoteIndexItem[]): Promise<void> 
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
-      store.put(notes, CACHE_KEY);
+      store.put(uid ? { uid, notes } : notes, CACHE_KEY);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
       tx.onabort = () => resolve();
@@ -131,7 +131,7 @@ export async function saveNotesToLocalDb(notes: NoteIndexItem[]): Promise<void> 
 /**
  * IndexedDB에서 캐시된 메모 인덱스 목록 읽기 (비동기)
  */
-export async function loadNotesFromLocalDb(): Promise<NoteIndexItem[] | null> {
+export async function loadNotesFromLocalDb(expectedUid?: string): Promise<NoteIndexItem[] | null> {
   const db = await getDb();
   if (!db) return null;
 
@@ -144,11 +144,18 @@ export async function loadNotesFromLocalDb(): Promise<NoteIndexItem[] | null> {
         const res = req.result;
         if (Array.isArray(res) && res.length > 0) {
           resolve(res);
+        } else if (res && typeof res === 'object' && Array.isArray(res.notes) && res.notes.length > 0) {
+          if (expectedUid && res.uid && res.uid !== expectedUid) {
+            resolve(null);
+          } else {
+            resolve(res.notes);
+          }
         } else {
           resolve(null);
         }
       };
       req.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     } catch {
       resolve(null);
     }
@@ -169,6 +176,7 @@ export function getCachedBodyRecord(noteId: string): LocalNoteBodyRecord | undef
   return memoryBodyMap.get(noteId);
 }
 
+let hydratePromise: { uid: string; epoch: number; promise: Promise<boolean> } | null = null;
 /**
  * IndexedDB에 저장된 전체 본문 검색 캐시를 메모리 맵으로 1회 복원합니다.
  */
@@ -179,37 +187,46 @@ export async function hydrateNoteBodiesFromLocalDb(uid: string): Promise<boolean
     return memoryBodyMap.size > 0;
   }
   const epoch = bodyCacheEpoch;
-  const db = await getDb();
-  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return false;
+  if (hydratePromise && hydratePromise.uid === uid && hydratePromise.epoch === epoch) {
+    return hydratePromise.promise;
+  }
+  const p = (async () => {
+    const db = await getDb();
+    if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return false;
 
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(BODY_STORE_NAME, 'readonly');
-      const store = tx.objectStore(BODY_STORE_NAME);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        if (epoch !== bodyCacheEpoch) {
-          resolve(false);
-          return;
-        }
-        const rows = (req.result || []) as LocalNoteBodyRecord[];
-        let loadedAny = false;
-        for (const r of rows) {
-          if (r && r.id && r.uid === uid && typeof r.plainLower === 'string') {
-            memoryBodyMap.set(r.id, r);
-            loadedAny = true;
+    return new Promise<boolean>((resolve) => {
+      try {
+        const tx = db.transaction(BODY_STORE_NAME, 'readonly');
+        const store = tx.objectStore(BODY_STORE_NAME);
+        const req = store.getAll();
+        req.onsuccess = () => {
+          if (epoch !== bodyCacheEpoch) {
+            resolve(false);
+            return;
           }
-        }
-        isMemoryBodyHydrated = true;
-        if (loadedAny) scheduleBodyMemoryEviction();
-        resolve(loadedAny);
-      };
-      req.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
-    } catch {
-      resolve(false);
-    }
+          const rows = (req.result || []) as LocalNoteBodyRecord[];
+          let loadedAny = false;
+          for (const r of rows) {
+            if (r && r.id && r.uid === uid && typeof r.plainLower === 'string') {
+              memoryBodyMap.set(r.id, r);
+              loadedAny = true;
+            }
+          }
+          isMemoryBodyHydrated = true;
+          if (loadedAny) scheduleBodyMemoryEviction();
+          resolve(loadedAny);
+        };
+        req.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  })().finally(() => {
+    if (hydratePromise?.promise === p) hydratePromise = null;
   });
+  hydratePromise = { uid, epoch, promise: p };
+  return p;
 }
 
 /**
@@ -247,8 +264,9 @@ export async function upsertNoteBodiesToLocalDb(
     }
   }
 
+  const epoch = bodyCacheEpoch;
   const db = await getDb();
-  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return;
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return;
 
   return new Promise((resolve) => {
     try {
@@ -268,8 +286,9 @@ export async function upsertNoteBodiesToLocalDb(
 export async function removeNoteBodiesFromLocalDb(noteIds: string[]): Promise<void> {
   if (noteIds.length === 0) return;
   for (const id of noteIds) memoryBodyMap.delete(id);
+  const epoch = bodyCacheEpoch;
   const db = await getDb();
-  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME)) return;
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return;
 
   return new Promise((resolve) => {
     try {
@@ -293,7 +312,7 @@ export async function pruneOrphanNoteBodies(
   uid: string,
   validUnlockedIds: Set<string>
 ): Promise<number> {
-  if (!uid || validUnlockedIds.size === 0) return 0;
+  if (!uid) return 0;
 
   for (const [cachedId, rec] of Array.from(memoryBodyMap.entries())) {
     if (rec.uid === uid && !validUnlockedIds.has(cachedId)) {

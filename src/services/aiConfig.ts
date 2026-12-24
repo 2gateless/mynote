@@ -18,9 +18,12 @@ function bytesToHex(bytes: Uint8Array): string {
 
 function hexToBytes(hex: string): Uint8Array {
   const clean = hex.trim();
-  const out = new Uint8Array(Math.floor(clean.length / 2));
+  if (!clean || clean.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(clean)) {
+    throw new Error('암호화 메타데이터(hex) 형식이 올바르지 않습니다.');
+  }
+  const out = new Uint8Array(clean.length / 2);
   for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16) || 0;
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
   }
   return out;
 }
@@ -116,6 +119,24 @@ export async function decryptAiConfigWithPin(
   };
 }
 
+export function isEnvGeminiApiKey(): boolean {
+  try {
+    const envKey = (import.meta as any).env?.VITE_GEMINI_API_KEY;
+    return Boolean(envKey && typeof envKey === 'string' && envKey.trim());
+  } catch {
+    return false;
+  }
+}
+
+export function isEnvAiProxyUrl(): boolean {
+  try {
+    const envProxy = (import.meta as any).env?.VITE_AI_PROXY_URL;
+    return Boolean(envProxy && typeof envProxy === 'string' && envProxy.trim());
+  } catch {
+    return false;
+  }
+}
+
 export function getGeminiApiKey(): string {
   try {
     const envKey = (import.meta as any).env?.VITE_GEMINI_API_KEY;
@@ -179,41 +200,28 @@ export async function saveAiConfig(
   const shouldSync = Boolean(syncToCloud && (cleanKey || cleanProxy));
   let syncedCloudEncrypted = false;
 
-  if (appState.currentUser) {
+  if (shouldSync && appState.currentUser) {
     const uid = appState.currentUser.uid;
     try {
-      if (shouldSync) {
-        if (!pinForEncryption) {
-          throw new Error('클라우드 암호화 동기화를 위해 4자리 PIN 확인이 필요합니다.');
-        }
-        const encryptedPayload = await encryptAiConfigWithPin(
-          { geminiApiKey: cleanKey, aiProxyUrl: cleanProxy },
-          pinForEncryption,
-          uid
-        );
-        // 보안: 암호화된 페이로드만 저장하고 구버전 평문 API 키 필드는 완전히 삭제(null 처리)
-        await setDoc(
-          doc(db, 'user_meta', uid),
-          {
-            encryptedAiConfig: encryptedPayload,
-            geminiApiKey: null,
-            aiProxyUrl: null
-          },
-          { merge: true }
-        );
-        syncedCloudEncrypted = true;
-      } else {
-        // 클라우드 동기화를 끈 경우 암호화 페이로드 및 평문 API 키 필드를 모두 파기
-        await setDoc(
-          doc(db, 'user_meta', uid),
-          {
-            encryptedAiConfig: null,
-            geminiApiKey: null,
-            aiProxyUrl: null
-          },
-          { merge: true }
-        );
+      if (!pinForEncryption) {
+        throw new Error('클라우드 암호화 동기화를 위해 4자리 PIN 확인이 필요합니다.');
       }
+      const encryptedPayload = await encryptAiConfigWithPin(
+        { geminiApiKey: cleanKey, aiProxyUrl: cleanProxy },
+        pinForEncryption,
+        uid
+      );
+      // 보안: 암호화된 페이로드만 저장하고 구버전 평문 API 키 필드는 완전히 삭제(null 처리)
+      await setDoc(
+        doc(db, 'user_meta', uid),
+        {
+          encryptedAiConfig: encryptedPayload,
+          geminiApiKey: null,
+          aiProxyUrl: null
+        },
+        { merge: true }
+      );
+      syncedCloudEncrypted = true;
     } catch (e) {
       console.warn('Firestore AI 설정 암호화 동기화 오류:', e);
       throw e;
@@ -239,6 +247,22 @@ export async function saveAiConfig(
   } catch (e) {
     console.warn('로컬 스토리지 AI 설정 저장 오류:', e);
   }
+
+  // 클라우드 동기화를 끈 경우에는 로컬 저장 완료 후 원격 파기 시도 (오프라인에서도 로컬 저장/초기화 동작 보장)
+  if (!shouldSync && appState.currentUser) {
+    const uid = appState.currentUser.uid;
+    setDoc(
+      doc(db, 'user_meta', uid),
+      {
+        encryptedAiConfig: null,
+        geminiApiKey: null,
+        aiProxyUrl: null
+      },
+      { merge: true }
+    ).catch(e => {
+      console.warn('Firestore AI 설정 원격 파기 오류:', e);
+    });
+  }
 }
 
 export async function syncAiConfigFromUserMeta(
@@ -250,8 +274,20 @@ export async function syncAiConfigFromUserMeta(
   try {
     const snap = await getDoc(doc(db, 'user_meta', uid));
     if (!snap.exists()) return false;
-    const data = snap.data();
+    return await applyAiConfigFromMeta(snap.data(), uid, pinProvider);
+  } catch (e) {
+    console.warn('AI 설정 복원 실패:', e);
+    return false;
+  }
+}
 
+export async function applyAiConfigFromMeta(
+  data: Record<string, any> | null | undefined,
+  uid: string,
+  pinProvider?: () => Promise<string | null>
+): Promise<boolean> {
+  if (!data) return false;
+  try {
     // 1) AES-GCM 암호화 설정이 존재하는 경우
     if (data.encryptedAiConfig && typeof data.encryptedAiConfig.cipherText === 'string') {
       try {
@@ -272,6 +308,14 @@ export async function syncAiConfigFromUserMeta(
       return Boolean(decrypted.geminiApiKey || decrypted.aiProxyUrl);
     }
 
+    // 타 기기에서 클라우드 동기화를 해제(null)한 경우 로컬 동기화 플래그 정리
+    if (data.encryptedAiConfig === null) {
+      try {
+        localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
+        localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
+      } catch {}
+    }
+
     // 2) 레거시 평문 설정 호환 복원 (복원 후 다음 저장 시 AES-GCM 암호화로 전환)
     let restoredLegacy = false;
     if (typeof data.geminiApiKey === 'string' && data.geminiApiKey.trim()) {
@@ -286,8 +330,11 @@ export async function syncAiConfigFromUserMeta(
       localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
     }
     return restoredLegacy;
-  } catch (e) {
-    console.warn('AI 설정 복원 실패:', e);
+  } catch (e: any) {
+    console.warn('AI 설정 복호화/복원 실패:', e);
+    if (e?.name === 'OperationError') {
+      throw new Error('클라우드에 저장된 AI 설정을 현재 PIN으로 복호화할 수 없어요. ⚙️ AI 설정에서 API 키를 다시 등록해 주세요.');
+    }
     return false;
   }
 }

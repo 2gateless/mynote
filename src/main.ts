@@ -1,6 +1,12 @@
 import { appState, SearchIndexEntry } from './state';
 import { initAuthListener, loginWithGoogle, logout } from './services/auth';
 import {
+  STORAGE_KEY_API,
+  STORAGE_KEY_PROXY,
+  STORAGE_KEY_CLOUD_SYNC_ENABLED,
+  STORAGE_KEY_HAS_CLOUD_ENC_CFG,
+} from './services/aiConfig';
+import {
   CATEGORIES,
   getNoteCategories,
   getNoteTags,
@@ -208,18 +214,21 @@ function getSearchIndex(): SearchIndexEntry[] {
   return appState.searchIndex;
 }
 
-let bodyHydrateInFlight = false;
+let bodySyncInFlight = false;
 function warmFullBodySearchCache() {
   const uid = appState.currentUser?.uid;
-  if (!uid || bodyHydrateInFlight) return;
-  bodyHydrateInFlight = true;
+  if (!uid) return;
   hydrateNoteBodiesFromLocalDb(uid)
     .then(hydrated => {
       if (hydrated) {
         const qSync = searchApi?.shouldSyncSearchOnCacheUpdate();
         if (qSync) searchApi.doSearch(qSync, true);
       }
-      return syncMissingNoteBodiesForSearch();
+      if (bodySyncInFlight) return false;
+      bodySyncInFlight = true;
+      return syncMissingNoteBodiesForSearch().finally(() => {
+        bodySyncInFlight = false;
+      });
     })
     .then(updated => {
       if (updated) {
@@ -227,10 +236,7 @@ function warmFullBodySearchCache() {
         if (qSync) searchApi.doSearch(qSync, true);
       }
     })
-    .catch(() => {})
-    .finally(() => {
-      bodyHydrateInFlight = false;
-    });
+    .catch(() => {});
 }
 
 function invalidateDerivedNoteCaches() {
@@ -430,16 +436,20 @@ function loadAllCounts() {
       applyPinDataFromUserMeta(appState.currentUser.uid, rawMeta);
       try {
         if (rawMeta.encryptedAiConfig && typeof rawMeta.encryptedAiConfig.cipherText === 'string') {
-          localStorage.setItem('mynote_has_cloud_encrypted_ai_cfg', '1');
-          localStorage.setItem('mynote_ai_cloud_sync_enabled', '1');
+          localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
+          localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
         } else {
-          if (typeof rawMeta.geminiApiKey === 'string' && rawMeta.geminiApiKey.trim() && !localStorage.getItem('mynote_gemini_api_key')) {
-            localStorage.setItem('mynote_gemini_api_key', rawMeta.geminiApiKey.trim());
-            localStorage.setItem('mynote_ai_cloud_sync_enabled', '1');
+          if (rawMeta.encryptedAiConfig === null) {
+            localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
+            localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
           }
-          if (typeof rawMeta.aiProxyUrl === 'string' && rawMeta.aiProxyUrl.trim() && !localStorage.getItem('mynote_ai_proxy_url')) {
-            localStorage.setItem('mynote_ai_proxy_url', rawMeta.aiProxyUrl.trim());
-            localStorage.setItem('mynote_ai_cloud_sync_enabled', '1');
+          if (typeof rawMeta.geminiApiKey === 'string' && rawMeta.geminiApiKey.trim() && !localStorage.getItem(STORAGE_KEY_API)) {
+            localStorage.setItem(STORAGE_KEY_API, rawMeta.geminiApiKey.trim());
+            localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
+          }
+          if (typeof rawMeta.aiProxyUrl === 'string' && rawMeta.aiProxyUrl.trim() && !localStorage.getItem(STORAGE_KEY_PROXY)) {
+            localStorage.setItem(STORAGE_KEY_PROXY, rawMeta.aiProxyUrl.trim());
+            localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
           }
         }
       } catch {}
@@ -472,6 +482,14 @@ function loadAllCounts() {
 }
 
 function clearAuthCache() {
+  if (bgAllNotesTimer) {
+    clearTimeout(bgAllNotesTimer);
+    bgAllNotesTimer = null;
+  }
+  if (bgHibernateTimer) {
+    clearTimeout(bgHibernateTimer);
+    bgHibernateTimer = null;
+  }
   if (persistCacheTimer) {
     clearTimeout(persistCacheTimer);
     persistCacheTimer = null;
@@ -483,10 +501,11 @@ function clearAuthCache() {
     localStorage.removeItem('mynote_user_cache');
     localStorage.removeItem('mynote_counts_cache');
     localStorage.removeItem('mynote_search_cache');
-    localStorage.removeItem('mynote_gemini_api_key');
-    localStorage.removeItem('mynote_ai_proxy_url');
-    localStorage.removeItem('mynote_ai_cloud_sync_enabled');
-    localStorage.removeItem('mynote_has_cloud_encrypted_ai_cfg');
+    localStorage.removeItem('mynote_recent_searches_v1');
+    localStorage.removeItem(STORAGE_KEY_API);
+    localStorage.removeItem(STORAGE_KEY_PROXY);
+    localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
+    localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
     localStorage.removeItem('mynote_pending_delete_v1');
     sessionStorage.removeItem('mynote_query_embed_cache_v1');
     localStorage.removeItem(NOTE_DRAFT_KEY);
@@ -1171,8 +1190,13 @@ if (btnLogin) {
 
 const handleSignOut = async () => {
   await listDetailApi.flushPendingDeleteImmediate().catch(() => {});
+  stopAllSubscriptions();
   clearAuthCache();
-  logout();
+  try {
+    await logout();
+  } catch (e: any) {
+    showToast('로그아웃 실패: ' + (e?.message || '오류'));
+  }
 };
 const btnLogout = $('btn-logout');
 if (btnLogout) btnLogout.onclick = handleSignOut;

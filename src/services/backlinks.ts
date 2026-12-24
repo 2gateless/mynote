@@ -174,24 +174,37 @@ export function getOutboundLinksForBody(
   if (refs.length === 0) return [];
 
   const out: OutboundLinkEntry[] = [];
+  const byId = new Map<string, NoteIndexItem>();
+  const byNormTitle = new Map<string, NoteIndexItem>();
+  for (let i = 0; i < allNotes.length; i++) {
+    const n = allNotes[i];
+    if (!n?.id) continue;
+    byId.set(n.id, n);
+    const nk = normalizeWikiLinkKey(n.title || '');
+    if (nk && !byNormTitle.has(nk)) byNormTitle.set(nk, n);
+  }
   for (const ref of refs) {
     let resolved: NoteIndexItem | null = null;
     if (ref.targetId) {
-      resolved = allNotes.find(n => n?.id === ref.targetId) || null;
+      resolved = byId.get(ref.targetId) || null;
     }
     if (!resolved && notesByTitle) {
       resolved = notesByTitle.get(ref.label) || notesByTitle.get(ref.normKey) || null;
     }
+    if (!resolved && ref.rawInner) {
+      const rawNorm = normalizeWikiLinkKey(ref.rawInner);
+      resolved = notesByTitle?.get(ref.rawInner) || byNormTitle.get(rawNorm) || null;
+    }
     if (!resolved) {
-      resolved = allNotes.find(n => normalizeWikiLinkKey(n.title || '') === ref.normKey) || null;
+      resolved = byNormTitle.get(ref.normKey) || null;
     }
     if (resolved && currentNoteId && resolved.id === currentNoteId) {
       continue;
     }
     out.push({
-      label: ref.label,
+      label: resolved && ref.rawInner && !ref.targetId ? ref.rawInner : ref.label,
       normKey: ref.normKey,
-      targetId: ref.targetId,
+      targetId: resolved?.id || ref.targetId,
       resolvedNote: resolved,
     });
   }

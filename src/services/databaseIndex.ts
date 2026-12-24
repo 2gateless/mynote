@@ -206,14 +206,14 @@ export function toIndexItem(id: string, data: NoteLikeRecord, shardCategory?: st
   const rawCategory = typeof data.category === 'string' ? data.category : '';
   const primaryCat = shardCategory || rawCategory || cats[0] || '';
   const effectiveCats = cats.length > 0 ? cats : (primaryCat ? [primaryCat] : []);
-  const tags = getNoteTags({ ...data, category: primaryCat, categories: effectiveCats });
+  const tags = getNoteTags(data);
   const isLocked = !!data.locked;
   const links = isLocked
     ? []
     : typeof data.body === 'string'
-      ? extractWikiLinks(data.body)
+      ? buildSafeNoteLinks(data.body, false)
       : Array.isArray(data.links)
-        ? (data.links as string[])
+        ? (data.links as string[]).slice(0, 500)
         : [];
 
   return {

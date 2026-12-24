@@ -22,12 +22,16 @@ export const ALLOWED_EMAILS = (
 let isHandlingDeniedSignOut = false;
 let signedOutCallback: (() => void) | null = null;
 
-export function initAuthListener(onAuthSuccess: (user: User) => void, onAuthFailed: (email?: string) => void, onSignedOut: () => void) {
+export function initAuthListener(
+  onAuthSuccess: (user: User) => void,
+  onAuthFailed: (email?: string) => void,
+  onSignedOut: () => void
+): () => void {
   signedOutCallback = onSignedOut;
-  onAuthStateChanged(auth, user => {
+  return onAuthStateChanged(auth, user => {
     if (user) {
       const normalizedEmail = (user.email || '').trim().toLowerCase();
-      if (normalizedEmail && ALLOWED_EMAILS.includes(normalizedEmail)) {
+      if (normalizedEmail && user.emailVerified !== false && ALLOWED_EMAILS.includes(normalizedEmail)) {
         isHandlingDeniedSignOut = false;
         appState.currentUser = user;
         onAuthSuccess(user);
@@ -37,7 +41,10 @@ export function initAuthListener(onAuthSuccess: (user: User) => void, onAuthFail
         isHandlingDeniedSignOut = true;
         onAuthFailed(deniedEmail);
         // 권한 없는 계정은 즉시 세션 토큰을 파기하되, 방금 띄운 접근 거부 화면은 유지
-        signOut(auth).catch(console.error);
+        signOut(auth).catch(err => {
+          isHandlingDeniedSignOut = false;
+          console.error(err);
+        });
       }
     } else {
       appState.currentUser = null;
