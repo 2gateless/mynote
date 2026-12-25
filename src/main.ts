@@ -134,7 +134,7 @@ function getChatbot(): Promise<ChatbotModalApi> {
             listDetailApi.clearDetailHistory();
             await listDetailApi.openNoteById(noteId, 'chatbot', false);
           },
-          openAddModal: (catId, prefillTitle) => noteModalApi.openAddModal(catId, prefillTitle),
+          openAddModal: (catId, prefillTitle, prefillBody) => noteModalApi.openAddModal(catId, prefillTitle, prefillBody),
         });
         chatbotApiRef = api;
         return api;
@@ -204,9 +204,28 @@ function getSearchIndex(): SearchIndexEntry[] {
     // 200자 이후 전체 본문은 검색 시점에 getCachedPlainBodyLower(id)로 참조만 수행해 본문 2중 복제를 차단합니다.
     appState.searchIndex = notes.map(n => {
       const snipLower = n.locked ? '' : stripMarkupForSearch(n.snippet || '').toLowerCase();
+      const titleLower = (n.title || '').toLowerCase();
+      const metaLower = `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
+      const keywordTokenSet = new Set<string>();
+      if (n.keywords) {
+        for (const rawTok of n.keywords.split(',')) {
+          const tok = rawTok.trim().toLowerCase();
+          if (tok) keywordTokenSet.add(tok);
+        }
+      }
+      const titleWordSet = new Set<string>();
+      if (titleLower) {
+        for (const w of titleLower.split(/[\s,.;:!?()\[\]{}"'“”‘’/·]+/)) {
+          if (w) titleWordSet.add(w);
+        }
+      }
       return {
         note: n,
-        text: `${n.title || ''}\n${snipLower}\n${n.keywords || ''}\n${getNoteTags(n).join(' ')}`.toLowerCase()
+        text: `${titleLower}\n${snipLower}\n${metaLower}`,
+        titleLower,
+        metaLower,
+        keywordTokenSet,
+        titleWordSet,
       };
     });
     isSearchIndexDirty = false;

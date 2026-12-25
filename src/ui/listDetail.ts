@@ -105,7 +105,13 @@ interface PersistedPendingDelete {
 export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   const koCollator = new Intl.Collator('ko');
   const LIST_SORT_STORAGE_KEY = 'mynote_list_sort';
-  let listSortMode: 'date' | 'title' = (localStorage.getItem(LIST_SORT_STORAGE_KEY) === 'title' ? 'title' : 'date');
+  const savedListSort = localStorage.getItem(LIST_SORT_STORAGE_KEY);
+  let listSortMode: 'date' | 'updated' | 'title' =
+    savedListSort === 'title' ? 'title' : savedListSort === 'updated' ? 'updated' : 'date';
+
+  const LIST_RENDER_CHUNK = 80;
+  let renderedListEntries: Array<{ note: NoteIndexItem; tags: string[]; blCount: number }> = [];
+  let renderedListShownCount = 0;
 
   let listUnsubscribe: (() => void) | null = null;
   let listCatId: string | null = null;
@@ -208,9 +214,17 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   function syncSortButtonUI() {
     const btn = $('btn-sort-list');
     if (!btn) return;
-    btn.textContent = listSortMode === 'title' ? '가나다순' : '최신순';
-    btn.classList.toggle('active', listSortMode === 'title');
-    btn.title = listSortMode === 'title' ? '현재 가나다순 (클릭 시 최신순으로 전환)' : '현재 최신순 (클릭 시 가나다순으로 전환)';
+    if (listSortMode === 'title') {
+      btn.textContent = '가나다순';
+      btn.title = '현재 가나다순 (클릭 시 최신순으로 전환)';
+    } else if (listSortMode === 'updated') {
+      btn.textContent = '수정일순';
+      btn.title = '현재 최근 수정일순 (클릭 시 가나다순으로 전환)';
+    } else {
+      btn.textContent = '최신순';
+      btn.title = '현재 작성일 최신순 (클릭 시 최근 수정일순으로 전환)';
+    }
+    btn.classList.toggle('active', listSortMode !== 'date');
   }
 
   function syncPinButtonUI(isPinned: boolean) {
@@ -241,6 +255,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (listUnsubscribe) { listUnsubscribe(); listUnsubscribe = null; }
     listCatId = null;
     listNotesCache = [];
+    renderedListEntries = [];
+    renderedListShownCount = 0;
     lastRenderedListSignature = '';
     isPointerDownOnList = false;
     pendingListRender = false;
@@ -287,35 +303,94 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (listSortMode === 'title') {
         const cmp = koCollator.compare((a.title || '').trim(), (b.title || '').trim());
         if (cmp !== 0) return cmp;
+      } else if (listSortMode === 'updated') {
+        const bMod = Math.max(toMillis(b.updatedAt), toMillis(b.createdAt));
+        const aMod = Math.max(toMillis(a.updatedAt), toMillis(a.createdAt));
+        if (bMod !== aMod) return bMod - aMod;
       }
       return toMillis(b.createdAt) - toMillis(a.createdAt);
     });
 
     const allForBacklinks = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
+    const hasAllForBacklinks = allForBacklinks.length > 0;
     const ordered = [...pinned, ...unpinned];
-    const sig = `${appState.currentCat || ''}::${appState.currentTag || ''}::${listSortMode}::${ordered
-      .map(n => `${n.id}|${n.title || ''}|${n.pinned ? 1 : 0}|${n.locked ? 1 : 0}|${getNoteTags(n).join(',')}|${toMillis(n.createdAt)}|${allForBacklinks.length > 0 ? getBacklinkCountForNote(n, allForBacklinks) : 0}`)
+    // 태그·백링크 개수를 1회만 계산하여 시그니처 비교와 HTML 렌더링에 재사용 (2중 계산 제거)
+    const entries = ordered.map(note => ({
+      note,
+      tags: getNoteTags(note),
+      blCount: hasAllForBacklinks ? getBacklinkCountForNote(note, allForBacklinks) : 0,
+    }));
+
+    const sig = `${appState.currentCat || ''}::${appState.currentTag || ''}::${listSortMode}::${entries
+      .map(({ note: n, tags, blCount }) => `${n.id}|${n.title || ''}|${n.pinned ? 1 : 0}|${n.locked ? 1 : 0}|${tags.join(',')}|${toMillis(n.createdAt)}|${toMillis(n.updatedAt)}|${blCount}`)
       .join(';;')}`;
     if (!force && sig === lastRenderedListSignature && content.querySelector('.note-list-item')) {
       return;
     }
     lastRenderedListSignature = sig;
+    renderedListEntries = entries;
 
-    content.innerHTML = ordered.map(note => {
-      const blCount = allForBacklinks.length > 0 ? getBacklinkCountForNote(note, allForBacklinks) : 0;
+    const renderEntryHtml = ({ note, tags, blCount }: { note: NoteIndexItem; tags: string[]; blCount: number }) => {
       const blBadgeHtml = blCount > 0
         ? `<span class="note-backlink-badge" title="이 메모를 [[위키 링크]]로 언급한 메모 ${blCount}건">🔗 ${blCount}</span>`
         : '';
+      const dateVal = listSortMode === 'updated' ? (note.updatedAt || note.createdAt) : note.createdAt;
       return `
       <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
         <div class="note-list-bullet" aria-hidden="true"></div>
         <div class="note-list-info">
           <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
-          <div class="note-list-date">${getNoteTags(note).map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(note.createdAt)}</div>
+          <div class="note-list-date">${tags.map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(dateVal)}</div>
         </div>
         ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
       </div>`;
-    }).join('');
+    };
+
+    const initialCount = Math.min(entries.length, Math.max(LIST_RENDER_CHUNK, renderedListShownCount || LIST_RENDER_CHUNK));
+    renderedListShownCount = initialCount;
+    const remaining = entries.length - initialCount;
+    const moreBtnHtml = remaining > 0
+      ? `<button type="button" id="btn-list-more" style="width:100%;margin:8px 0 12px;padding:11px;border-radius:10px;border:1.5px solid var(--border-color);background:var(--white);color:var(--text);font-size:13px;font-weight:600;cursor:pointer">더 보기 (남은 ${remaining}건)</button>`
+      : '';
+
+    content.innerHTML = entries.slice(0, initialCount).map(renderEntryHtml).join('') + moreBtnHtml;
+  }
+
+  function appendMoreListItems() {
+    const content = $('list-content');
+    if (!content || renderedListShownCount >= renderedListEntries.length) return;
+    const nextEnd = Math.min(renderedListEntries.length, renderedListShownCount + LIST_RENDER_CHUNK);
+    const sliceHtml = renderedListEntries
+      .slice(renderedListShownCount, nextEnd)
+      .map(({ note, tags, blCount }) => {
+        const blBadgeHtml = blCount > 0
+          ? `<span class="note-backlink-badge" title="이 메모를 [[위키 링크]]로 언급한 메모 ${blCount}건">🔗 ${blCount}</span>`
+          : '';
+        const dateVal = listSortMode === 'updated' ? (note.updatedAt || note.createdAt) : note.createdAt;
+        return `
+      <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
+        <div class="note-list-bullet" aria-hidden="true"></div>
+        <div class="note-list-info">
+          <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
+          <div class="note-list-date">${tags.map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(dateVal)}</div>
+        </div>
+        ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
+      </div>`;
+      })
+      .join('');
+    renderedListShownCount = nextEnd;
+    const moreBtn = content.querySelector('#btn-list-more') as HTMLButtonElement | null;
+    if (moreBtn) {
+      moreBtn.insertAdjacentHTML('beforebegin', sliceHtml);
+      const remaining = renderedListEntries.length - renderedListShownCount;
+      if (remaining > 0) {
+        moreBtn.textContent = `더 보기 (남은 ${remaining}건)`;
+      } else {
+        moreBtn.remove();
+      }
+    } else {
+      content.insertAdjacentHTML('beforeend', sliceHtml);
+    }
   }
 
   function loadList(catId: string, force = false) {
@@ -958,7 +1033,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
     listContent.addEventListener('click', e => {
       isPointerDownOnList = false;
-      const item = (e.target as HTMLElement).closest('.note-list-item') as HTMLElement | null;
+      const targetEl = e.target as HTMLElement;
+      if (targetEl.closest('#btn-list-more')) {
+        appendMoreListItems();
+        return;
+      }
+      const item = targetEl.closest('.note-list-item') as HTMLElement | null;
       if (item?.dataset.id) {
         item.classList.add('opening');
         openNoteById(item.dataset.id, 'list');
@@ -1551,18 +1631,25 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     };
   }
 
-  // 목록 정렬 전환 버튼 (최신순 ↔ 가나다순)
+  // 목록 정렬 전환 버튼 (작성 최신순 → 최근 수정일순 → 가나다순)
   const btnSortList = $('btn-sort-list');
   if (btnSortList) {
     syncSortButtonUI();
     btnSortList.onclick = () => {
-      listSortMode = listSortMode === 'date' ? 'title' : 'date';
+      listSortMode = listSortMode === 'date' ? 'updated' : listSortMode === 'updated' ? 'title' : 'date';
       try {
         localStorage.setItem(LIST_SORT_STORAGE_KEY, listSortMode);
       } catch {}
+      renderedListShownCount = 0;
       syncSortButtonUI();
       renderList();
-      showToast(listSortMode === 'title' ? '가나다순으로 정렬했어요' : '최신순으로 정렬했어요');
+      const toastMsg =
+        listSortMode === 'title'
+          ? '가나다순으로 정렬했어요'
+          : listSortMode === 'updated'
+            ? '최근 수정일순으로 정렬했어요'
+            : '작성 최신순으로 정렬했어요';
+      showToast(toastMsg);
     };
   }
 

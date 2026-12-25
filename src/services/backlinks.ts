@@ -26,6 +26,31 @@ export interface UnlinkedMentionEntry {
 
 let cachedSourceNotesRef: NoteIndexItem[] | null = null;
 let cachedInboundMap: Map<string, NoteIndexItem[]> | null = null;
+let cachedLookupNotesRef: NoteIndexItem[] | null = null;
+let cachedByIdMap: Map<string, NoteIndexItem> | null = null;
+let cachedByNormTitleMap: Map<string, NoteIndexItem> | null = null;
+
+function ensureOutboundLookupMaps(allNotes: NoteIndexItem[]): {
+  byId: Map<string, NoteIndexItem>;
+  byNormTitle: Map<string, NoteIndexItem>;
+} {
+  if (cachedByIdMap && cachedByNormTitleMap && cachedLookupNotesRef === allNotes) {
+    return { byId: cachedByIdMap, byNormTitle: cachedByNormTitleMap };
+  }
+  const byId = new Map<string, NoteIndexItem>();
+  const byNormTitle = new Map<string, NoteIndexItem>();
+  for (let i = 0; i < allNotes.length; i++) {
+    const n = allNotes[i];
+    if (!n?.id) continue;
+    byId.set(n.id, n);
+    const nk = normalizeWikiLinkKey(n.title || '');
+    if (nk && !byNormTitle.has(nk)) byNormTitle.set(nk, n);
+  }
+  cachedLookupNotesRef = allNotes;
+  cachedByIdMap = byId;
+  cachedByNormTitleMap = byNormTitle;
+  return { byId, byNormTitle };
+}
 
 function ensureInboundGraph(allNotes: NoteIndexItem[]): Map<string, NoteIndexItem[]> {
   if (cachedInboundMap && cachedSourceNotesRef === allNotes) {
@@ -72,6 +97,9 @@ function ensureInboundGraph(allNotes: NoteIndexItem[]): Map<string, NoteIndexIte
 export function invalidateBacklinkGraph(): void {
   cachedSourceNotesRef = null;
   cachedInboundMap = null;
+  cachedLookupNotesRef = null;
+  cachedByIdMap = null;
+  cachedByNormTitleMap = null;
 }
 
 /**
@@ -174,15 +202,7 @@ export function getOutboundLinksForBody(
   if (refs.length === 0) return [];
 
   const out: OutboundLinkEntry[] = [];
-  const byId = new Map<string, NoteIndexItem>();
-  const byNormTitle = new Map<string, NoteIndexItem>();
-  for (let i = 0; i < allNotes.length; i++) {
-    const n = allNotes[i];
-    if (!n?.id) continue;
-    byId.set(n.id, n);
-    const nk = normalizeWikiLinkKey(n.title || '');
-    if (nk && !byNormTitle.has(nk)) byNormTitle.set(nk, n);
-  }
+  const { byId, byNormTitle } = ensureOutboundLookupMaps(allNotes);
   for (const ref of refs) {
     let resolved: NoteIndexItem | null = null;
     if (ref.targetId) {

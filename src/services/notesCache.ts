@@ -172,6 +172,10 @@ export function getCachedPlainBodyLower(noteId: string): string | undefined {
   return memoryBodyMap.get(noteId)?.plainLower;
 }
 
+export function isNoteBodiesMemoryHydrated(): boolean {
+  return isMemoryBodyHydrated;
+}
+
 export function getCachedBodyRecord(noteId: string): LocalNoteBodyRecord | undefined {
   return memoryBodyMap.get(noteId);
 }

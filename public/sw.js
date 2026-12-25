@@ -89,7 +89,7 @@ self.addEventListener('fetch', (event) => {
           (await caches.match(self.registration.scope, { ignoreSearch: true })) ||
           (await caches.match(`${self.registration.scope}index.html`, { ignoreSearch: true }));
       }
-      const timeoutMs = cachedFallback ? 2500 : 4500;
+      const timeoutMs = cachedFallback ? 1200 : 4500;
       try {
         const res = isNav
           ? await fetchWithTimeout(req, { cache: 'no-cache' }, timeoutMs)

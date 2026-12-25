@@ -138,4 +138,32 @@ describe('양방향 링크(Backlinks) 그래프 및 문맥 역추적 테스트',
       '코드 `주간 운동 루틴`과 기존 [[주간 운동 루틴]]은 건드리지 않고, 본문의 [[주간 운동 루틴]] 텍스트만 연결합니다.'
     );
   });
+
+  it('invalidateBacklinkGraph 이후 새 allNotes 참조로 정방향 링크 맵이 즉시 갱신되어야 한다', () => {
+    const baseNotes = [...sampleNotes];
+    const before = getOutboundLinksForBody('[[새로 추가된 메모]] 참고', 'note_1', baseNotes);
+    expect(before[0]?.resolvedNote).toBeNull();
+
+    const updatedNotes: NoteIndexItem[] = [
+      ...baseNotes,
+      {
+        id: 'note_new',
+        title: '새로 추가된 메모',
+        category: 'ref_others',
+        categories: ['ref_others'],
+        tag: '',
+        tags: [],
+        snippet: '',
+        keywords: '',
+        links: [],
+        createdAt: null,
+        updatedAt: null,
+        pinned: false,
+        locked: false,
+      },
+    ];
+    invalidateBacklinkGraph();
+    const after = getOutboundLinksForBody('[[새로 추가된 메모]] 참고', 'note_1', updatedNotes);
+    expect(after[0]?.resolvedNote?.id).toBe('note_new');
+  });
 });

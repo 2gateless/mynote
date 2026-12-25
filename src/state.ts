@@ -4,6 +4,10 @@ import { Note, NoteImage, NoteIndexItem } from './types';
 export interface SearchIndexEntry {
   note: NoteIndexItem;
   text: string;
+  titleLower?: string;
+  metaLower?: string;
+  keywordTokenSet?: Set<string>;
+  titleWordSet?: Set<string>;
 }
 
 export interface AppState {

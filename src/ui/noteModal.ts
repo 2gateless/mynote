@@ -64,7 +64,7 @@ export interface NoteModalDeps {
 }
 
 export interface NoteModalApi {
-  openAddModal: (preferredCatId?: string | null, prefillTitle?: string) => void;
+  openAddModal: (preferredCatId?: string | null, prefillTitle?: string, prefillBody?: string) => void;
   openEditModal: (note: Note) => void;
   closeModal: (saved?: boolean) => void;
   requestCloseModal: (saved?: boolean) => boolean;
@@ -1013,7 +1013,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     return true;
   }
 
-  function openAddModal(preferredCatId?: string | null, prefillTitle?: string) {
+  function openAddModal(preferredCatId?: string | null, prefillTitle?: string, prefillBody?: string) {
     modalSessionToken++;
     appState.editingNoteId = null;
     editingBaseUpdatedMs = 0;
@@ -1028,14 +1028,14 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const candidateCat = preferredCatId || appState.currentCat || savedLastCat;
     const catId = candidateCat && candidateCat in CATEGORIES ? candidateCat : Object.keys(CATEGORIES)[0];
 
-    fillNoteForm(prefillTitle || '', '', '', `새 메모 — ${CATEGORIES[catId]?.name || ''}`);
+    fillNoteForm(prefillTitle || '', prefillBody || '', '', `새 메모 — ${CATEGORIES[catId]?.name || ''}`);
     renderCategorySelect(catId);
     renderTagOptions(catId, appState.currentTag || null);
     setPinToggleUI(false);
     setLockToggleUI(false);
     initialNoteFormSnapshot = takeCurrentFormSnapshot();
 
-    if (!prefillTitle) {
+    if (!prefillTitle && !prefillBody) {
       try {
         const rawDraft = localStorage.getItem(NOTE_DRAFT_KEY);
         if (rawDraft) {

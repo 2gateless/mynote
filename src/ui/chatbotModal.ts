@@ -20,7 +20,7 @@ export interface ChatbotModalDeps {
   releaseMemoryCaches?: () => void;
   openAiConfigModal: () => Promise<void>;
   openNoteFromChatbot: (noteId: string) => Promise<void>;
-  openAddModal: (preferredCatId?: string | null, prefillTitle?: string) => void;
+  openAddModal: (preferredCatId?: string | null, prefillTitle?: string, prefillBody?: string) => void;
 }
 
 export interface ChatbotModalApi {
@@ -162,6 +162,16 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     return `<div class="chat-sources-wrap"><span class="chat-sources-label">📚 참조 메모 (${sources.length}):</span>${chips}</div>`;
   }
 
+  function renderAssistantActionsHtml(turn: UiChatMessage): string {
+    if (turn.isError || !turn.content || !turn.content.trim()) return '';
+    return (
+      `<div style="display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:6px;border-top:1px dashed var(--border-color)">` +
+      `<button type="button" data-chat-copy-id="${turn.id}" style="font-size:11px;padding:3px 8px;border-radius:7px;border:1px solid var(--border-color);background:var(--white);color:var(--text-light);cursor:pointer;font-weight:600">📋 복사</button>` +
+      `<button type="button" data-chat-save-id="${turn.id}" style="font-size:11px;padding:3px 8px;border-radius:7px;border:1px solid #C7D2FE;background:#EEF2FF;color:#4338CA;cursor:pointer;font-weight:600">📝 새 메모로 저장</button>` +
+      `</div>`
+    );
+  }
+
   function renderWelcomeHtml(): string {
     const allCount = Array.isArray(appState.allNotesCache) ? appState.allNotesCache.length : 0;
     const countBadge = allCount > 0 ? `${allCount.toLocaleString()}개의 ` : '전체 ';
@@ -199,6 +209,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
           `<div class="chat-bubble-assistant"${errStyle}>` +
           `<div class="chat-assistant-content">${bodyHtml}</div>` +
           `${renderSourcesHtml(turn.sources)}` +
+          `${renderAssistantActionsHtml(turn)}` +
           `</div></div>`
         );
       })
@@ -383,7 +394,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
 
       const bubbleEl = getAssistantBubbleEl();
       if (bubbleEl) {
-        bubbleEl.innerHTML = `<div class="chat-assistant-content">${finalHtml}</div>${renderSourcesHtml(res.sources)}`;
+        bubbleEl.innerHTML = `<div class="chat-assistant-content">${finalHtml}</div>${renderSourcesHtml(res.sources)}${renderAssistantActionsHtml(assistantTurn)}`;
       }
       if (messagesEl && isNearBottom()) {
         messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -571,6 +582,55 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   if (messagesEl) {
     messagesEl.addEventListener('click', e => {
       const target = e.target as HTMLElement;
+
+      const copyBtn = target.closest('[data-chat-copy-id]') as HTMLElement | null;
+      if (copyBtn) {
+        const msgId = Number(copyBtn.dataset.chatCopyId);
+        const turn = chatHistory.find(t => t.id === msgId);
+        if (turn?.content) {
+          if (navigator.clipboard?.writeText) {
+            navigator.clipboard.writeText(turn.content)
+              .then(() => showToast('답변을 클립보드에 복사했어요 📋'))
+              .catch(() => showToast('복사에 실패했어요'));
+          } else {
+            try {
+              const ta = document.createElement('textarea');
+              ta.value = turn.content;
+              ta.style.position = 'fixed';
+              ta.style.opacity = '0';
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand('copy');
+              document.body.removeChild(ta);
+              showToast('답변을 클립보드에 복사했어요 📋');
+            } catch {
+              showToast('복사에 실패했어요');
+            }
+          }
+        }
+        return;
+      }
+
+      const saveBtn = target.closest('[data-chat-save-id]') as HTMLElement | null;
+      if (saveBtn) {
+        const msgId = Number(saveBtn.dataset.chatSaveId);
+        const idx = chatHistory.findIndex(t => t.id === msgId);
+        const turn = idx >= 0 ? chatHistory[idx] : null;
+        if (turn?.content) {
+          const prevUser = idx > 0 && chatHistory[idx - 1]?.role === 'user' ? chatHistory[idx - 1].content.trim() : '';
+          const title = prevUser
+            ? `[AI 요약] ${prevUser.slice(0, 40)}${prevUser.length > 40 ? '…' : ''}`
+            : '[AI 요약] 내 메모 정리';
+          const refLinks = (turn.sources || []).length > 0
+            ? `\n\n---\n참조 메모: ${(turn.sources || []).map(s => `[[${s.title}]]`).join(', ')}`
+            : '';
+          const body = `${turn.content}${refLinks}`;
+          const preferredCat = scopeSelect?.value || null;
+          closeChatbotModal(true);
+          deps.openAddModal(preferredCat, title, body);
+        }
+        return;
+      }
 
       const suggestBtn = target.closest('[data-suggest-prompt]') as HTMLElement | null;
       if (suggestBtn?.dataset.suggestPrompt) {

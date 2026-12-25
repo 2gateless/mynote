@@ -9,7 +9,7 @@ import {
   expandKoreanSearchQueryGroups,
   buildKwicSnippet
 } from '../utils/formatter';
-import { getCachedPlainBodyLower } from '../services/notesCache';
+import { getCachedPlainBodyLower, isNoteBodiesMemoryHydrated } from '../services/notesCache';
 import { showToast } from '../utils/toast';
 import { currentScreen, showAppScreen, syncNavigationHistory } from '../pwa';
 import { NoteIndexItem } from '../types';
@@ -306,7 +306,8 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
   function recordRecentSearchQuery(query: string) {
     const q = (query || '').trim();
-    if (q.length < 2) return;
+    // 단독 자음/모음(예: ㄱ, ㅏ)이나 1글자 영문은 제외하되, 완성형 한글 1글자 명사(예: 감, 책, 꽃)는 저장 허용
+    if (q.length < 2 && !/^[가-힣]$/.test(q)) return;
     try {
       const prev = loadRecentSearches().filter(item => item.toLowerCase() !== q.toLowerCase());
       const next = [q, ...prev].slice(0, MAX_RECENT_SEARCHES);
@@ -720,6 +721,8 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   let lastKeywordRawQuery = '';
   let lastKeywordIsChoseong = false;
   let lastKeywordShownCount = 0;
+  let keywordSortMode: 'relevance' | 'latest' = 'relevance';
+  let keywordMetaOnly = false;
 
   function renderKeywordCardHtml(
     note: NoteIndexItem,
@@ -785,6 +788,10 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     setHomeListVisible(false);
     searchResults.style.display = 'block';
     deps.ensureSearchIndexReady();
+    // 유휴 타이머(45초/90초)로 본문 인메모리 캐시가 비워진 상태에서 검색을 재개한 경우 자동으로 IndexedDB에서 복원
+    if (!fromCacheSync && !isNoteBodiesMemoryHydrated()) {
+      deps.warmFullBodySearchCache?.();
+    }
     try {
       lastSearchedQuery = keyword;
       const { groups, highlightTerms, isChoseongQuery } = expandKoreanSearchQueryGroups(keyword);
@@ -828,9 +835,9 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       } else {
         const scoreCandidate = (entry: SearchIndexEntry, matchedGroups: number) => {
           const n = entry.note;
-          const titleLower = (n.title || '').toLowerCase();
-          const metaLower = `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
-          const fullBodyLower = n.locked ? '' : (getCachedPlainBodyLower(n.id) || '');
+          const titleLower = entry.titleLower ?? (n.title || '').toLowerCase();
+          const metaLower = entry.metaLower ?? `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
+          const fullBodyLower = (n.locked || keywordMetaOnly) ? '' : (getCachedPlainBodyLower(n.id) || '');
           let rank = matchedGroups * 50;
           if (titleLower.trim() === cleanQueryLower) {
             rank += 220;
@@ -839,20 +846,28 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
             let groupBest = 0;
             for (const variant of group) {
               const isOriginal = originalQueryTokens.has(variant);
-              if (isOriginal && hasExactKeywordToken(n.keywords, variant)) groupBest = Math.max(groupBest, 180);
-              else if (isOriginal && hasExactTitleWord(titleLower, variant)) groupBest = Math.max(groupBest, 160);
+              const exactKw = entry.keywordTokenSet
+                ? entry.keywordTokenSet.has(variant)
+                : hasExactKeywordToken(n.keywords, variant);
+              const exactTitleW = entry.titleWordSet
+                ? entry.titleWordSet.has(variant)
+                : hasExactTitleWord(titleLower, variant);
+              if (isOriginal && exactKw) groupBest = Math.max(groupBest, 180);
+              else if (isOriginal && exactTitleW) groupBest = Math.max(groupBest, 160);
               else if (matchesSearchToken(titleLower, variant, true)) groupBest = Math.max(groupBest, isOriginal ? 120 : 80);
               else if (matchesSearchToken(titleLower, variant)) groupBest = Math.max(groupBest, isOriginal ? 90 : 55);
               else if (matchesSearchToken(metaLower, variant, true)) groupBest = Math.max(groupBest, isOriginal ? 60 : 35);
               else if (matchesSearchToken(metaLower, variant)) groupBest = Math.max(groupBest, isOriginal ? 45 : 25);
               else if (
-                matchesSearchToken(entry.text, variant, true) ||
-                (fullBodyLower && matchesSearchToken(fullBodyLower, variant, true))
+                !keywordMetaOnly &&
+                (matchesSearchToken(entry.text, variant, true) ||
+                  (fullBodyLower && matchesSearchToken(fullBodyLower, variant, true)))
               ) {
                 groupBest = Math.max(groupBest, isOriginal ? 22 : 12);
               } else if (
-                matchesSearchToken(entry.text, variant) ||
-                (fullBodyLower && matchesSearchToken(fullBodyLower, variant))
+                !keywordMetaOnly &&
+                (matchesSearchToken(entry.text, variant) ||
+                  (fullBodyLower && matchesSearchToken(fullBodyLower, variant)))
               ) {
                 groupBest = Math.max(groupBest, isOriginal ? 10 : 6);
               }
@@ -865,14 +880,22 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
         const partialCandidates: { entry: SearchIndexEntry; count: number }[] = [];
         for (const entry of scopedIdx) {
-          const fullBodyLower = entry.note.locked ? '' : (getCachedPlainBodyLower(entry.note.id) || '');
+          const titleLower = entry.titleLower ?? (entry.note.title || '').toLowerCase();
+          const metaLower = entry.metaLower ?? `${entry.note.keywords || ''} ${getNoteTags(entry.note).join(' ')}`.toLowerCase();
+          const fullBodyLower = (entry.note.locked || keywordMetaOnly) ? '' : (getCachedPlainBodyLower(entry.note.id) || '');
           let matchedGroupCount = 0;
           for (const group of groups) {
-            const groupHit = group.some(
-              variant =>
-                matchesSearchToken(entry.text, variant) ||
-                (fullBodyLower ? matchesSearchToken(fullBodyLower, variant) : false)
-            );
+            const groupHit = keywordMetaOnly
+              ? group.some(
+                  variant =>
+                    matchesSearchToken(titleLower, variant) ||
+                    matchesSearchToken(metaLower, variant)
+                )
+              : group.some(
+                  variant =>
+                    matchesSearchToken(entry.text, variant) ||
+                    (fullBodyLower ? matchesSearchToken(fullBodyLower, variant) : false)
+                );
             if (groupHit) matchedGroupCount++;
           }
           if (matchedGroupCount === groups.length && groups.length > 0) {
@@ -889,13 +912,17 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         }
       }
 
-      // 동점 시 최근 수정·작성 메모가 먼저 보이도록 2차 정렬
-      matchedScored.sort((a, b) => b.rank - a.rank || b.latestMs - a.latestMs);
+      // 정렬 기준(관련도순 / 최신순) 반영
+      if (keywordSortMode === 'latest') {
+        matchedScored.sort((a, b) => b.latestMs - a.latestMs || b.rank - a.rank);
+      } else {
+        matchedScored.sort((a, b) => b.rank - a.rank || b.latestMs - a.latestMs);
+      }
       const results = matchedScored.map(item => item.note);
 
       // DOM 과부하 방지: 상위 SEARCH_RENDER_LIMIT(40건)만 우선 시그니처 비교 및 렌더링
       const visibleSlice = results.slice(0, SEARCH_RENDER_LIMIT);
-      const signature = `${scopeCatId || 'ALL'}::${keyword}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}|${toMillis(n.updatedAt)}|${getNoteTags(n).join(',')}|${getNoteCategories(n).join(',')}|${n.locked ? 0 : (getCachedPlainBodyLower(n.id)?.length || 0)}`).join(';;')}`;
+      const signature = `${scopeCatId || 'ALL'}::${keyword}::${keywordSortMode}::${keywordMetaOnly ? 'M' : 'A'}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}|${toMillis(n.updatedAt)}|${getNoteTags(n).join(',')}|${getNoteCategories(n).join(',')}|${n.locked ? 0 : (getCachedPlainBodyLower(n.id)?.length || 0)}`).join(';;')}`;
       if (fromCacheSync && signature === lastRenderedSearchSignature) {
         return;
       }
@@ -907,9 +934,13 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       lastKeywordShownCount = visibleSlice.length;
 
       if (results.length === 0) {
+        const metaResetHtml = keywordMetaOnly
+          ? `<button type="button" id="btn-search-meta-toggle" style="padding:8px 12px;border-radius:10px;border:1.5px solid var(--sky-dark);background:var(--white);color:var(--sky-dark);font-weight:700;font-size:12.5px;cursor:pointer">본문 포함 전체로 검색</button>`
+          : '';
         searchResults.innerHTML = `<div class="search-no-result">
-          <div>🔍 ${scopeLabel ? `<b>${escHtml(scopeLabel)}</b> 내에서 ` : ''}"<b>${escHtml(keyword)}</b>" 키워드 일치 결과가 없어요</div>
-          <div style="margin-top:12px">
+          <div>🔍 ${scopeLabel ? `<b>${escHtml(scopeLabel)}</b> 내에서 ` : ''}"<b>${escHtml(keyword)}</b>" ${keywordMetaOnly ? '제목·키워드 ' : ''}일치 결과가 없어요</div>
+          <div style="margin-top:12px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
+            ${metaResetHtml}
             <button type="button" data-run-ai-search="1" style="padding:8px 14px;border-radius:10px;border:1.5px solid #6366F1;background:#EEF2FF;color:#4338CA;font-weight:700;font-size:13px;cursor:pointer">✨ 이 내용으로 AI 의미 검색 · 추론 실행</button>
           </div>
         </div>`;
@@ -920,9 +951,18 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       const countLabel = isPartialOrFallback
         ? `부분 일치 ${results.length}개`
         : `${results.length}개 검색됨`;
+      const sortBtnLabel = keywordSortMode === 'latest' ? '🕒 최신순' : '🎯 관련도순';
+      const sortBtnStyle = keywordSortMode === 'latest'
+        ? 'border:1px solid var(--sky-dark);background:#E0F2FE;color:var(--sky-dark);'
+        : 'border:1px solid var(--border-color);background:var(--white);color:var(--text-light);';
+      const metaBtnStyle = keywordMetaOnly
+        ? 'border:1px solid var(--sky-dark);background:#E0F2FE;color:var(--sky-dark);'
+        : 'border:1px solid var(--border-color);background:var(--white);color:var(--text-light);';
       const header = `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:0 4px 10px">
         <span style="font-size:12px;color:var(--text-light)">${scopeLabel ? `${escHtml(scopeLabel)} 내 ` : ''}${countLabel}</span>
-        <div style="display:flex;align-items:center;gap:6px">
+        <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+          <button type="button" id="btn-search-meta-toggle" style="font-size:11px;padding:4px 8px;border-radius:8px;${metaBtnStyle}cursor:pointer;font-weight:600" title="제목·키워드·태그에서만 검색">${keywordMetaOnly ? '✓ ' : ''}제목·키워드만</button>
+          <button type="button" id="btn-search-sort-toggle" style="font-size:11px;padding:4px 8px;border-radius:8px;${sortBtnStyle}cursor:pointer;font-weight:600" title="정렬 전환 (관련도순 ↔ 최신순)">${sortBtnLabel}</button>
           <button type="button" data-run-ai-search="1" style="font-size:11.5px;padding:5px 10px;border-radius:8px;border:1px solid #C7D2FE;background:#EEF2FF;color:#4338CA;cursor:pointer;font-weight:700">✨ AI 의미 검색</button>
           <button id="search-home-btn" style="font-size:12px;padding:5px 12px;border-radius:8px;border:1.5px solid var(--border-color);background:transparent;color:var(--text);cursor:pointer;font-weight:600">${getSearchExitLabel()}</button>
         </div>
@@ -1324,6 +1364,26 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         return;
       }
 
+      if (!isMoving && (e.target as HTMLElement).closest('#btn-search-sort-toggle')) {
+        lastHandledTouchAt = Date.now();
+        if (e.cancelable) e.preventDefault();
+        touchStartId = null;
+        touchStartItem = null;
+        keywordSortMode = keywordSortMode === 'relevance' ? 'latest' : 'relevance';
+        if (lastSearchedQuery) doSearch(lastSearchedQuery);
+        return;
+      }
+
+      if (!isMoving && (e.target as HTMLElement).closest('#btn-search-meta-toggle')) {
+        lastHandledTouchAt = Date.now();
+        if (e.cancelable) e.preventDefault();
+        touchStartId = null;
+        touchStartItem = null;
+        keywordMetaOnly = !keywordMetaOnly;
+        if (lastSearchedQuery) doSearch(lastSearchedQuery);
+        return;
+      }
+
       if (!isMoving && (e.target as HTMLElement).closest('#btn-search-more')) {
         lastHandledTouchAt = Date.now();
         if (e.cancelable) e.preventDefault();
@@ -1392,6 +1452,22 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         const q = searchInput ? searchInput.value.trim() : '';
         searchInput?.blur();
         runAiSemanticSearch(q);
+        return;
+      }
+
+      if ((e.target as HTMLElement).closest('#btn-search-sort-toggle')) {
+        mouseDownId = null;
+        mouseDownItem = null;
+        keywordSortMode = keywordSortMode === 'relevance' ? 'latest' : 'relevance';
+        if (lastSearchedQuery) doSearch(lastSearchedQuery);
+        return;
+      }
+
+      if ((e.target as HTMLElement).closest('#btn-search-meta-toggle')) {
+        mouseDownId = null;
+        mouseDownItem = null;
+        keywordMetaOnly = !keywordMetaOnly;
+        if (lastSearchedQuery) doSearch(lastSearchedQuery);
         return;
       }
 
