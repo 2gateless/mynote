@@ -112,10 +112,11 @@ export function buildPdfDriveCard(url: string, rawLabel: string, accountEmail?: 
   if (!isPdfLabel) return null;
 
   const displayTitle = escHtml(cleanLabel || 'PDF 문서');
+  const fileId = fileIdMatch[1];
   const openUrl = escHtml(
-    appendGoogleAuthUser(`https://drive.google.com/file/d/${fileIdMatch[1]}/view`, accountEmail)
+    appendGoogleAuthUser(`https://drive.google.com/file/d/${fileId}/view`, accountEmail)
   );
-  return `<a class="pdf-drive-card" href="${openUrl}" target="_blank" rel="noopener noreferrer">`
+  return `<a class="pdf-drive-card" href="${openUrl}" data-pdf-file-id="${escHtml(fileId)}" data-pdf-title="${displayTitle}" target="_blank" rel="noopener noreferrer">`
     + `<span class="pdf-drive-icon" aria-hidden="true">📄</span>`
     + `<span class="pdf-drive-body">`
     + `<span class="pdf-drive-title">${displayTitle}</span>`
@@ -409,6 +410,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     ADD_ATTR: [
       'target', 'rel', 'loading', 'decoding', 'type', 'checked', 'disabled',
       'data-note-id', 'data-note-title', 'data-broken-title', 'data-task-idx', 'aria-label',
+      'data-pdf-file-id', 'data-pdf-title',
       'allow', 'allowfullscreen', 'referrerpolicy', 'frameborder', 'scrolling',
       'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
     ]

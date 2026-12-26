@@ -526,6 +526,18 @@
   </div>
 </dialog>
 
+<!-- PDF 미리보기 뷰어 (Drive 앱 가로채기 방지용 인앱 미리보기 · Native <dialog>) -->
+<dialog class="pdf-viewer-overlay" id="pdf-viewer-modal" closedby="any" aria-label="PDF 미리보기">
+  <div class="pdf-viewer-topbar">
+    <div class="pdf-viewer-title" id="pdf-viewer-title">📄 참조 PDF 보기</div>
+    <div class="pdf-viewer-actions">
+      <a class="pdf-viewer-external-btn" id="pdf-viewer-external" href="#" target="_blank" rel="noopener noreferrer">외부에서 열기 ↗</a>
+      <button type="button" class="img-viewer-close" id="pdf-viewer-close" title="닫기 (Esc)" aria-label="PDF 미리보기 닫기">✕</button>
+    </div>
+  </div>
+  <iframe class="pdf-viewer-frame" id="pdf-viewer-frame" src="about:blank" title="Google Drive PDF 미리보기" allow="autoplay"></iframe>
+</dialog>
+
 <!-- 이미지 소스 선택 시트 (카메라 촬영 vs 보관함 선택 · Native <dialog>) -->
 <dialog class="modal-overlay" id="img-source-modal" closedby="any" aria-labelledby="img-source-modal-title">
   <div class="img-source-sheet">

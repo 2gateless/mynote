@@ -1136,9 +1136,43 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   }
 
   const detailContentEl = $('detail-content');
+  const pdfViewerModal = $('pdf-viewer-modal') as HTMLElement | null;
+  const pdfViewerTitle = $('pdf-viewer-title') as HTMLElement | null;
+  const pdfViewerExternal = $('pdf-viewer-external') as HTMLAnchorElement | null;
+  const pdfViewerFrame = $('pdf-viewer-frame') as HTMLIFrameElement | null;
+  const pdfViewerClose = $('pdf-viewer-close') as HTMLButtonElement | null;
+
+  function closePdfViewerModal() {
+    if (pdfViewerFrame) pdfViewerFrame.src = 'about:blank';
+    if (pdfViewerModal) closeDialog(pdfViewerModal);
+  }
+  if (pdfViewerClose) pdfViewerClose.onclick = () => closePdfViewerModal();
+  if (pdfViewerModal) {
+    pdfViewerModal.addEventListener('close', () => {
+      if (pdfViewerFrame) pdfViewerFrame.src = 'about:blank';
+    });
+  }
+
   if (detailContentEl) {
     detailContentEl.addEventListener('click', async e => {
       const targetEl = e.target as HTMLElement;
+      const pdfCard = targetEl.closest('.pdf-drive-card[data-pdf-file-id]') as HTMLAnchorElement | null;
+      if (pdfCard && pdfViewerModal && pdfViewerFrame) {
+        const fileId = (pdfCard.dataset.pdfFileId || '').trim();
+        if (/^[A-Za-z0-9_-]+$/.test(fileId)) {
+          e.preventDefault();
+          const titleText = pdfCard.dataset.pdfTitle || '참조 PDF 보기';
+          const email = (appState.currentUser?.email || '').trim();
+          const authQuery = email ? `?authuser=${encodeURIComponent(email)}` : '';
+          if (pdfViewerTitle) pdfViewerTitle.textContent = `📄 ${titleText}`;
+          if (pdfViewerExternal) {
+            pdfViewerExternal.href = `https://drive.google.com/file/d/${fileId}/view${authQuery}`;
+          }
+          pdfViewerFrame.src = `https://drive.google.com/file/d/${fileId}/preview${authQuery}`;
+          openDialog(pdfViewerModal);
+          return;
+        }
+      }
       if (targetEl.closest('input.detail-task-cb')) return;
       if (handleTagLink(e, openList)) return;
 
