@@ -2916,7 +2916,17 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const current = noteBodyEl.value;
     const prefix = start > 0 && current[start - 1] !== '\n' ? '\n' : '';
     const suffix = end < current.length && current[end] !== '\n' ? '\n' : '';
-    const snippet = `${prefix}[📄 참조 PDF 보기](${rawUrl})${suffix}`;
+    const fileIdMatch =
+      rawUrl.match(/https?:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/i) ||
+      rawUrl.match(/https?:\/\/drive\.google\.com\/(?:open|uc)\?(?:[^#\s]*&)?id=([A-Za-z0-9_-]+)/i);
+    let normalizedUrl = fileIdMatch
+      ? `https://drive.google.com/file/d/${fileIdMatch[1]}/view`
+      : rawUrl;
+    const loginEmail = (appState.currentUser?.email || '').trim();
+    if (loginEmail) {
+      normalizedUrl = `${normalizedUrl}${normalizedUrl.includes('?') ? '&' : '?'}authuser=${encodeURIComponent(loginEmail)}`;
+    }
+    const snippet = `${prefix}[📄 참조 PDF 보기](${normalizedUrl})${suffix}`;
     noteBodyEl.value = current.slice(0, start) + snippet + current.slice(end);
     const nextPos = start + snippet.length;
     noteBodyEl.setSelectionRange(nextPos, nextPos);

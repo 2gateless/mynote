@@ -243,5 +243,19 @@ describe('formatter 유틸리티', () => {
 
     expect(buildPdfDriveCard('https://drive.google.com/file/d/Video123/view', '일반 문서 보기')).toBeNull();
     expect(buildPdfDriveCard('https://example.com/test.pdf', 'test.pdf')).toBeNull();
+
+    const withAuth = buildPdfDriveCard(
+      'https://drive.google.com/file/d/AuthTest123/view',
+      '참조 PDF 보기',
+      '2gateless@gmail.com'
+    );
+    expect(withAuth).toBeNull();
+
+    const withAuthPdf = buildPdfDriveCard(
+      'https://drive.google.com/file/d/AuthTest123/view',
+      '📄 참조 PDF 보기',
+      '2gateless@gmail.com'
+    );
+    expect(withAuthPdf).toContain('authuser=2gateless%40gmail.com');
   });
 });

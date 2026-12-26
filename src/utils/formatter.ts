@@ -78,11 +78,24 @@ export function stopAllVideos() {
   }
 }
 
+function appendGoogleAuthUser(baseUrl: string, accountEmail?: string | null): string {
+  const email = (accountEmail ?? appState.currentUser?.email ?? '').trim();
+  if (!email) return baseUrl;
+  try {
+    const u = new URL(baseUrl);
+    u.searchParams.set('authuser', email);
+    return u.toString();
+  } catch {
+    return `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}authuser=${encodeURIComponent(email)}`;
+  }
+}
+
 /**
  * Google Drive PDF 링크([제목.pdf](url) 등)를 카드형 HTML로 변환합니다.
+ * - 현재 앱에 로그인한 Google 계정(authuser)을 자동 지정해 기기 내 계정 선택 팝업을 방지합니다.
  * - 향후 2단계에서 2gateless/doc 폴더 연동 시에도 동일한 마크다운 링크 형식을 그대로 재사용할 수 있습니다.
  */
-export function buildPdfDriveCard(url: string, rawLabel: string): string | null {
+export function buildPdfDriveCard(url: string, rawLabel: string, accountEmail?: string | null): string | null {
   const fileIdMatch =
     url.match(/https?:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/) ||
     url.match(/https?:\/\/drive\.google\.com\/(?:open|uc)\?(?:[^#\s]*&)?id=([A-Za-z0-9_-]+)/);
@@ -99,7 +112,9 @@ export function buildPdfDriveCard(url: string, rawLabel: string): string | null 
   if (!isPdfLabel) return null;
 
   const displayTitle = escHtml(cleanLabel || 'PDF 문서');
-  const openUrl = escHtml(`https://drive.google.com/file/d/${fileIdMatch[1]}/view`);
+  const openUrl = escHtml(
+    appendGoogleAuthUser(`https://drive.google.com/file/d/${fileIdMatch[1]}/view`, accountEmail)
+  );
   return `<a class="pdf-drive-card" href="${openUrl}" target="_blank" rel="noopener noreferrer">`
     + `<span class="pdf-drive-icon" aria-hidden="true">📄</span>`
     + `<span class="pdf-drive-body">`
@@ -136,7 +151,7 @@ export function buildVideoEmbed(url: string, index = 0) {
   if (gDrive) {
     const fileId = gDrive[1];
     const thumbUrl = escHtml(`https://drive.google.com/thumbnail?id=${fileId}&sz=w640`);
-    const openUrl = escHtml(url);
+    const openUrl = escHtml(appendGoogleAuthUser(`https://drive.google.com/file/d/${fileId}/view`));
     return `<a class="video-drive-card" href="${openUrl}" target="_blank" rel="noopener noreferrer">
 <div class="video-drive-thumb">
   <img src="${thumbUrl}" alt="Google Drive 동영상" loading="lazy">
