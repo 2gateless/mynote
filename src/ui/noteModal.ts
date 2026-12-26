@@ -123,6 +123,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   let galleryPickNeedsCrop = false;
   let isAwaitingExternalPicker = false;
   let currentPinnedState = false;
+  let pendingSuggestedSummary = '';
   const IMG_UPLOAD_PLACEHOLDER_RE = /\n?(?:!\[이미지 업로드 중\.\.\. #\d+\]\(\)|\[📝 글자 추출 중\.\.\. #\d+\])\n?/g;
   function stripImageUploadPlaceholders(raw: string): string {
     return raw.replace(IMG_UPLOAD_PLACEHOLDER_RE, '\n');
@@ -1017,6 +1018,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     modalSessionToken++;
     appState.editingNoteId = null;
     editingBaseUpdatedMs = 0;
+    pendingSuggestedSummary = '';
     appState.existingImages = [];
     sessionUploadedInlineImages = [];
     hideDraftRecoveryBanner();
@@ -1067,6 +1069,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     modalSessionToken++;
     appState.editingNoteId = note.id || null;
     editingBaseUpdatedMs = toMillis(note.updatedAt) || 0;
+    pendingSuggestedSummary = typeof note.summary === 'string' ? note.summary : '';
     appState.existingImages = (note.images || []).map(i => ({ ...i }));
     sessionUploadedInlineImages = [];
     hideDraftRecoveryBanner();
@@ -1791,6 +1794,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           pinnedAt,
           locked,
           keywords,
+          summary: locked ? '' : (pendingSuggestedSummary || ''),
           embedding: oldNote.embedding || null,
           embeddingModel: oldNote.embeddingModel || null,
           embeddingUpdatedAt: oldNote.embeddingUpdatedAt || null
@@ -1963,6 +1967,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           pinnedAt,
           locked,
           keywords,
+          summary: locked ? '' : (pendingSuggestedSummary || ''),
           embedding: precomputedEmbedding,
           embeddingModel: precomputedModel,
           embeddingUpdatedAt: precomputedUpdatedAt
@@ -2013,6 +2018,18 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
             candidate: candidateForEmbedding,
             isEdit: false,
             pendingEmbeddingPromise: inFlightEmbeddingPromise
+          });
+        }
+
+        // 조건부 자동 태깅 및 1~2줄 요약 (비잠금 + 본문 200자 이상 + 키워드·요약 모두 비어 있을 때만 1회 백그라운드 실행)
+        if (!locked && !keywords.trim() && !pendingSuggestedSummary.trim() && body.length >= 200) {
+          runConditionalAutoMetaEnrich({
+            noteId: newNoteId,
+            title,
+            body,
+            category,
+            categories,
+            existingTags: tags,
           });
         }
       }
@@ -2840,6 +2857,79 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
   }
 
+  function runConditionalAutoMetaEnrich(params: {
+    noteId: string;
+    title: string;
+    body: string;
+    category: string;
+    categories: string[];
+    existingTags: string[];
+  }) {
+    const { noteId, title, body, category, categories, existingTags } = params;
+    (async () => {
+      try {
+        const ai = await deps.getAi();
+        if (!ai.hasAiCredentials()) return;
+        const allowedTags = Array.from(new Set(categories.flatMap(cid => SUB_TAGS[cid] || [])));
+        const suggested = await ai.suggestNoteTagsAndKeywords({
+          title,
+          body,
+          allowedTags,
+        });
+        if (deletedNoteIds.has(noteId)) return;
+
+        const patch: Record<string, unknown> = {};
+        if (suggested.keywords.length > 0) {
+          patch.keywords = suggested.keywords.join(', ').slice(0, 150);
+        }
+        if (suggested.summary) {
+          patch.summary = suggested.summary.slice(0, 220);
+        }
+        if (existingTags.length === 0 && suggested.tags.length > 0) {
+          patch.tags = suggested.tags;
+          patch.tag = suggested.tags[0];
+        }
+        if (Object.keys(patch).length === 0) return;
+
+        await updateDoc(doc(db, 'notes', noteId), patch);
+        if (appState.currentNote?.id === noteId) {
+          if (typeof patch.keywords === 'string') appState.currentNote.keywords = patch.keywords;
+          if (typeof patch.summary === 'string') appState.currentNote.summary = patch.summary;
+          if (Array.isArray(patch.tags)) {
+            appState.currentNote.tags = patch.tags as string[];
+            appState.currentNote.tag = (patch.tag as string) || null;
+          }
+        }
+        const idxItem = Array.isArray(appState.allNotesCache)
+          ? appState.allNotesCache.find(n => n.id === noteId)
+          : null;
+        if (idxItem) {
+          if (typeof patch.keywords === 'string') idxItem.keywords = patch.keywords;
+          if (typeof patch.summary === 'string') idxItem.summary = patch.summary;
+          if (Array.isArray(patch.tags)) {
+            idxItem.tags = patch.tags as string[];
+            idxItem.tag = (patch.tag as string) || '';
+          }
+        }
+        if (category && typeof patch.keywords === 'string') {
+          deps.onCacheNoteUpdated?.(
+            noteId,
+            {
+              category,
+              categories,
+              keywords: patch.keywords,
+              ...(typeof patch.summary === 'string' ? { summary: patch.summary } : {}),
+              ...(Array.isArray(patch.tags) ? { tags: patch.tags as string[], tag: (patch.tag as string) || null } : {}),
+            },
+            'detail'
+          );
+        }
+      } catch {
+        // 조건부 자동 보강 실패(429, 한도 초과, 네트워크 오류 등)는 저장 흐름을 방해하지 않고 조용히 무시
+      }
+    })();
+  }
+
   if (btnAiSuggestMeta) {
     btnAiSuggestMeta.addEventListener('mousedown', e => e.preventDefault());
     btnAiSuggestMeta.addEventListener('click', async () => {
@@ -2901,9 +2991,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           renderKeywordChipsPreview();
         }
 
+        let appliedSummary = false;
+        if (!isLockedDraft && suggested.summary) {
+          pendingSuggestedSummary = suggested.summary;
+          appliedSummary = true;
+        }
+
         scheduleSaveDraft();
-        if (appliedTagCount > 0 || appliedKwCount > 0) {
-          showToast(`✨ 태그 ${appliedTagCount}개 · 키워드 ${appliedKwCount}개를 자동 추가했어요`);
+        if (appliedTagCount > 0 || appliedKwCount > 0 || appliedSummary) {
+          const parts: string[] = [];
+          if (appliedTagCount > 0) parts.push(`태그 ${appliedTagCount}개`);
+          if (appliedKwCount > 0) parts.push(`키워드 ${appliedKwCount}개`);
+          if (appliedSummary) parts.push('요약 1건');
+          showToast(`✨ ${parts.join(' · ')}을(를) 반영했어요`);
         } else {
           showToast('이미 적합한 태그·키워드가 모두 반영되어 있어요 ✨');
         }

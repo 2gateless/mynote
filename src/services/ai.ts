@@ -2152,14 +2152,15 @@ async function callFastFlashText(
 }
 
 /**
- * 현재 작성 중인 메모의 제목·본문을 분석하여 선택된 카테고리의 하위 태그(1~2개)와 검색용 핵심 키워드(4~6개)를 추천합니다.
+ * 현재 작성 중인 메모의 제목·본문을 분석하여 선택된 카테고리의 하위 태그(1~2개), 검색용 핵심 키워드(4~6개),
+ * 그리고 1~2문장 핵심 요약문을 1회 호출로 동시에 추천합니다.
  */
 export async function suggestNoteTagsAndKeywords(params: {
   title: string;
   body: string;
   allowedTags: string[];
   signal?: AbortSignal;
-}): Promise<{ tags: string[]; keywords: string[] }> {
+}): Promise<{ tags: string[]; keywords: string[]; summary: string }> {
   const cleanTitle = (params.title || '').trim();
   const cleanBody = cleanTextForEmbedding(params.body || '', 2200);
   if (!cleanTitle && !cleanBody) {
@@ -2167,11 +2168,12 @@ export async function suggestNoteTagsAndKeywords(params: {
   }
 
   const systemInstruction = [
-    '당신은 개인 메모장(MyNote)의 분류 및 검색 키워드 추출 도우미입니다.',
-    '반드시 아래 JSON 스키마만 출력하세요: {"tags": ["태그1"], "keywords": ["키워드1", "키워드2"]}',
+    '당신은 개인 메모장(MyNote)의 분류·검색 키워드·요약 도우미입니다.',
+    '반드시 아래 JSON 스키마만 출력하세요: {"tags": ["태그1"], "keywords": ["키워드1", "키워드2"], "summary": "1~2문장 핵심 요약"}',
     '규칙:',
     '1. tags: 제공된 [허용 하위 태그 목록] 중에서만 가장 적합한 것을 최대 2개 고르세요. 목록이 비어 있거나 적합한 것이 없으면 빈 배열 []을 반환하세요.',
     '2. keywords: 나중에 이 메모를 검색할 때 유용한 핵심 명사·주제어·동의어를 한국어(또는 고유 영문 약어)로 4~6개 추출하세요.',
+    '3. summary: 본문이 충분할 때만 나중에 원문을 열지 않고도 파악할 수 있도록 핵심 내용을 한국어 1~2문장(160자 이내)으로 간결하게 요약하세요. 본문이 짧거나 제목만 있으면 빈 문자열 ""을 반환하세요.',
   ].join('\n');
 
   const prompt = [

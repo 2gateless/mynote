@@ -143,11 +143,15 @@ describe('ai 서비스 순수 함수', () => {
     await expect(decryptAiConfigWithPin(encrypted, '9999', 'user_uid_1')).rejects.toThrow();
   });
 
-  it('parseSuggestedMetaJson은 허용된 하위 태그만 필터링하고 코드펜스가 포함된 JSON에서도 키워드를 정제 추출해야 한다', () => {
-    const raw = '```json\n{"tags": ["물리", "허용안된태그", "수학"], "keywords": ["#양자역학", "슈뢰딩거", "양자역학", "파동함수"]}\n```';
+  it('parseSuggestedMetaJson은 허용된 하위 태그만 필터링하고 코드펜스가 포함된 JSON에서도 키워드와 요약을 정제 추출해야 한다', () => {
+    const raw = '```json\n{"tags": ["물리", "허용안된태그", "수학"], "keywords": ["#양자역학", "슈뢰딩거", "양자역학", "파동함수"], "summary": "양자역학의 파동함수와\\n슈뢰딩거 방정식의 핵심을 정리한 메모입니다."}\n```';
     const parsed = parseSuggestedMetaJson(raw, ['물리', '수학', '화학']);
     expect(parsed.tags).toEqual(['물리', '수학']);
     expect(parsed.keywords).toEqual(['양자역학', '슈뢰딩거', '파동함수']);
+    expect(parsed.summary).toBe('양자역학의 파동함수와 슈뢰딩거 방정식의 핵심을 정리한 메모입니다.');
+
+    const legacy = parseSuggestedMetaJson('{"tags":["물리"],"keywords":["광전효과"]}', ['물리']);
+    expect(legacy.summary).toBe('');
   });
 
   it('findRelatedNotesByLocalVector는 인메모리 정규화 벡터(normVec) 상태에서도 유사한 비잠금 메모를 정상 반환해야 한다', async () => {

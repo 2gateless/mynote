@@ -582,6 +582,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const chatbotBannerHtml = hasChatbotOrigin
       ? `<div class="chatbot-return-banner"><span>💬 AI 챗봇에서 열어본 메모입니다</span><button type="button" class="btn-return-chatbot" id="btn-return-to-chatbot">챗봇으로 복귀 ↗</button></div>`
       : '';
+    const summaryText = !note.locked && typeof note.summary === 'string' ? note.summary.trim() : '';
+    const summaryBannerHtml = summaryText
+      ? `<div class="detail-ai-summary" style="margin:0 0 12px;padding:10px 13px;border-radius:12px;border:1px solid #C7D2FE;background:#EEF2FF;color:#312E81;font-size:13px;line-height:1.55;">` +
+        `<div style="font-size:11.5px;font-weight:800;color:#4338CA;margin-bottom:4px;display:flex;align-items:center;gap:4px;"><span>📝</span><span>AI 요약</span></div>` +
+        `<div>${escHtml(summaryText)}</div></div>`
+      : '';
     content.innerHTML = `
       ${chatbotBannerHtml}
       <div class="detail-meta">
@@ -590,6 +596,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         ${note.locked ? '<span class="detail-lock-badge">🔒 잠금</span>' : ''}
         <span class="detail-date">${dateDisplay}</span>
       </div>
+      ${summaryBannerHtml}
       <div class="detail-body" style="background: ${note.pinned ? '#F2EFE6' : 'var(--white)'}">${parsedBody}${loadingMoreHtml}</div>
       ${imgHtml}
       <div id="detail-backlinks-slot"></div>
@@ -599,6 +606,64 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
     // ⑤ 역방향 링크(Backlinks): scheduler.yield로 메인 스레드를 양보하며 비동기 스캔 (Long Task 방지)
     renderBacklinksForCurrentNote(note, token);
+
+    // ⑥ 유사 메모 자동 추천(상위 3건): 외부 API 호출 0회, 로컬 벡터 코사인 유사도 기반 유휴 시점 자동 표시
+    if (!isPartialPreview && !note.locked && note.id) {
+      scheduleAutoRelatedNotes(note, token);
+    }
+  }
+
+  function renderRelatedNotesChipsHtml(
+    related: Array<{ note: NoteIndexItem; similarity: number }>,
+    headingLabel: string
+  ): string {
+    return `
+      <div class="detail-related-section">
+        <div style="font-size:12.5px;font-weight:700;color:var(--sky-deep);margin-bottom:8px;display:flex;align-items:center;gap:5px;">
+          <span>✨</span><span>${escHtml(headingLabel)} (${related.length})</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          ${related
+            .map(({ note: rn, similarity }) => {
+              const cat = CATEGORIES[rn.category];
+              const icon = cat ? cat.icon : '📝';
+              const pct = Math.round(similarity * 100);
+              return `<button type="button" class="backlink-chip" data-backlink-id="${escHtml(rn.id)}" style="display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--white);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;">
+                <span>${icon}</span><span>${escHtml(rn.title || '제목 없음')}</span><span style="font-size:11px;color:var(--text-light)">${pct}%</span>
+              </button>`;
+            })
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function scheduleAutoRelatedNotes(note: Note, token: number) {
+    const noteId = note.id;
+    if (!noteId || note.locked) return;
+    const run = async () => {
+      if (token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
+      try {
+        const ai = await deps.getAi();
+        if (token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
+        const related = await ai.findRelatedNotesByLocalVector(noteId, 3);
+        const slot = $('detail-related-slot');
+        if (!slot || token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
+        if (related.length > 0) {
+          slot.innerHTML = renderRelatedNotesChipsHtml(related, '이 메모와 관련된 다른 메모');
+        }
+      } catch {
+        // 자동 추천 실패 시 기존 수동 버튼을 조용히 유지
+      }
+    };
+    const w = typeof window !== 'undefined'
+      ? (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number })
+      : null;
+    if (w && typeof w.requestIdleCallback === 'function') {
+      w.requestIdleCallback(() => { run(); }, { timeout: 900 });
+    } else {
+      setTimeout(() => { run(); }, 180);
+    }
   }
 
   function highlightTargetMentionHtml(snippetText: string, targetTitle: string): string {
@@ -1209,25 +1274,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             slot.innerHTML = `<div class="detail-related-section" style="font-size:12px;color:var(--text-light)">✨ 로컬 임베딩 기준으로 연관도가 높은 다른 메모가 아직 없어요 (⚙️ AI 설정에서 일괄 임베딩을 실행하면 정확도가 높아집니다).</div>`;
             return;
           }
-          slot.innerHTML = `
-            <div class="detail-related-section">
-              <div style="font-size:12.5px;font-weight:700;color:var(--sky-deep);margin-bottom:8px;display:flex;align-items:center;gap:5px;">
-                <span>✨</span><span>내용이 비슷한 관련 메모 (${related.length})</span>
-              </div>
-              <div style="display:flex;flex-wrap:wrap;gap:6px;">
-                ${related
-                  .map(({ note: rn, similarity }) => {
-                    const cat = CATEGORIES[rn.category];
-                    const icon = cat ? cat.icon : '📝';
-                    const pct = Math.round(similarity * 100);
-                    return `<button type="button" class="backlink-chip" data-backlink-id="${escHtml(rn.id)}" style="display:inline-flex;align-items:center;gap:4px;padding:5px 10px;border-radius:8px;border:1px solid var(--border-color);background:var(--white);color:var(--text);font-size:12px;font-weight:600;cursor:pointer;">
-                      <span>${icon}</span><span>${escHtml(rn.title || '제목 없음')}</span><span style="font-size:11px;color:var(--text-light)">${pct}%</span>
-                    </button>`;
-                  })
-                  .join('')}
-              </div>
-            </div>
-          `;
+          slot.innerHTML = renderRelatedNotesChipsHtml(related, '내용이 비슷한 관련 메모');
         } catch (err: any) {
           findRelatedBtn.disabled = false;
           findRelatedBtn.innerHTML = '<span>✨</span><span>이 메모와 비슷한 메모 보기</span>';

@@ -284,13 +284,13 @@ export function buildRagBodyExcerpt(rawBody: string, queryTermGroups: string[][]
 }
 
 /**
- * Gemini JSON 응답에서 허용된 하위 태그 목록과 정제된 검색 키워드 배열을 안전하게 파싱합니다.
+ * Gemini JSON 응답에서 허용된 하위 태그 목록, 정제된 검색 키워드 배열, 1~2문장 요약을 안전하게 파싱합니다.
  */
 export function parseSuggestedMetaJson(
   rawText: string,
   allowedTags: string[]
-): { tags: string[]; keywords: string[] } {
-  if (!rawText) return { tags: [], keywords: [] };
+): { tags: string[]; keywords: string[]; summary: string } {
+  if (!rawText) return { tags: [], keywords: [], summary: '' };
   const cleaned = rawText
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
@@ -321,9 +321,13 @@ export function parseSuggestedMetaJson(
       )
     ).slice(0, 6);
 
-    return { tags, keywords };
+    const summary = typeof parsed?.summary === 'string'
+      ? parsed.summary.replace(/\s+/g, ' ').trim().slice(0, 220)
+      : '';
+
+    return { tags, keywords, summary };
   } catch {
-    return { tags: [], keywords: [] };
+    return { tags: [], keywords: [], summary: '' };
   }
 }
 

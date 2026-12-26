@@ -51,6 +51,7 @@ export interface NoteLikeRecord {
   body?: unknown;
   snippet?: unknown;
   keywords?: unknown;
+  summary?: unknown;
   links?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -232,6 +233,7 @@ export function toIndexItem(id: string, data: NoteLikeRecord, shardCategory?: st
           ? data.snippet
           : '',
     keywords: typeof data.keywords === 'string' ? data.keywords : '',
+    summary: isLocked ? '' : (typeof data.summary === 'string' ? data.summary : ''),
     links,
     createdAt: (data.createdAt ?? null) as NoteIndexItem['createdAt'],
     updatedAt: (data.updatedAt ?? null) as NoteIndexItem['updatedAt'],
