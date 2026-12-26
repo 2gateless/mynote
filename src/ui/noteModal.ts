@@ -2844,6 +2844,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const btn = (e.target as HTMLElement).closest('[data-md-action]') as HTMLElement | null;
       if (!btn || !noteBodyEl) return;
       const action = btn.dataset.mdAction;
+      if (action === 'pdf') {
+        openPdfInsertModal();
+        return;
+      }
       if (
         action === 'task' ||
         action === 'bullet' ||
@@ -2854,6 +2858,109 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       ) {
         applyQuickMarkdownFormat(action);
       }
+    });
+  }
+
+  // Google Drive PDF 링크 삽입 모달 컨트롤
+  const pdfInsertModal = $('pdf-insert-modal') as HTMLElement | null;
+  const pdfLinkInput = $('pdf-link-input') as HTMLInputElement | null;
+  const btnPdfPaste = $('btn-pdf-paste') as HTMLButtonElement | null;
+  const btnPdfInsertCancel = $('btn-pdf-insert-cancel') as HTMLButtonElement | null;
+  const btnPdfInsertConfirm = $('btn-pdf-insert-confirm') as HTMLButtonElement | null;
+  let savedPdfCursorRange: { start: number; end: number } | null = null;
+
+  function openPdfInsertModal() {
+    if (!pdfInsertModal || !pdfLinkInput || !noteBodyEl) return;
+    savedPdfCursorRange = {
+      start: noteBodyEl.selectionStart ?? noteBodyEl.value.length,
+      end: noteBodyEl.selectionEnd ?? noteBodyEl.value.length,
+    };
+    pdfLinkInput.value = '';
+    openDialog(pdfInsertModal);
+    // 클립보드에 이미 구글 드라이브 링크가 복사되어 있으면 자동 채우기
+    if (navigator.clipboard?.readText) {
+      navigator.clipboard.readText()
+        .then(txt => {
+          const trimmed = (txt || '').trim();
+          if (trimmed && /https?:\/\/drive\.google\.com\//i.test(trimmed) && !pdfLinkInput.value) {
+            pdfLinkInput.value = trimmed;
+          }
+        })
+        .catch(() => {});
+    }
+    setTimeout(() => {
+      pdfLinkInput.focus();
+      pdfLinkInput.select();
+    }, 60);
+  }
+
+  function closePdfInsertModal() {
+    if (pdfInsertModal) closeDialog(pdfInsertModal);
+  }
+
+  function confirmPdfInsert() {
+    if (!pdfLinkInput || !noteBodyEl) return;
+    const rawUrl = pdfLinkInput.value.trim();
+    if (!rawUrl) {
+      showToast('구글 드라이브 PDF 링크를 붙여넣어 주세요 📄');
+      pdfLinkInput.focus();
+      return;
+    }
+    if (!/^https?:\/\/drive\.google\.com\/(?:file\/d\/[A-Za-z0-9_-]+|(?:open|uc)\?(?:[^#\s]*&)?id=[A-Za-z0-9_-]+)/i.test(rawUrl)) {
+      showToast('올바른 Google Drive PDF 공유 링크가 아닙니다');
+      pdfLinkInput.focus();
+      return;
+    }
+    const start = savedPdfCursorRange?.start ?? noteBodyEl.selectionStart ?? noteBodyEl.value.length;
+    const end = savedPdfCursorRange?.end ?? noteBodyEl.selectionEnd ?? noteBodyEl.value.length;
+    const current = noteBodyEl.value;
+    const prefix = start > 0 && current[start - 1] !== '\n' ? '\n' : '';
+    const suffix = end < current.length && current[end] !== '\n' ? '\n' : '';
+    const snippet = `${prefix}[📄 참조 PDF 보기](${rawUrl})${suffix}`;
+    noteBodyEl.value = current.slice(0, start) + snippet + current.slice(end);
+    const nextPos = start + snippet.length;
+    noteBodyEl.setSelectionRange(nextPos, nextPos);
+    noteBodyEl.dispatchEvent(new Event('input', { bubbles: true }));
+    scheduleSaveDraft();
+    closePdfInsertModal();
+    showToast('📄 참조 PDF 보기 링크를 삽입했어요');
+    noteBodyEl.focus({ preventScroll: true });
+  }
+
+  if (btnPdfPaste && pdfLinkInput) {
+    btnPdfPaste.onclick = async () => {
+      try {
+        if (!navigator.clipboard?.readText) {
+          showToast('입력창을 길게 눌러 직접 붙여넣어 주세요');
+          pdfLinkInput.focus();
+          return;
+        }
+        const txt = (await navigator.clipboard.readText()).trim();
+        if (txt) {
+          pdfLinkInput.value = txt;
+          pdfLinkInput.focus();
+        } else {
+          showToast('클립보드가 비어 있어요');
+        }
+      } catch {
+        showToast('입력창을 길게 눌러 직접 붙여넣어 주세요');
+        pdfLinkInput.focus();
+      }
+    };
+  }
+  if (btnPdfInsertCancel) btnPdfInsertCancel.onclick = () => closePdfInsertModal();
+  if (btnPdfInsertConfirm) btnPdfInsertConfirm.onclick = () => confirmPdfInsert();
+  if (pdfLinkInput) {
+    pdfLinkInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        confirmPdfInsert();
+      }
+    });
+  }
+  if (pdfInsertModal) {
+    pdfInsertModal.addEventListener('click', e => {
+      if ((e.target as HTMLElement).id === 'pdf-insert-modal') closePdfInsertModal();
     });
   }
 
