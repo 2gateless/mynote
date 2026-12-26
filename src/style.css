@@ -782,6 +782,58 @@
   .video-drive-meta-text { font-size: 12px; font-weight: 600; color: var(--sky-deep); flex: 1; }
   .video-drive-meta-arrow { font-size: 13px; color: var(--text-light); }
 
+  /* Google Drive PDF — 카드형 (2gateless/doc 폴더 등 PDF 링크 열람용) */
+  .pdf-drive-card {
+    margin: 12px 0;
+    padding: 12px 14px;
+    border-radius: 13px;
+    border: 1.5px solid var(--sky-mid);
+    background: var(--sky-light);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    text-decoration: none;
+    color: var(--text);
+    box-shadow: 0 3px 12px rgba(90, 144, 176, 0.12);
+    transition: transform 0.15s, box-shadow 0.15s, background 0.15s;
+  }
+  .pdf-drive-card:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 18px rgba(90, 144, 176, 0.22);
+    background: #eaf4fb;
+  }
+  .pdf-drive-card:active { transform: scale(0.985); }
+  .pdf-drive-icon {
+    font-size: 26px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+  .pdf-drive-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+  .pdf-drive-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--sky-deep);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pdf-drive-meta {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-light);
+  }
+  .pdf-drive-arrow {
+    font-size: 18px;
+    color: var(--text-light);
+    flex-shrink: 0;
+  }
+
   .detail-images {
     margin-top: 16px;
     display: flex;

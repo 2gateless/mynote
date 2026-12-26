@@ -78,6 +78,38 @@ export function stopAllVideos() {
   }
 }
 
+/**
+ * Google Drive PDF 링크([제목.pdf](url) 등)를 카드형 HTML로 변환합니다.
+ * - 향후 2단계에서 2gateless/doc 폴더 연동 시에도 동일한 마크다운 링크 형식을 그대로 재사용할 수 있습니다.
+ */
+export function buildPdfDriveCard(url: string, rawLabel: string): string | null {
+  const fileIdMatch =
+    url.match(/https?:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/) ||
+    url.match(/https?:\/\/drive\.google\.com\/(?:open|uc)\?(?:[^#\s]*&)?id=([A-Za-z0-9_-]+)/);
+  if (!fileIdMatch) return null;
+
+  const cleanLabel = rawLabel
+    .replace(/<[^>]*>/g, '')
+    .replace(/^📄\s*/u, '')
+    .replace(/^PDF\s*:\s*/i, '')
+    .trim();
+  const isPdfLabel =
+    /\.pdf\b/i.test(rawLabel) ||
+    /^\s*(?:📄|PDF\s*:)/iu.test(rawLabel);
+  if (!isPdfLabel) return null;
+
+  const displayTitle = escHtml(cleanLabel || 'PDF 문서');
+  const openUrl = escHtml(`https://drive.google.com/file/d/${fileIdMatch[1]}/view`);
+  return `<a class="pdf-drive-card" href="${openUrl}" target="_blank" rel="noopener noreferrer">`
+    + `<span class="pdf-drive-icon" aria-hidden="true">📄</span>`
+    + `<span class="pdf-drive-body">`
+    + `<span class="pdf-drive-title">${displayTitle}</span>`
+    + `<span class="pdf-drive-meta">Google Drive PDF · 탭하여 열람</span>`
+    + `</span>`
+    + `<span class="pdf-drive-arrow" aria-hidden="true">›</span>`
+    + `</a>`;
+}
+
 // 동영상 URL → iframe embed HTML 생성
 export function buildVideoEmbed(url: string, index = 0) {
   let embedUrl = null;
@@ -346,6 +378,15 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
       return `<input type="checkbox" class="detail-task-cb" data-task-idx="${idx}"${isChecked ? ' checked' : ''} aria-label="체크리스트 항목 ${idx + 1} 완료 전환">`;
     });
   }
+
+  // ⑨-b Google Drive PDF 마크다운 링크([제목.pdf](url) / [PDF: 제목](url) / [📄 제목](url))를 카드형 UI로 변환
+  parsedBody = parsedBody.replace(
+    /<a\b[^>]*\bhref=["'](https?:\/\/drive\.google\.com\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
+    (full, href: string, innerHtml: string) => {
+      const card = buildPdfDriveCard(href.replace(/&amp;/g, '&'), innerHtml);
+      return card || full;
+    }
+  );
 
   // ⑨ 모든 치환 완료 후 최종 DOMPurify 살균 (mXSS 원천 차단, 검증된 동영상 iframe·위키링크 버튼·체크박스·KaTeX 마크업 허용)
   parsedBody = purifyModule.sanitize(parsedBody, {

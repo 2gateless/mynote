@@ -17,6 +17,7 @@ import {
   escHtml,
   toMillis,
   buildVideoEmbed,
+  buildPdfDriveCard,
   parseMarkdownBody,
   linkify,
   scoreKoreanTitleMatch,
@@ -224,5 +225,23 @@ describe('formatter 유틸리티', () => {
     expect(typoMatch).toBeGreaterThan(0);
     expect(noSpaceMatch).toBeGreaterThan(0);
     expect(unrelated).toBe(0);
+  });
+
+  it('buildPdfDriveCard는 Google Drive PDF 마크다운 링크를 안전한 카드 HTML로 변환하고 일반 링크는 null을 반환한다', () => {
+    const html = buildPdfDriveCard('https://drive.google.com/file/d/AbC_123-xyZ/view?usp=sharing', '2026_자료집.pdf');
+    expect(html).toContain('class="pdf-drive-card"');
+    expect(html).toContain('href="https://drive.google.com/file/d/AbC_123-xyZ/view"');
+    expect(html).toContain('2026_자료집.pdf');
+
+    const byPrefix = buildPdfDriveCard('https://drive.google.com/open?id=FileId999', 'PDF: 회의록 정리');
+    expect(byPrefix).toContain('href="https://drive.google.com/file/d/FileId999/view"');
+    expect(byPrefix).toContain('회의록 정리');
+
+    const xss = buildPdfDriveCard('https://drive.google.com/file/d/SafeId123/view', '📄 <script>alert(1)</script> 보고서.pdf');
+    expect(xss).not.toContain('<script>');
+    expect(xss).toContain('보고서.pdf');
+
+    expect(buildPdfDriveCard('https://drive.google.com/file/d/Video123/view', '일반 문서 보기')).toBeNull();
+    expect(buildPdfDriveCard('https://example.com/test.pdf', 'test.pdf')).toBeNull();
   });
 });
