@@ -155,10 +155,18 @@ export function initImageViewer() {
   const viewerResetBtn = document.getElementById('img-viewer-zoom-reset');
   const viewerZoomInBtn = document.getElementById('img-viewer-zoom-in');
   const viewerZoomOutBtn = document.getElementById('img-viewer-zoom-out');
+  const viewerFillBtn = document.getElementById('img-viewer-fill') as HTMLButtonElement | null;
   const viewerCloseBtn = document.getElementById('img-viewer-close');
+  const viewerSlideshowBtn = document.getElementById('img-viewer-slideshow') as HTMLButtonElement | null;
   const viewerCopyBtn = document.getElementById('img-viewer-copy') as HTMLButtonElement | null;
   const viewerDownloadBtn = document.getElementById('img-viewer-download') as HTMLButtonElement | null;
   const viewerShareBtn = document.getElementById('img-viewer-share') as HTMLButtonElement | null;
+
+  // 슬라이드 보기 & 화면 가득채우기 상태
+  const SLIDESHOW_INTERVAL_MS = 3000;
+  let isSlideshowActive = false;
+  let slideshowTimer: ReturnType<typeof setInterval> | null = null;
+  let isFullscreenFill = false;
 
   if (viewerShareBtn && isMobileDevice() && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     viewerShareBtn.style.display = 'flex';
@@ -221,22 +229,121 @@ export function initImageViewer() {
     }
   }
 
+  function syncSlideshowUI() {
+    const hasMulti = galleryUrls.length > 1;
+    if (viewerSlideshowBtn) {
+      viewerSlideshowBtn.style.display = hasMulti ? 'flex' : 'none';
+      viewerSlideshowBtn.classList.toggle('active', isSlideshowActive);
+      viewerSlideshowBtn.setAttribute('aria-pressed', String(isSlideshowActive));
+      viewerSlideshowBtn.textContent = isSlideshowActive ? '⏸ 슬라이드 중지' : '▶ 슬라이드 보기';
+    }
+    if (viewer) {
+      viewer.classList.toggle('slideshow-active', isSlideshowActive);
+    }
+    if (viewerCounter && hasMulti) {
+      viewerCounter.textContent = isSlideshowActive
+        ? `▶ ${galleryIndex + 1} / ${galleryUrls.length}`
+        : `${galleryIndex + 1} / ${galleryUrls.length}`;
+    }
+  }
+
+  function clearSlideshowTimer() {
+    if (slideshowTimer) {
+      clearInterval(slideshowTimer);
+      slideshowTimer = null;
+    }
+  }
+
+  function restartSlideshowTimer() {
+    clearSlideshowTimer();
+    if (!isSlideshowActive || galleryUrls.length <= 1) return;
+    slideshowTimer = setInterval(() => {
+      if (!viewer || !isDialogOpen(viewer) || galleryUrls.length <= 1) {
+        stopSlideshow();
+        return;
+      }
+      stepGallery(1, true);
+    }, SLIDESHOW_INTERVAL_MS);
+  }
+
+  function stopSlideshow() {
+    isSlideshowActive = false;
+    clearSlideshowTimer();
+    syncSlideshowUI();
+  }
+
+  function startSlideshow() {
+    if (galleryUrls.length <= 1) return;
+    // 확대 상태라면 먼저 화면 맞춤(1배율)으로 복귀한 뒤 슬라이드 시작
+    if (viewerScale > 1.05) {
+      resetViewerZoom(true);
+    }
+    isSlideshowActive = true;
+    syncSlideshowUI();
+    restartSlideshowTimer();
+    showToast('슬라이드 보기를 시작했어요 (3초 간격)');
+  }
+
+  function toggleSlideshow() {
+    if (isSlideshowActive) {
+      stopSlideshow();
+    } else {
+      startSlideshow();
+    }
+  }
+
+  function syncFillUI() {
+    if (viewer) {
+      viewer.classList.toggle('fullscreen-fill', isFullscreenFill);
+    }
+    if (viewerFillBtn) {
+      viewerFillBtn.classList.toggle('active', isFullscreenFill);
+      viewerFillBtn.setAttribute('aria-pressed', String(isFullscreenFill));
+      viewerFillBtn.textContent = isFullscreenFill ? '🗗 기본화면' : '⛶ 가득채우기';
+      viewerFillBtn.title = isFullscreenFill ? '기본 화면 크기로 복귀' : '화면 가득채우기 토글';
+    }
+  }
+
+  function exitBrowserFullscreenIfActive() {
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  function toggleFullscreenFill() {
+    isFullscreenFill = !isFullscreenFill;
+    if (isFullscreenFill) {
+      if (viewerScale > 1.05) resetViewerZoom(false);
+      // 브라우저 Fullscreen API 지원 시 실제 전체화면 진입 (미지원 시에도 CSS 가득채우기 동작)
+      if (viewer && typeof viewer.requestFullscreen === 'function' && !document.fullscreenElement) {
+        viewer.requestFullscreen().catch(() => {});
+      }
+    } else {
+      exitBrowserFullscreenIfActive();
+    }
+    syncFillUI();
+  }
+
   function syncGalleryControlsUI() {
     const total = galleryUrls.length;
     const hasMulti = total > 1;
     if (viewerCounter) {
       viewerCounter.style.display = hasMulti ? 'block' : 'none';
       if (hasMulti) {
-        viewerCounter.textContent = `${galleryIndex + 1} / ${total}`;
+        viewerCounter.textContent = isSlideshowActive
+          ? `▶ ${galleryIndex + 1} / ${total}`
+          : `${galleryIndex + 1} / ${total}`;
       }
     }
     if (viewerPrevBtn) viewerPrevBtn.style.display = hasMulti ? 'flex' : 'none';
     if (viewerNextBtn) viewerNextBtn.style.display = hasMulti ? 'flex' : 'none';
     if (viewerHint) {
       viewerHint.textContent = hasMulti
-        ? '💡 좌우로 쓸어 넘기기 · 더블클릭 2배 확대'
+        ? '💡 좌우로 쓸어 넘기기 · 더블클릭 2배 확대 · Space 슬라이드'
         : '💡 더블클릭하면 2배 확대 · 드래그로 이동';
     }
+    syncSlideshowUI();
+    syncFillUI();
   }
 
   function updateViewerTransform(smooth = true) {
@@ -278,9 +385,13 @@ export function initImageViewer() {
    */
   let stepRafId = 0;
 
-  function stepGallery(delta: 1 | -1) {
+  function stepGallery(delta: 1 | -1, fromTimer = false) {
     const total = galleryUrls.length;
     if (!viewerImg || total <= 1) return;
+
+    if (!fromTimer && isSlideshowActive) {
+      restartSlideshowTimer();
+    }
 
     if (rafId) {
       cancelAnimationFrame(rafId);
@@ -330,6 +441,7 @@ export function initImageViewer() {
 
   function toggleViewerDoubleZoom(originX?: number, originY?: number) {
     if (viewerScale <= 1.05) {
+      if (isSlideshowActive) stopSlideshow();
       viewerScale = 2;
       if (originX !== undefined && originY !== undefined && viewerViewport) {
         const rect = viewerViewport.getBoundingClientRect();
@@ -351,6 +463,12 @@ export function initImageViewer() {
   }
 
   function cleanupImageViewerResources() {
+    stopSlideshow();
+    if (isFullscreenFill) {
+      isFullscreenFill = false;
+      syncFillUI();
+    }
+    exitBrowserFullscreenIfActive();
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = 0;
@@ -422,6 +540,28 @@ export function initImageViewer() {
   if (viewerCloseBtn) viewerCloseBtn.onclick = () => closeImageViewer();
   if (viewerResetBtn) viewerResetBtn.onclick = () => resetViewerZoom(true);
   if (viewerToggleBtn) viewerToggleBtn.onclick = () => toggleViewerDoubleZoom();
+  if (viewerSlideshowBtn) {
+    viewerSlideshowBtn.onclick = (e) => {
+      e.stopPropagation();
+      toggleSlideshow();
+    };
+  }
+  if (viewerFillBtn) {
+    viewerFillBtn.onclick = (e) => {
+      e.stopPropagation();
+      toggleFullscreenFill();
+    };
+  }
+
+  // 사용자가 Esc 등으로 브라우저 전체화면을 직접 빠져나온 경우 가득채우기 버튼 상태 동기화
+  if (typeof document !== 'undefined') {
+    document.addEventListener('fullscreenchange', () => {
+      if (!document.fullscreenElement && isFullscreenFill && viewer && isDialogOpen(viewer)) {
+        isFullscreenFill = false;
+        syncFillUI();
+      }
+    });
+  }
 
   if (viewerPrevBtn) {
     viewerPrevBtn.onclick = (e) => {
@@ -438,6 +578,7 @@ export function initImageViewer() {
 
   if (viewerZoomInBtn) {
     viewerZoomInBtn.onclick = () => {
+      if (isSlideshowActive) stopSlideshow();
       viewerScale = Math.min(5, Math.round((viewerScale + 0.5) * 10) / 10);
       updateViewerTransform(true);
     };
@@ -872,6 +1013,11 @@ export function initImageViewer() {
     if (e.key === 'ArrowRight' && galleryUrls.length > 1) {
       e.preventDefault();
       stepGallery(1);
+      return;
+    }
+    if (e.key === ' ' && galleryUrls.length > 1) {
+      e.preventDefault();
+      toggleSlideshow();
       return;
     }
     if (e.key === 'Escape' && !(typeof HTMLDialogElement !== 'undefined' && viewer instanceof HTMLDialogElement)) {

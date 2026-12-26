@@ -872,6 +872,38 @@
   .img-viewer-tool-btn:active {
     transform: translateY(0);
   }
+  .img-viewer-fill-btn.active {
+    background: rgba(99, 102, 241, 0.85);
+    border-color: rgba(199, 210, 254, 0.85);
+  }
+  dialog.img-viewer-overlay.fullscreen-fill {
+    background: #000;
+  }
+  dialog.img-viewer-overlay.fullscreen-fill .img-viewer-img {
+    width: 100vw;
+    height: 100vh;
+    max-width: 100vw;
+    max-height: 100vh;
+    border-radius: 0;
+    box-shadow: none;
+    object-fit: cover;
+  }
+  dialog.img-viewer-overlay.fullscreen-fill .img-viewer-topbar,
+  dialog.img-viewer-overlay.fullscreen-fill .img-viewer-bottombar {
+    opacity: 0.72;
+    transition: opacity 0.2s ease;
+  }
+  dialog.img-viewer-overlay.fullscreen-fill .img-viewer-topbar:hover,
+  dialog.img-viewer-overlay.fullscreen-fill .img-viewer-bottombar:hover {
+    opacity: 1;
+  }
+  dialog.img-viewer-overlay.slideshow-active .img-viewer-counter {
+    background: rgba(16, 185, 129, 0.88);
+    border-color: rgba(167, 243, 208, 0.8);
+  }
+  dialog.img-viewer-overlay.slideshow-active .img-viewer-img {
+    transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.38s ease;
+  }
   .img-viewer-close {
     pointer-events: auto;
     background: rgba(255,255,255,0.2); border: 1px solid rgba(255,255,255,0.35);
@@ -927,8 +959,10 @@
   .img-viewer-bottombar {
     position: absolute; bottom: 24px; left: 0; right: 0;
     display: flex; justify-content: center; align-items: center; gap: 10px;
+    flex-wrap: wrap;
     pointer-events: none; z-index: 10; padding: 0 16px;
   }
+  .img-viewer-slideshow,
   .img-viewer-copy,
   .img-viewer-download,
   .img-viewer-share {
@@ -941,18 +975,34 @@
     transition: background 0.2s, transform 0.15s; white-space: nowrap;
     box-shadow: 0 4px 16px rgba(0,0,0,0.3);
   }
+  .img-viewer-slideshow {
+    background: rgba(99, 102, 241, 0.82);
+    border-color: rgba(199, 210, 254, 0.65);
+  }
+  .img-viewer-slideshow.active {
+    background: rgba(16, 185, 129, 0.86);
+    border-color: rgba(167, 243, 208, 0.75);
+  }
   .img-viewer-copy {
     background: rgba(58, 125, 168, 0.72);
     border-color: rgba(180, 220, 245, 0.55);
   }
+  .img-viewer-slideshow:hover,
   .img-viewer-copy:hover,
   .img-viewer-download:hover,
   .img-viewer-share:hover {
     background: rgba(255,255,255,0.35); transform: translateY(-1px);
   }
+  .img-viewer-slideshow:hover {
+    background: rgba(99, 102, 241, 0.96);
+  }
+  .img-viewer-slideshow.active:hover {
+    background: rgba(16, 185, 129, 0.98);
+  }
   .img-viewer-copy:hover {
     background: rgba(58, 125, 168, 0.92);
   }
+  .img-viewer-slideshow:disabled,
   .img-viewer-copy:disabled,
   .img-viewer-download:disabled,
   .img-viewer-share:disabled {
@@ -967,10 +1017,11 @@
     .img-viewer-nav { width: 38px; height: 38px; font-size: 24px; background: rgba(15, 23, 36, 0.45); }
     .img-viewer-nav.prev { left: 8px; }
     .img-viewer-nav.next { right: 8px; }
-    .img-viewer-bottombar { bottom: 16px; gap: 8px; padding: 0 12px; }
+    .img-viewer-bottombar { bottom: 16px; gap: 6px; padding: 0 10px; }
+    .img-viewer-slideshow,
     .img-viewer-copy,
     .img-viewer-download,
-    .img-viewer-share { padding: 9px 15px; font-size: 13px; }
+    .img-viewer-share { padding: 8px 12px; font-size: 12.5px; }
   }
 
   /* 이미지 다운로드 컨텍스트 메뉴 (Native Popover) */
