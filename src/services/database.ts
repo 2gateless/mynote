@@ -493,6 +493,38 @@ export async function updateNoteWithIndex(
   return { updatedAt: nowTs };
 }
 
+// 상세 화면 1클릭 AI 요약 생성 시 카테고리 샤드 인덱스 내 해당 메모의 summary 필드만 동기화
+export async function updateNoteIndexSummaryMeta(
+  noteId: string,
+  categories: string[],
+  summary: string
+) {
+  if (!appState.currentUser || !noteId) return;
+  const uid = appState.currentUser.uid;
+  const targetCats = Array.from(new Set(categories.filter(c => c && c in CATEGORIES)));
+  if (targetCats.length === 0) return;
+
+  await runTransaction(db, async (t) => {
+    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
+    targetCats.forEach((c) => {
+      const state = shardStates.get(c);
+      if (!state || !state.exists) return;
+      let changed = false;
+      const updatedList = state.notes.map(item => {
+        if (item.id !== noteId) return item;
+        changed = true;
+        return {
+          ...item,
+          summary,
+        };
+      });
+      if (changed) {
+        writeCategoryShardsInTx(t, uid, c, updatedList, state.prevShardCount);
+      }
+    });
+  });
+}
+
 // 백그라운드 임베딩 생성/무효화 완료 시 카테고리 샤드 인덱스 내 해당 메모의 임베딩 메타데이터 동기화
 export async function updateNoteIndexEmbeddingMeta(
   noteId: string,

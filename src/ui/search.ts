@@ -739,10 +739,22 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       ? '🔒 ' + escHtml(note.title || '제목 없음')
       : escHtml(note.title || '제목 없음');
     const fullBodyLower = note.locked ? undefined : getCachedPlainBodyLower(note.id);
+    const summaryText = !note.locked && typeof note.summary === 'string' ? note.summary.trim() : '';
+    const summaryLower = summaryText.toLowerCase();
+    const titleLower = (note.title || '').toLowerCase();
+    // 요약이 있으면 검색 카드 미리보기로 우선 표시 (단, 검색어가 제목·요약에 없고 본문 깊숙한 곳에만 있을 때만 KWIC 유지)
+    const hasHitInTitleOrSummary =
+      keywords.length === 0 ||
+      keywords.some(k => {
+        const kl = k.toLowerCase();
+        return kl && (titleLower.includes(kl) || summaryLower.includes(kl));
+      });
     const kwicSnippet = buildKwicSnippet(note.snippet || '', fullBodyLower, keywords, 145);
     const snippetHtml = note.locked
       ? '🔒 잠긴 메모입니다'
-      : escHtml(kwicSnippet);
+      : summaryText && hasHitInTitleOrSummary
+        ? `<span style="color:#4338CA;font-weight:700;font-size:11.5px;margin-right:4px">📝 요약</span>${escHtml(summaryText)}`
+        : escHtml(kwicSnippet);
 
     return `<div class="search-result-item" data-id="${escHtml(note.id)}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
       <div class="search-result-title">${titleHtml}</div>

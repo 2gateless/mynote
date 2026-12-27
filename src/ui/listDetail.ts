@@ -11,6 +11,7 @@ import {
   getSingleNote,
   deleteNoteWithIndex,
   updateNoteWithIndex,
+  updateNoteIndexSummaryMeta,
   toIndexItem,
   NoteConflictError
 } from '../services/database';
@@ -1207,6 +1208,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             return;
           }
           await updateDoc(doc(db, 'notes', noteId), { summary: suggested.summary });
+          // 새로고침·다른 기기에서도 검색 및 검색 카드에 AI 요약이 바로 반영되도록 인덱스 샤드에도 동기화
+          updateNoteIndexSummaryMeta(noteId, getNoteCategories(curNote), suggested.summary).catch(err =>
+            console.warn('카테고리 인덱스 AI 요약 동기화 오류:', err)
+          );
           if (appState.currentNote?.id === noteId) {
             appState.currentNote.summary = suggested.summary;
             rememberDetailCache(appState.currentNote);
@@ -1215,6 +1220,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             ? appState.allNotesCache.find(n => n.id === noteId)
             : null;
           if (idxItem) idxItem.summary = suggested.summary;
+          deps.onCacheNoteUpdated?.(noteId, { summary: suggested.summary }, 'detail');
           const slot = $('detail-summary-slot');
           if (slot && checkToken === detailRenderToken && appState.currentNote?.id === noteId) {
             slot.innerHTML = renderAiSummaryCardHtml(suggested.summary);

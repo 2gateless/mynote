@@ -205,7 +205,8 @@ function getSearchIndex(): SearchIndexEntry[] {
     appState.searchIndex = notes.map(n => {
       const snipLower = n.locked ? '' : stripMarkupForSearch(n.snippet || '').toLowerCase();
       const titleLower = (n.title || '').toLowerCase();
-      const metaLower = `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
+      const summaryLower = n.locked ? '' : (n.summary || '').toLowerCase();
+      const metaLower = `${n.keywords || ''} ${getNoteTags(n).join(' ')} ${summaryLower}`.toLowerCase();
       const keywordTokenSet = new Set<string>();
       if (n.keywords) {
         for (const rawTok of n.keywords.split(',')) {
@@ -734,6 +735,7 @@ function handleCacheNoteUpdated(
         tag: updated.tag !== undefined ? (updated.tag || '') : prev.tag,
         tags: updated.tags ?? prev.tags,
         keywords: updated.keywords ?? prev.keywords,
+        summary: updated.locked ? '' : (updated.summary ?? prev.summary),
         pinned: updated.pinned ?? prev.pinned,
         pinnedAt: updated.pinnedAt !== undefined ? updated.pinnedAt : prev.pinnedAt,
         updatedAt: updated.updatedAt !== undefined ? updated.updatedAt : prev.updatedAt,
