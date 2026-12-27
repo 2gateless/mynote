@@ -2645,6 +2645,35 @@
     background: var(--white);
     border-color: var(--sky-deep);
   }
+  .chatbot-voice-btn {
+    width: 42px;
+    height: 42px;
+    border-radius: 12px;
+    border: 1.5px solid var(--border-color);
+    background: var(--white);
+    color: var(--text);
+    font-size: 18px;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.15s, border-color 0.15s, transform 0.12s;
+  }
+  .chatbot-voice-btn:hover {
+    background: var(--sky-light);
+    border-color: var(--sky-dark);
+  }
+  .chatbot-voice-btn.recording {
+    background: #FEE2E2;
+    border-color: var(--danger);
+    animation: chatbotVoicePulse 1.1s ease-in-out infinite;
+  }
+  @keyframes chatbotVoicePulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.06); }
+  }
   .chatbot-send-btn {
     height: 42px;
     padding: 0 16px;

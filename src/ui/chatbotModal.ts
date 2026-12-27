@@ -50,6 +50,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   const statusBar = $('chatbot-status-bar') as HTMLElement | null;
   const messagesEl = $('chatbot-messages') as HTMLElement | null;
   const inputEl = $('chatbot-input') as HTMLTextAreaElement | null;
+  const btnVoice = $('btn-chatbot-voice') as HTMLButtonElement | null;
   const btnSend = $('btn-chatbot-send') as HTMLButtonElement | null;
   const btnClear = $('btn-chatbot-clear') as HTMLButtonElement | null;
   const btnConfig = $('btn-chatbot-config') as HTMLButtonElement | null;
@@ -67,6 +68,83 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   let isGenerating = false;
   let savedMessagesScrollTop = 0;
   let chatSessionToken = 0;
+  let voiceRecognition: any = null;
+  let isVoiceRecording = false;
+
+  function stopChatbotVoice() {
+    if (voiceRecognition) {
+      try {
+        voiceRecognition.onresult = null;
+        voiceRecognition.onerror = null;
+        voiceRecognition.onend = null;
+        if (typeof voiceRecognition.abort === 'function') {
+          voiceRecognition.abort();
+        } else {
+          voiceRecognition.stop();
+        }
+      } catch { /* 이미 종료된 음성 인식 객체 무시 */ }
+      voiceRecognition = null;
+    }
+    isVoiceRecording = false;
+    if (btnVoice) {
+      btnVoice.classList.remove('recording');
+      btnVoice.setAttribute('aria-pressed', 'false');
+      btnVoice.textContent = '🎤';
+      btnVoice.title = '음성으로 질문 입력';
+    }
+  }
+
+  function startChatbotVoice() {
+    if (!inputEl) return;
+    const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SR) {
+      showToast('이 브라우저는 음성 입력을 지원하지 않아요');
+      return;
+    }
+    const baseText = inputEl.value.trim();
+    const rec = new SR();
+    rec.lang = 'ko-KR';
+    rec.interimResults = true;
+    rec.continuous = false;
+    voiceRecognition = rec;
+    isVoiceRecording = true;
+    if (btnVoice) {
+      btnVoice.classList.add('recording');
+      btnVoice.setAttribute('aria-pressed', 'true');
+      btnVoice.textContent = '⏹';
+      btnVoice.title = '음성 입력 중지';
+    }
+    showToast('말씀해 주세요 🎤 (완료 후 전송 버튼을 누르세요)');
+
+    rec.onresult = (event: any) => {
+      let transcript = '';
+      for (let i = 0; i < event.results.length; i++) {
+        transcript += event.results[i][0].transcript;
+      }
+      const clean = transcript.trim();
+      inputEl.value = baseText ? `${baseText} ${clean}`.trim() : clean;
+      autoResizeInput();
+    };
+    rec.onerror = (event: any) => {
+      const code = event?.error;
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        showToast('마이크 권한이 차단되어 있어요. 브라우저 설정에서 허용해 주세요');
+      } else if (code !== 'aborted' && code !== 'no-speech') {
+        showToast('음성 인식에 실패했어요. 다시 시도해 주세요');
+      }
+      stopChatbotVoice();
+    };
+    rec.onend = () => {
+      stopChatbotVoice();
+      inputEl.focus({ preventScroll: true });
+    };
+    try {
+      rec.start();
+    } catch {
+      stopChatbotVoice();
+      showToast('음성 입력을 시작할 수 없어요');
+    }
+  }
 
   function abortGeneration() {
     if (activeAbortController) {
@@ -238,6 +316,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
 
   let isPreparingQuestion = false;
   async function submitQuestion(rawText?: string) {
+    stopChatbotVoice();
     if (isGenerating) {
       abortGeneration();
       return;
@@ -505,6 +584,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       savedMessagesScrollTop = messagesEl.scrollTop;
     }
     abortGeneration();
+    stopChatbotVoice();
     resetChatbotViewport();
     if (isDialogOpen(modalEl)) {
       closeDialog(modalEl);
@@ -518,6 +598,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
   function clearChatbotSession() {
     chatSessionToken++;
     abortGeneration();
+    stopChatbotVoice();
     chatHistory = [];
     savedMessagesScrollTop = 0;
     if (inputEl) {
@@ -561,6 +642,15 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
         await deps.openAiConfigModal();
       }
     });
+  }
+  if (btnVoice) {
+    btnVoice.onclick = () => {
+      if (isVoiceRecording) {
+        stopChatbotVoice();
+      } else {
+        startChatbotVoice();
+      }
+    };
   }
   if (btnSend) {
     btnSend.onclick = () => {
