@@ -2620,11 +2620,17 @@
   .chatbot-input-bar {
     background: var(--white);
     border-top: 1.5px solid var(--border-color);
-    padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    /* 모바일 하단 내비게이션 바·화면 곡면과 겹쳐 입력창 하단이 잘리지 않도록 한 줄 여유 공간 확보 */
+    padding: 10px 12px calc(30px + env(safe-area-inset-bottom, 0px));
     display: flex;
     align-items: flex-end;
     gap: 8px;
     flex-shrink: 0;
+  }
+  @media (min-width: 640px) {
+    .chatbot-input-bar {
+      padding: 10px 14px 12px;
+    }
   }
   .chatbot-input {
     flex: 1;
