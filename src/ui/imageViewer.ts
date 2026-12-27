@@ -292,29 +292,39 @@ export function initImageViewer() {
     }, SLIDESHOW_INTERVAL_MS);
   }
 
-  function stopSlideshow() {
-    isSlideshowActive = false;
-    clearSlideshowTimer();
+  function applySlideshowTransition(type: SlideshowTransitionInput['type']): boolean {
+    const prevActive = isSlideshowActive;
+    const { nextActive, restartTimer } = resolveSlideshowAction({
+      type,
+      active: isSlideshowActive,
+      total: galleryUrls.length,
+    });
+    if (nextActive && !prevActive && viewerScale > 1.05) {
+      resetViewerZoom(true);
+    }
+    isSlideshowActive = nextActive;
+    if (restartTimer) {
+      restartSlideshowTimer();
+    } else if (!nextActive) {
+      clearSlideshowTimer();
+    }
     syncSlideshowUI();
+    return nextActive && !prevActive;
+  }
+
+  function stopSlideshow() {
+    applySlideshowTransition('close');
   }
 
   function startSlideshow() {
-    if (galleryUrls.length <= 1) return;
-    // 확대 상태라면 먼저 화면 맞춤(1배율)으로 복귀한 뒤 슬라이드 시작
-    if (viewerScale > 1.05) {
-      resetViewerZoom(true);
+    if (applySlideshowTransition('start')) {
+      showToast('슬라이드 보기를 시작했어요 (3초 간격)');
     }
-    isSlideshowActive = true;
-    syncSlideshowUI();
-    restartSlideshowTimer();
-    showToast('슬라이드 보기를 시작했어요 (3초 간격)');
   }
 
   function toggleSlideshow() {
-    if (isSlideshowActive) {
-      stopSlideshow();
-    } else {
-      startSlideshow();
+    if (applySlideshowTransition('toggle')) {
+      showToast('슬라이드 보기를 시작했어요 (3초 간격)');
     }
   }
 
@@ -415,8 +425,8 @@ export function initImageViewer() {
     const total = galleryUrls.length;
     if (!viewerImg || total <= 1) return;
 
-    if (!fromTimer && isSlideshowActive) {
-      restartSlideshowTimer();
+    if (!fromTimer) {
+      applySlideshowTransition('manualStep');
     }
 
     if (rafId) {
@@ -467,7 +477,7 @@ export function initImageViewer() {
 
   function toggleViewerDoubleZoom(originX?: number, originY?: number) {
     if (viewerScale <= 1.05) {
-      if (isSlideshowActive) stopSlideshow();
+      applySlideshowTransition('zoom');
       viewerScale = 2;
       if (originX !== undefined && originY !== undefined && viewerViewport) {
         const rect = viewerViewport.getBoundingClientRect();
@@ -512,8 +522,14 @@ export function initImageViewer() {
     if (viewerImg) {
       viewerImg.removeAttribute('src');
     }
-    if (preloadNextImg) preloadNextImg.removeAttribute('src');
-    if (preloadPrevImg) preloadPrevImg.removeAttribute('src');
+    if (preloadNextImg) {
+      preloadNextImg.removeAttribute('src');
+      preloadNextImg = null;
+    }
+    if (preloadPrevImg) {
+      preloadPrevImg.removeAttribute('src');
+      preloadPrevImg = null;
+    }
     resetViewerZoom(false);
   }
 
@@ -604,7 +620,7 @@ export function initImageViewer() {
 
   if (viewerZoomInBtn) {
     viewerZoomInBtn.onclick = () => {
-      if (isSlideshowActive) stopSlideshow();
+      applySlideshowTransition('zoom');
       viewerScale = Math.min(5, Math.round((viewerScale + 0.5) * 10) / 10);
       updateViewerTransform(true);
     };

@@ -37,6 +37,7 @@ export interface SearchModuleDeps {
 
 export interface SearchModuleApi {
   resetSearchUI: () => void;
+  releaseSearchMemoryCache: () => void;
   openAiConfigModal: () => Promise<void>;
   closeAiConfigModal: () => void;
   doSearch: (keyword: string, fromCacheSync?: boolean) => void;
@@ -180,9 +181,17 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     }
   }
 
+  function releaseSearchMemoryCache() {
+    lastKeywordResults = [];
+    lastKeywordTerms = [];
+    lastKeywordShownCount = 0;
+    pendingRagContext = null;
+  }
+
   function resetSearchUI() {
     abortActiveAiSearch();
     resetAiSearchButton();
+    releaseSearchMemoryCache();
     deps.setSavedSearchScrollY(0);
     deps.clearDetailHistory();
     if (searchTimeout) clearTimeout(searchTimeout);
@@ -1529,6 +1538,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
   return {
     resetSearchUI,
+    releaseSearchMemoryCache,
     openAiConfigModal,
     closeAiConfigModal,
     doSearch,

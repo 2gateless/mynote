@@ -493,16 +493,16 @@ export async function updateNoteWithIndex(
   return { updatedAt: nowTs };
 }
 
-// 상세 화면 1클릭 AI 요약 생성 시 카테고리 샤드 인덱스 내 해당 메모의 summary 필드만 동기화
-export async function updateNoteIndexSummaryMeta(
+// 백그라운드 AI 요약·태깅 보강 시 카테고리 샤드 인덱스 내 지정 필드만 부분 동기화
+export async function updateNoteIndexFieldsMeta(
   noteId: string,
   categories: string[],
-  summary: string
+  fields: Partial<Pick<NoteIndexItem, 'keywords' | 'summary' | 'tags' | 'tag'>>
 ) {
   if (!appState.currentUser || !noteId) return;
   const uid = appState.currentUser.uid;
   const targetCats = Array.from(new Set(categories.filter(c => c && c in CATEGORIES)));
-  if (targetCats.length === 0) return;
+  if (targetCats.length === 0 || Object.keys(fields).length === 0) return;
 
   await runTransaction(db, async (t) => {
     const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
@@ -515,7 +515,7 @@ export async function updateNoteIndexSummaryMeta(
         changed = true;
         return {
           ...item,
-          summary,
+          ...fields,
         };
       });
       if (changed) {
@@ -523,6 +523,15 @@ export async function updateNoteIndexSummaryMeta(
       }
     });
   });
+}
+
+// 상세 화면 1클릭 AI 요약 생성 시 카테고리 샤드 인덱스 내 해당 메모의 summary 필드만 동기화
+export async function updateNoteIndexSummaryMeta(
+  noteId: string,
+  categories: string[],
+  summary: string
+) {
+  return updateNoteIndexFieldsMeta(noteId, categories, { summary });
 }
 
 // 백그라운드 임베딩 생성/무효화 완료 시 카테고리 샤드 인덱스 내 해당 메모의 임베딩 메타데이터 동기화

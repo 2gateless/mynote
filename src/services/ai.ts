@@ -2243,18 +2243,20 @@ export async function extractTextFromImageBlob(
  */
 export async function findRelatedNotesByLocalVector(
   noteId: string,
-  topK = 5
+  topK = 5,
+  options?: { allowNetworkSync?: boolean }
 ): Promise<{ note: NoteIndexItem; similarity: number }[]> {
   const uid = appState.currentUser?.uid;
   if (!uid || !noteId) return [];
 
+  const allowNetworkSync = options?.allowNetworkSync ?? true;
   // 상시 RAM 적재 금지 원칙 준수: 이미 열린 캐시가 있으면 재사용하고, 없으면 로컬 IndexedDB에서 일시 조회
-  // (새 기기 등 로컬 벡터 DB가 아직 비어 있는 경우에만 1회 증분/부트스트랩 동기화 폴백)
+  // (자동 추천 경로에서는 allowNetworkSync=false로 Firestore 대량 동기화를 원천 차단)
   let localMap =
     memoryVectorMap && memoryVectorUid === uid
       ? memoryVectorMap
       : await loadVectorsFromIdb(uid);
-  if (localMap.size === 0) {
+  if (localMap.size === 0 && allowNetworkSync) {
     try {
       localMap = await ensureLocalVectorsSynced(true);
     } catch {}

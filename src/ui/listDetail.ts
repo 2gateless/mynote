@@ -89,6 +89,7 @@ export interface ListDetailApi {
   getSavedSearchScrollY: () => number;
   hasActiveListSubscription: () => boolean;
   releaseDetailMemoryCache: () => void;
+  closePdfViewerModal: () => void;
   protectLockedDetailOnBackground: () => void;
   flushPendingDeleteImmediate: () => Promise<void>;
   resumeInterruptedDeletes: () => Promise<void>;
@@ -171,6 +172,19 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   // 최근 열어본 비잠금 메모의 경량 LRU 상세 캐시 (최대 12건 · 백그라운드/편집/로그아웃 시 즉시 반납)
   const MAX_DETAIL_CACHE = 12;
   const noteDetailCache = new Map<string, Note>();
+  // 최근 조회한 유사 메모 결과 경량 LRU 캐시 (최대 20건 · 같은 메모 재열람 시 IndexedDB 재스캔 0회)
+  const MAX_RELATED_CACHE = 20;
+  const relatedNotesCache = new Map<string, Array<{ note: NoteIndexItem; similarity: number }>>();
+
+  function rememberRelatedCache(noteId: string, items: Array<{ note: NoteIndexItem; similarity: number }>) {
+    if (!noteId) return;
+    if (relatedNotesCache.has(noteId)) relatedNotesCache.delete(noteId);
+    relatedNotesCache.set(noteId, items);
+    if (relatedNotesCache.size > MAX_RELATED_CACHE) {
+      const oldest = relatedNotesCache.keys().next().value;
+      if (oldest) relatedNotesCache.delete(oldest);
+    }
+  }
 
   function rememberDetailCache(note: Note) {
     if (!note?.id) return;
@@ -188,6 +202,11 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
   function releaseDetailMemoryCache() {
     noteDetailCache.clear();
+    relatedNotesCache.clear();
+    if (currentScreen() !== 'list') {
+      renderedListEntries = [];
+      renderedListShownCount = 0;
+    }
   }
 
   /**
@@ -640,14 +659,25 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   function scheduleAutoRelatedNotes(note: Note, token: number) {
     const noteId = note.id;
     if (!noteId || note.locked) return;
+    const cached = relatedNotesCache.get(noteId);
+    if (cached) {
+      const slot = $('detail-related-slot');
+      if (slot && cached.length > 0 && token === detailRenderToken && appState.currentNote?.id === noteId) {
+        slot.innerHTML = renderRelatedNotesChipsHtml(cached, '이 메모와 관련된 다른 메모');
+      }
+      return;
+    }
     const run = async () => {
       if (token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
       try {
         const ai = await deps.getAi();
         if (token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
-        const related = await ai.findRelatedNotesByLocalVector(noteId, 3);
+        // 자동 추천 경로에서는 네트워크 1,400건 동기화를 차단하고 로컬 IndexedDB/메모리 벡터만 사용
+        const related = await ai.findRelatedNotesByLocalVector(noteId, 3, { allowNetworkSync: false });
+        if (token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
+        rememberRelatedCache(noteId, related);
         const slot = $('detail-related-slot');
-        if (!slot || token !== detailRenderToken || appState.currentNote?.id !== noteId) return;
+        if (!slot) return;
         if (related.length > 0) {
           slot.innerHTML = renderRelatedNotesChipsHtml(related, '이 메모와 관련된 다른 메모');
         }
@@ -1826,6 +1856,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     getSavedSearchScrollY: () => savedSearchScrollY,
     hasActiveListSubscription: () => Boolean(listUnsubscribe || appState.isAllNotesComplete),
     releaseDetailMemoryCache,
+    closePdfViewerModal,
     protectLockedDetailOnBackground: () => {
       if (currentScreen() === 'detail' && appState.currentNote?.locked) {
         detailRenderToken++;

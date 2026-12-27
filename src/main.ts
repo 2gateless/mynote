@@ -284,6 +284,7 @@ function releaseTransientMemoryCaches() {
   clearFormatterTransientCaches();
   releaseNoteBodiesMemoryCache();
   listDetailApi?.releaseDetailMemoryCache();
+  searchApi?.releaseSearchMemoryCache();
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.releaseVectorMemoryCache()).catch(() => {});
   }
@@ -1246,9 +1247,11 @@ initPinModal();
 const TRACKED_DIALOG_IDS = [
   'note-modal',
   'note-link-modal',
+  'pdf-insert-modal',
   'img-source-modal',
   'img-crop-modal',
   'img-viewer',
+  'pdf-viewer-modal',
   'del-modal',
   'pin-modal',
   'ai-config-modal',
@@ -1354,6 +1357,14 @@ initPwaNavigation(
       appState.closeImageViewer?.();
       return;
     }
+    if (screen === 'pdf-viewer-modal') {
+      listDetailApi.closePdfViewerModal();
+      return;
+    }
+    if (screen === 'pdf-insert-modal') {
+      noteModalApi.closePdfInsertModal();
+      return;
+    }
     if (screen === 'note-link-modal') {
       noteModalApi.closeNoteLinkModal();
       return;
@@ -1407,6 +1418,7 @@ const handleForegroundResume = () => {
         document.documentElement.classList.add('pin-reauth-shield');
       }
     }
+    listDetailApi.closePdfViewerModal();
     listDetailApi.protectLockedDetailOnBackground();
 
     // 3) 백그라운드 상태가 60초 이상 지속되면 다중 실시간 Firestore 리스너를 일시 절전하여 배터리·RAM 보호
@@ -1438,14 +1450,16 @@ const handleForegroundResume = () => {
           document.documentElement.classList.remove('pin-reauth-shield');
           if (!ok) {
             noteModalApi.closeModal(false);
-            listDetailApi.protectLockedDetailOnBackground();
+            listDetailApi.closePdfViewerModal();
+    listDetailApi.protectLockedDetailOnBackground();
           }
         })
         .catch(() => {
           needsLockedEditorReauth = false;
           document.documentElement.classList.remove('pin-reauth-shield');
           noteModalApi.closeModal(false);
-          listDetailApi.protectLockedDetailOnBackground();
+          listDetailApi.closePdfViewerModal();
+    listDetailApi.protectLockedDetailOnBackground();
         })
         .finally(() => {
           isLockedReauthInFlight = false;
@@ -1484,6 +1498,8 @@ const DIALOG_SCREENS: Record<string, string> = {
   'img-crop-modal': 'img-crop-modal',
   'img-source-modal': 'img-source-modal',
   'img-viewer': 'img-viewer',
+  'pdf-viewer-modal': 'pdf-viewer-modal',
+  'pdf-insert-modal': 'pdf-insert-modal',
   'note-link-modal': 'note-link-modal',
   modal: 'note-modal',
   'del-modal': 'del-modal',

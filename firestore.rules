@@ -18,6 +18,7 @@ rules_version = '2';
 //      * body: string (선택, 최대 500,000자) - 메모 마크다운 본문
 //      * images: list<map> (선택, 최대 200개) - 첨부 이미지 메타데이터 배열
 //      * keywords: string (선택, 최대 500자) - 검색 키워드 문자열
+//      * summary: string (선택, 최대 500자) - AI 자동 생성 1~2줄 요약문
 //      * links: list<string> (선택, 최대 500개) - 위키 링크 참조 목록
 //      * pinned: bool (선택) - 상단 핀 고정 여부
 //      * pinnedAt: timestamp | null (선택) - 상단 핀 고정 시각
@@ -168,6 +169,8 @@ service cloud.firestore {
                 (data.images.size() == 0 || data.images[0] is map))) &&
              (!('keywords' in data) || data.keywords == null ||
                (data.keywords is string && data.keywords.size() <= 500)) &&
+             (!('summary' in data) || data.summary == null ||
+               (data.summary is string && data.summary.size() <= 500)) &&
              (!('links' in data) || data.links == null ||
                (data.links is list && data.links.size() <= 500 &&
                 (data.links.size() == 0 || (data.links[0] is string && data.links[0].size() <= 250)))) &&

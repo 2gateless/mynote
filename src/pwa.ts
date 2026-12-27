@@ -312,6 +312,8 @@ export function currentScreen(): string {
   if (isTrackedOpen('img-crop-modal')) return 'img-crop-modal';
   if (isTrackedOpen('img-source-modal')) return 'img-source-modal';
   if (isTrackedOpen('img-viewer')) return 'img-viewer';
+  if (isTrackedOpen('pdf-viewer-modal')) return 'pdf-viewer-modal';
+  if (isTrackedOpen('pdf-insert-modal')) return 'pdf-insert-modal';
   if (isTrackedOpen('note-link-modal')) return 'note-link-modal';
   if (isTrackedOpen('note-modal')) return 'modal';
   if (isTrackedOpen('del-modal')) return 'del-modal';

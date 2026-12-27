@@ -9,6 +9,7 @@ import {
   createNoteWithIndex,
   updateNoteWithIndex,
   updateNoteIndexEmbeddingMeta,
+  updateNoteIndexFieldsMeta,
   propagateNoteTitleRename,
   toIndexItem,
   NoteConflictError
@@ -69,6 +70,7 @@ export interface NoteModalApi {
   closeModal: (saved?: boolean) => void;
   requestCloseModal: (saved?: boolean) => boolean;
   closeNoteLinkModal: () => void;
+  closePdfInsertModal: () => void;
   closeImageSubModals: () => void;
   isNoteLinkModalOpen: () => boolean;
   isLockedEditorOpen: () => boolean;
@@ -3018,6 +3020,17 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         if (Object.keys(patch).length === 0) return;
 
         await updateDoc(doc(db, 'notes', noteId), patch);
+        // 새로고침·다른 기기에서도 자동 보강된 키워드·태그·요약이 검색 및 검색 카드에 반영되도록 샤드 인덱스 동기화
+        const indexFields: Partial<Pick<NoteIndexItem, 'keywords' | 'summary' | 'tags' | 'tag'>> = {};
+        if (typeof patch.keywords === 'string') indexFields.keywords = patch.keywords;
+        if (typeof patch.summary === 'string') indexFields.summary = patch.summary;
+        if (Array.isArray(patch.tags)) {
+          indexFields.tags = patch.tags as string[];
+          indexFields.tag = (patch.tag as string) || '';
+        }
+        updateNoteIndexFieldsMeta(noteId, categories, indexFields).catch(err =>
+          console.warn('카테고리 인덱스 자동 보강 메타 동기화 오류:', err)
+        );
         if (appState.currentNote?.id === noteId) {
           if (typeof patch.keywords === 'string') appState.currentNote.keywords = patch.keywords;
           if (typeof patch.summary === 'string') appState.currentNote.summary = patch.summary;
@@ -3037,13 +3050,13 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
             idxItem.tag = (patch.tag as string) || '';
           }
         }
-        if (category && typeof patch.keywords === 'string') {
+        if (category && Object.keys(indexFields).length > 0) {
           deps.onCacheNoteUpdated?.(
             noteId,
             {
               category,
               categories,
-              keywords: patch.keywords,
+              ...(typeof patch.keywords === 'string' ? { keywords: patch.keywords } : {}),
               ...(typeof patch.summary === 'string' ? { summary: patch.summary } : {}),
               ...(Array.isArray(patch.tags) ? { tags: patch.tags as string[], tag: (patch.tag as string) || null } : {}),
             },
@@ -3301,6 +3314,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     closeModal,
     requestCloseModal,
     closeNoteLinkModal,
+    closePdfInsertModal,
     closeImageSubModals,
     isNoteLinkModalOpen: () => isDialogOpen(noteLinkModal),
     isLockedEditorOpen: () => {
