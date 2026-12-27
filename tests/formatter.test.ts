@@ -18,6 +18,7 @@ import {
   toMillis,
   buildVideoEmbed,
   buildPdfDriveCard,
+  buildPdfPreviewUrls,
   parseMarkdownBody,
   linkify,
   scoreKoreanTitleMatch,
@@ -257,5 +258,15 @@ describe('formatter 유틸리티', () => {
       '2gateless@gmail.com'
     );
     expect(withAuthPdf).toContain('authuser=2gateless%40gmail.com');
+  });
+
+  it('buildPdfPreviewUrls는 파일 ID를 검증하고 authuser가 포함된 preview/view URL을 반환한다', () => {
+    const urls = buildPdfPreviewUrls('AbC_123-xyZ', '2gateless@gmail.com');
+    expect(urls).toEqual({
+      previewUrl: 'https://drive.google.com/file/d/AbC_123-xyZ/preview?authuser=2gateless%40gmail.com',
+      viewUrl: 'https://drive.google.com/file/d/AbC_123-xyZ/view?authuser=2gateless%40gmail.com',
+    });
+    expect(buildPdfPreviewUrls('bad/id?x=1', '2gateless@gmail.com')).toBeNull();
+    expect(buildPdfPreviewUrls('', '2gateless@gmail.com')).toBeNull();
   });
 });

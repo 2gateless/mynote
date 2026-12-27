@@ -21,7 +21,8 @@ import {
   normalizeWikiLinkKey,
   toggleMarkdownTaskAtIndex,
   extractWikiLinkContextSnippet,
-  linkFirstUnlinkedMention
+  linkFirstUnlinkedMention,
+  buildPdfPreviewUrls
 } from '../utils/formatter';
 import {
   getBacklinksForNote,
@@ -1144,17 +1145,13 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       const targetEl = e.target as HTMLElement;
       const pdfCard = targetEl.closest('.pdf-drive-card[data-pdf-file-id]') as HTMLAnchorElement | null;
       if (pdfCard && pdfViewerModal && pdfViewerFrame) {
-        const fileId = (pdfCard.dataset.pdfFileId || '').trim();
-        if (/^[A-Za-z0-9_-]+$/.test(fileId)) {
+        const urls = buildPdfPreviewUrls(pdfCard.dataset.pdfFileId || '', appState.currentUser?.email);
+        if (urls) {
           e.preventDefault();
           const titleText = pdfCard.dataset.pdfTitle || '참조 PDF 보기';
-          const email = (appState.currentUser?.email || '').trim();
-          const authQuery = email ? `?authuser=${encodeURIComponent(email)}` : '';
           if (pdfViewerTitle) pdfViewerTitle.textContent = `📄 ${titleText}`;
-          if (pdfViewerExternal) {
-            pdfViewerExternal.href = `https://drive.google.com/file/d/${fileId}/view${authQuery}`;
-          }
-          pdfViewerFrame.src = `https://drive.google.com/file/d/${fileId}/preview${authQuery}`;
+          if (pdfViewerExternal) pdfViewerExternal.href = urls.viewUrl;
+          pdfViewerFrame.src = urls.previewUrl;
           openDialog(pdfViewerModal);
           return;
         }

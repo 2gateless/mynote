@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   computeWrappedGalleryIndex,
   computePinchZoomState,
+  resolveSlideshowAction,
   isIntentionalTap,
   isIntentionalDoubleTap,
 } from '../src/ui/imageViewer';
@@ -133,5 +134,36 @@ describe('이미지 뷰어 순환 갤러리 인덱스 계산', () => {
         currY: 200,
       })
     ).toBe(false);
+  });
+
+  it('resolveSlideshowAction은 슬라이드 쇼 시작·수동 이동 리셋·확대/닫기 중지 규칙을 정확히 계산한다', () => {
+    expect(resolveSlideshowAction({ type: 'start', active: false, total: 3 })).toEqual({
+      nextActive: true,
+      restartTimer: true,
+    });
+    expect(resolveSlideshowAction({ type: 'start', active: false, total: 1 })).toEqual({
+      nextActive: false,
+      restartTimer: false,
+    });
+    expect(resolveSlideshowAction({ type: 'manualStep', active: true, total: 3 })).toEqual({
+      nextActive: true,
+      restartTimer: true,
+    });
+    expect(resolveSlideshowAction({ type: 'manualStep', active: false, total: 3 })).toEqual({
+      nextActive: false,
+      restartTimer: false,
+    });
+    expect(resolveSlideshowAction({ type: 'zoom', active: true, total: 3 })).toEqual({
+      nextActive: false,
+      restartTimer: false,
+    });
+    expect(resolveSlideshowAction({ type: 'close', active: true, total: 3 })).toEqual({
+      nextActive: false,
+      restartTimer: false,
+    });
+    expect(resolveSlideshowAction({ type: 'toggle', active: true, total: 3 })).toEqual({
+      nextActive: false,
+      restartTimer: false,
+    });
   });
 });

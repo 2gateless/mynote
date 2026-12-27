@@ -52,6 +52,7 @@ import {
   type LocalVectorRecord,
 } from './aiVectorStore';
 import { yieldToMain } from '../ui/dom';
+import { logIgnoredError } from '../utils/logger';
 import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
 import { Note, NoteIndexItem } from '../types';
 import {
@@ -172,7 +173,9 @@ function saveCachedFlashModel(model: string) {
   cachedWorkingFlashModel = model;
   try {
     localStorage.setItem(STORAGE_KEY_FLASH_MODEL, model);
-  } catch {}
+  } catch (err) {
+    logIgnoredError('aiFlashModelSave', err);
+  }
 }
 
 let cachedWorkingFlashModel: string | null = loadCachedFlashModel();

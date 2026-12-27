@@ -353,7 +353,9 @@ function ensureSearchIndexReady(): boolean {
           lastCounts = computeCountsFromNotes(notesToUse);
           try {
             localStorage.setItem('mynote_counts_cache', JSON.stringify(lastCounts));
-          } catch {}
+          } catch (err) {
+            logIgnoredError('countsCacheWrite', err);
+          }
           applyCounts(lastCounts);
         }
         const activeListCat = listDetailApi?.getListCatId();
@@ -404,7 +406,9 @@ function subscribeAllNotesCache() {
       lastCounts = exactCounts;
       try {
         localStorage.setItem('mynote_counts_cache', JSON.stringify(exactCounts));
-      } catch {}
+      } catch (err) {
+        logIgnoredError('countsCacheWrite', err);
+      }
       applyCounts(exactCounts);
       reconcileUserMetaIfNeeded(exactCounts, notes.length);
       // 구버전 태그 유휴 시간 1회 영구 마이그레이션 및 고아 본문 캐시 자동 청소
@@ -471,7 +475,9 @@ function loadAllCounts() {
             localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
           }
         }
-      } catch {}
+      } catch (err) {
+        logIgnoredError('aiMetaLocalSync', err);
+      }
     }
     scheduleInitialPinSetupCheck().catch(() => {});
 
@@ -495,7 +501,9 @@ function loadAllCounts() {
     lastCounts = categoryCount;
     try {
       localStorage.setItem('mynote_counts_cache', JSON.stringify(categoryCount));
-    } catch {}
+    } catch (err) {
+      logIgnoredError('countsCacheWrite', err);
+    }
     applyCounts(categoryCount);
   });
 }
@@ -554,7 +562,7 @@ function clearAuthCache() {
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.clearAiLocalCache(true)).catch(() => {});
   } else if (typeof indexedDB !== 'undefined') {
-    try { indexedDB.deleteDatabase('mynote_ai_vector_cache_db'); } catch {}
+    try { indexedDB.deleteDatabase('mynote_ai_vector_cache_db'); } catch (err) { logIgnoredError('vectorIdbDrop', err); }
   }
 }
 

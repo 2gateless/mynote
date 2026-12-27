@@ -78,6 +78,22 @@ export interface NoteModalApi {
   invalidateEmbeddingPipeline: (noteId: string) => void;
 }
 
+/**
+ * 저장 직후 백그라운드 AI 자동 태깅/요약을 실행해야 하는지 판별하는 순수 함수.
+ * - 잠금 메모 제외, 기존 키워드/요약 덮어쓰기 금지, 본문 200자 이상일 때만 허용
+ */
+export function shouldRunConditionalAutoMetaEnrich(params: {
+  locked: boolean;
+  keywords: string;
+  summary: string;
+  body: string;
+}): boolean {
+  if (params.locked) return false;
+  if (params.keywords.trim().length > 0) return false;
+  if (params.summary.trim().length > 0) return false;
+  return params.body.length >= 200;
+}
+
 export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   const koCollator = new Intl.Collator('ko');
   const noteLinkModal = $('note-link-modal') as HTMLElement | null;
@@ -2022,7 +2038,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         }
 
         // 조건부 자동 태깅 및 1~2줄 요약 (비잠금 + 본문 200자 이상 + 키워드·요약 모두 비어 있을 때만 1회 백그라운드 실행)
-        if (!locked && !keywords.trim() && !pendingSuggestedSummary.trim() && body.length >= 200) {
+        if (shouldRunConditionalAutoMetaEnrich({ locked, keywords, summary: pendingSuggestedSummary, body })) {
           runConditionalAutoMetaEnrich({
             noteId: newNoteId,
             title,

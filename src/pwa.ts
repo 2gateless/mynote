@@ -1,6 +1,7 @@
 import { stopAllVideos } from './utils/formatter';
 import { isDialogOpen } from './ui/dom';
 import { showToast } from './utils/toast';
+import { logIgnoredError } from './utils/logger';
 
 export interface LogicalNavState {
   step: number;
@@ -88,20 +89,26 @@ export function createNavigationHistoryController(
   function safeReplaceState(step: number, view: string) {
     try {
       historyAdapter.replaceState(buildHistoryState(step, view), '', historyAdapter.getHref());
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pwaReplaceState', err);
+    }
   }
 
   function safePushState(step: number, view: string) {
     try {
       historyAdapter.pushState(buildHistoryState(step, view), '', historyAdapter.getHref());
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pwaPushState', err);
+    }
   }
 
   function safeGo(delta: number) {
     if (delta === 0) return;
     try {
       historyAdapter.go(delta);
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pwaHistoryGo', err);
+    }
   }
 
   function armSilentPop() {
@@ -350,7 +357,9 @@ export function showAppScreen(name: string, options?: { preserveScroll?: boolean
   if (activeViewTransition) {
     try {
       activeViewTransition.skipTransition?.();
-    } catch {}
+    } catch {
+      // 뷰 전환 미지원/중단 상태 무시
+    }
     activeViewTransition = null;
   }
 

@@ -27,6 +27,7 @@ import {
   getCachedBodyRecord,
   upsertNoteBodiesToLocalDb
 } from './notesCache';
+import { logIgnoredError } from '../utils/logger';
 
 import {
   SNIPPET_LEN,
@@ -179,7 +180,9 @@ function markOfflineDirtyCategories(uid: string, categories: string[]) {
     const prev: string[] = prevRaw ? JSON.parse(prevRaw) : [];
     const merged = Array.from(new Set([...prev, ...categories.filter(c => c in CATEGORIES)]));
     localStorage.setItem(key, JSON.stringify(merged));
-  } catch {}
+  } catch (err) {
+    logIgnoredError('dbOfflineDirtySave', err);
+  }
 }
 
 /**
@@ -197,7 +200,9 @@ export async function flushOfflineCategoryIndexes(): Promise<void> {
   try {
     const raw = localStorage.getItem(key);
     if (raw) dirtyCats = JSON.parse(raw);
-  } catch {}
+  } catch (err) {
+    logIgnoredError('dbOfflineDirtyLoad', err);
+  }
   if (!Array.isArray(dirtyCats) || dirtyCats.length === 0) return;
 
   const p = (async () => {

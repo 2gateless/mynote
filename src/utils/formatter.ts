@@ -91,6 +91,21 @@ function appendGoogleAuthUser(baseUrl: string, accountEmail?: string | null): st
 }
 
 /**
+ * Google Drive PDF 파일 ID를 검증하고 인앱 미리보기(preview) 및 외부 열람(view) URL을 생성합니다.
+ */
+export function buildPdfPreviewUrls(
+  fileId: string,
+  accountEmail?: string | null
+): { previewUrl: string; viewUrl: string } | null {
+  const cleanId = (fileId || '').trim();
+  if (!/^[A-Za-z0-9_-]+$/.test(cleanId)) return null;
+  return {
+    previewUrl: appendGoogleAuthUser(`https://drive.google.com/file/d/${cleanId}/preview`, accountEmail),
+    viewUrl: appendGoogleAuthUser(`https://drive.google.com/file/d/${cleanId}/view`, accountEmail),
+  };
+}
+
+/**
  * Google Drive PDF 링크([제목.pdf](url) 등)를 카드형 HTML로 변환합니다.
  * - 현재 앱에 로그인한 Google 계정(authuser)을 자동 지정해 기기 내 계정 선택 팝업을 방지합니다.
  * - 향후 2단계에서 2gateless/doc 폴더 연동 시에도 동일한 마크다운 링크 형식을 그대로 재사용할 수 있습니다.

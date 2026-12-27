@@ -7,6 +7,7 @@ import { doc, getDoc, setDoc, collection, addDoc, Timestamp } from 'firebase/fir
 import { db } from '../services/firebase';
 import { appState } from '../state';
 import { showToast } from '../utils/toast';
+import { logIgnoredError } from '../utils/logger';
 import { escHtml } from '../utils/formatter';
 import { openDialog, closeDialog } from './dom';
 
@@ -301,7 +302,9 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
         localStorage.removeItem(LOCK_PIN_HASH_VER_KEY);
       }
       localStorage.removeItem(LEGACY_LOCK_PIN_STORAGE_KEY);
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pinHashSyncWrite', err);
+    }
   }
 
   const now = Date.now();
@@ -313,13 +316,17 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
     try {
       localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
       localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pinLockoutClear', err);
+    }
     localUntil = 0;
   }
   if (remoteUntil > now && remoteUntil > localUntil) {
     try {
       localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(remoteUntil));
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pinLockoutWrite', err);
+    }
   }
 
   const remoteFails = Number(data.pinFailCount || 0);
@@ -342,7 +349,9 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
   ) {
     try {
       localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
-    } catch {}
+    } catch (err) {
+      logIgnoredError('pinFailCountWrite', err);
+    }
   }
 
   // 타 기기 또는 이전 세션에서 5회 연속 오류 보안 잠금이 발생했다면 인앱 경고 표시 (1회)

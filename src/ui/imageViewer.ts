@@ -4,6 +4,32 @@ import { appState } from '../state';
 import { showToast } from '../utils/toast';
 import { openDialog, closeDialog, isDialogOpen } from './dom';
 
+export interface SlideshowTransitionInput {
+  type: 'start' | 'toggle' | 'zoom' | 'manualStep' | 'close';
+  active: boolean;
+  total: number;
+}
+
+/**
+ * 슬라이드 쇼 상태 전환 규칙(시작·토글·확대/닫기 시 자동 중지·수동 이동 시 타이머 리셋)을 계산합니다.
+ */
+export function resolveSlideshowAction(
+  input: SlideshowTransitionInput
+): { nextActive: boolean; restartTimer: boolean } {
+  if (input.total <= 1 || input.type === 'close' || input.type === 'zoom') {
+    return { nextActive: false, restartTimer: false };
+  }
+  if (input.type === 'start') {
+    return { nextActive: true, restartTimer: true };
+  }
+  if (input.type === 'toggle') {
+    const next = !input.active;
+    return { nextActive: next, restartTimer: next };
+  }
+  // manualStep: 재생 중이면 타이머를 리셋하고, 정지 상태면 정지 유지
+  return { nextActive: input.active, restartTimer: input.active };
+}
+
 /**
  * 다중 이미지 갤러리에서 좌우 이동 시 순환(Wrap-around) 인덱스를 계산합니다.
  * - 마지막 이미지(total - 1)에서 다음(+1)으로 이동하면 첫 이미지(0)로 돌아갑니다.
