@@ -1,4 +1,5 @@
-import { Timestamp } from 'firebase/firestore';
+import { doc, updateDoc, Timestamp } from 'firebase/firestore';
+import { db } from '../services/firebase';
 import { appState } from '../state';
 import {
   CATEGORIES,
@@ -37,6 +38,7 @@ import {
 import { syncMissingNoteBodiesForSearch } from '../services/database';
 import { collectImagePaths } from '../utils/imagePaths';
 import { showToast } from '../utils/toast';
+import { requestVerifiedPin } from './pinModal';
 import { verifyLockPinForNote } from './pinModal';
 import { currentScreen, showAppScreen, syncNavigationHistory } from '../pwa';
 import { Note, NoteIndexItem } from '../types';
@@ -570,11 +572,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       ? `<div class="chatbot-return-banner"><span>💬 AI 챗봇에서 열어본 메모입니다</span><button type="button" class="btn-return-chatbot" id="btn-return-to-chatbot">챗봇으로 복귀 ↗</button></div>`
       : '';
     const summaryText = !note.locked && typeof note.summary === 'string' ? note.summary.trim() : '';
-    const summaryBannerHtml = summaryText
-      ? `<div class="detail-ai-summary" style="margin:0 0 12px;padding:10px 13px;border-radius:12px;border:1px solid #C7D2FE;background:#EEF2FF;color:#312E81;font-size:13px;line-height:1.55;">` +
-        `<div style="font-size:11.5px;font-weight:800;color:#4338CA;margin-bottom:4px;display:flex;align-items:center;gap:4px;"><span>📝</span><span>AI 요약</span></div>` +
-        `<div>${escHtml(summaryText)}</div></div>`
-      : '';
+    const canGenerateSummary = !isPartialPreview && !note.locked && !summaryText && !!note.id && rawBodyText.trim().length >= 200;
+    const summarySlotHtml = summaryText
+      ? `<div id="detail-summary-slot">${renderAiSummaryCardHtml(summaryText)}</div>`
+      : canGenerateSummary
+        ? `<div id="detail-summary-slot" style="margin:0 0 10px;"><button type="button" id="btn-generate-note-summary" style="font-size:12px;font-weight:700;padding:5px 11px;border-radius:9px;border:1px solid #C7D2FE;background:#EEF2FF;color:#4338CA;cursor:pointer;display:inline-flex;align-items:center;gap:4px;"><span>✨</span><span>AI 요약 만들기</span></button></div>`
+        : '<div id="detail-summary-slot"></div>';
     content.innerHTML = `
       ${chatbotBannerHtml}
       <div class="detail-meta">
@@ -583,7 +586,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         ${note.locked ? '<span class="detail-lock-badge">🔒 잠금</span>' : ''}
         <span class="detail-date">${dateDisplay}</span>
       </div>
-      ${summaryBannerHtml}
+      ${summarySlotHtml}
       <div class="detail-body" style="background: ${note.pinned ? '#F2EFE6' : 'var(--white)'}">${parsedBody}${loadingMoreHtml}</div>
       ${imgHtml}
       <div id="detail-backlinks-slot"></div>
@@ -598,6 +601,14 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     if (!isPartialPreview && !note.locked && note.id) {
       scheduleAutoRelatedNotes(note, token);
     }
+  }
+
+  function renderAiSummaryCardHtml(summaryText: string): string {
+    return (
+      `<div class="detail-ai-summary" style="margin:0 0 12px;padding:10px 13px;border-radius:12px;border:1px solid #C7D2FE;background:#EEF2FF;color:#312E81;font-size:13px;line-height:1.55;">` +
+      `<div style="font-size:11.5px;font-weight:800;color:#4338CA;margin-bottom:4px;display:flex;align-items:center;gap:4px;"><span>📝</span><span>AI 요약</span></div>` +
+      `<div>${escHtml(summaryText)}</div></div>`
+    );
   }
 
   function renderRelatedNotesChipsHtml(
@@ -1157,6 +1168,67 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         }
       }
       if (targetEl.closest('input.detail-task-cb')) return;
+
+      // 기존 메모 상세 화면 1클릭 AI 요약 생성 (요약 필드만 저장, 기존 키워드·태그 보존)
+      const genSummaryBtn = targetEl.closest('#btn-generate-note-summary') as HTMLButtonElement | null;
+      if (genSummaryBtn) {
+        const curNote = appState.currentNote;
+        if (!curNote?.id || curNote.locked) return;
+        const noteId = curNote.id;
+        const checkToken = detailRenderToken;
+        genSummaryBtn.disabled = true;
+        genSummaryBtn.textContent = '⏳ 요약 생성 중...';
+        try {
+          const ai = await deps.getAi();
+          if (!ai.hasAiCredentials() && appState.currentUser) {
+            await ai.syncAiConfigFromUserMeta(() =>
+              requestVerifiedPin(
+                'AI 설정 복호화',
+                '클라우드에 암호화된 API 키를 불러오려면 4자리 암호를 입력해주세요'
+              )
+            );
+          }
+          if (!ai.hasAiCredentials()) {
+            showToast('먼저 AI 설정에서 Gemini API 키를 등록해주세요 ✨');
+            genSummaryBtn.disabled = false;
+            genSummaryBtn.innerHTML = '<span>✨</span><span>AI 요약 만들기</span>';
+            return;
+          }
+          const suggested = await ai.suggestNoteTagsAndKeywords({
+            title: curNote.title || '',
+            body: curNote.body || '',
+            allowedTags: [],
+          });
+          if (checkToken !== detailRenderToken || appState.currentNote?.id !== noteId) return;
+          if (!suggested.summary) {
+            showToast('요약을 만들 만큼 본문이 충분하지 않아요');
+            genSummaryBtn.disabled = false;
+            genSummaryBtn.innerHTML = '<span>✨</span><span>AI 요약 만들기</span>';
+            return;
+          }
+          await updateDoc(doc(db, 'notes', noteId), { summary: suggested.summary });
+          if (appState.currentNote?.id === noteId) {
+            appState.currentNote.summary = suggested.summary;
+            rememberDetailCache(appState.currentNote);
+          }
+          const idxItem = Array.isArray(appState.allNotesCache)
+            ? appState.allNotesCache.find(n => n.id === noteId)
+            : null;
+          if (idxItem) idxItem.summary = suggested.summary;
+          const slot = $('detail-summary-slot');
+          if (slot && checkToken === detailRenderToken && appState.currentNote?.id === noteId) {
+            slot.innerHTML = renderAiSummaryCardHtml(suggested.summary);
+          }
+          showToast('✨ AI 요약을 저장했어요');
+        } catch (err: any) {
+          if (genSummaryBtn.isConnected) {
+            genSummaryBtn.disabled = false;
+            genSummaryBtn.innerHTML = '<span>✨</span><span>AI 요약 만들기</span>';
+          }
+          showToast('AI 요약 생성 실패: ' + (err?.message || '오류'));
+        }
+        return;
+      }
       if (handleTagLink(e, openList)) return;
 
       if (targetEl.closest('#btn-return-to-chatbot')) {
