@@ -2848,15 +2848,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         openPdfInsertModal();
         return;
       }
-      if (
-        action === 'task' ||
-        action === 'bullet' ||
-        action === 'heading' ||
-        action === 'hr' ||
-        action === 'bold' ||
-        action === 'code'
-      ) {
-        applyQuickMarkdownFormat(action);
+      if (action === 'task') {
+        applyQuickMarkdownFormat('task');
       }
     });
   }

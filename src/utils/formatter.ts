@@ -15,11 +15,11 @@ async function loadMarkdownModules() {
   purifyModule = p.default || (p as unknown as typeof import('dompurify').default);
 }
 
-// Lazy loading KaTeX module
+// KaTeX 모듈 지연 로드
 let katexModule: any = null;
 async function loadKatex() {
   if (katexModule) return;
-  // @ts-ignore - Vite handles CSS imports at bundle time
+  // @ts-ignore - Vite 번들 시 CSS import 처리
   await import('katex/dist/katex.min.css');
   const mod = await import('katex');
   katexModule = (mod as any).default || mod;

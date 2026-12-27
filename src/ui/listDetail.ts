@@ -269,6 +269,22 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     return fallbackCat;
   }
 
+  function renderListItemHtml({ note, tags, blCount }: { note: NoteIndexItem; tags: string[]; blCount: number }): string {
+    const blBadgeHtml = blCount > 0
+      ? `<span class="note-backlink-badge" title="이 메모를 [[위키 링크]]로 언급한 메모 ${blCount}건">🔗 ${blCount}</span>`
+      : '';
+    const dateVal = listSortMode === 'updated' ? (note.updatedAt || note.createdAt) : note.createdAt;
+    return `
+      <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
+        <div class="note-list-bullet" aria-hidden="true"></div>
+        <div class="note-list-info">
+          <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
+          <div class="note-list-date">${tags.map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(dateVal)}</div>
+        </div>
+        ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
+      </div>`;
+  }
+
   function renderList(force = false) {
     if (listLoadTimer) { clearTimeout(listLoadTimer); listLoadTimer = null; }
     const content = $('list-content');
@@ -330,22 +346,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     lastRenderedListSignature = sig;
     renderedListEntries = entries;
 
-    const renderEntryHtml = ({ note, tags, blCount }: { note: NoteIndexItem; tags: string[]; blCount: number }) => {
-      const blBadgeHtml = blCount > 0
-        ? `<span class="note-backlink-badge" title="이 메모를 [[위키 링크]]로 언급한 메모 ${blCount}건">🔗 ${blCount}</span>`
-        : '';
-      const dateVal = listSortMode === 'updated' ? (note.updatedAt || note.createdAt) : note.createdAt;
-      return `
-      <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
-        <div class="note-list-bullet" aria-hidden="true"></div>
-        <div class="note-list-info">
-          <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
-          <div class="note-list-date">${tags.map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(dateVal)}</div>
-        </div>
-        ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
-      </div>`;
-    };
-
     const initialCount = Math.min(entries.length, Math.max(LIST_RENDER_CHUNK, renderedListShownCount || LIST_RENDER_CHUNK));
     renderedListShownCount = initialCount;
     const remaining = entries.length - initialCount;
@@ -353,7 +353,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       ? `<button type="button" id="btn-list-more" style="width:100%;margin:8px 0 12px;padding:11px;border-radius:10px;border:1.5px solid var(--border-color);background:var(--white);color:var(--text);font-size:13px;font-weight:600;cursor:pointer">더 보기 (남은 ${remaining}건)</button>`
       : '';
 
-    content.innerHTML = entries.slice(0, initialCount).map(renderEntryHtml).join('') + moreBtnHtml;
+    content.innerHTML = entries.slice(0, initialCount).map(renderListItemHtml).join('') + moreBtnHtml;
   }
 
   function appendMoreListItems() {
@@ -362,21 +362,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const nextEnd = Math.min(renderedListEntries.length, renderedListShownCount + LIST_RENDER_CHUNK);
     const sliceHtml = renderedListEntries
       .slice(renderedListShownCount, nextEnd)
-      .map(({ note, tags, blCount }) => {
-        const blBadgeHtml = blCount > 0
-          ? `<span class="note-backlink-badge" title="이 메모를 [[위키 링크]]로 언급한 메모 ${blCount}건">🔗 ${blCount}</span>`
-          : '';
-        const dateVal = listSortMode === 'updated' ? (note.updatedAt || note.createdAt) : note.createdAt;
-        return `
-      <div class="note-list-item${note.pinned ? ' pinned' : ''}" data-id="${escHtml(note.id)}" role="button" tabindex="0">
-        <div class="note-list-bullet" aria-hidden="true"></div>
-        <div class="note-list-info">
-          <div class="note-list-title">${note.locked ? '🔒 ' : ''}${escHtml(note.title || '제목 없음')}</div>
-          <div class="note-list-date">${tags.map(t => `<span class="note-list-tag">#${escHtml(t)}</span>`).join('')}${blBadgeHtml}${fmtDate(dateVal)}</div>
-        </div>
-        ${note.pinned ? '<span class="pin-badge" title="핀 고정">📌</span>' : (note.locked ? '<span class="pin-badge" title="잠금">🔒</span>' : '<span class="note-list-arrow" aria-hidden="true">›</span>')}
-      </div>`;
-      })
+      .map(renderListItemHtml)
       .join('');
     renderedListShownCount = nextEnd;
     const moreBtn = content.querySelector('#btn-list-more') as HTMLButtonElement | null;
