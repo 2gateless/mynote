@@ -123,6 +123,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   let noteLinkRenderLimit = 80;
   let activeNoteLinkIndex = -1;
   let visibleNoteLinkTitles: string[] = [];
+  let visibleNoteLinkIds: string[] = [];
   let suppressFocusRestoreUntil = 0;
   const bodyInsertState = createBodyInsertStateController();
   let savedNoteLinkPosition: {
@@ -1182,6 +1183,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const allNotes = appState.allNotesCache || [];
     if (allNotes.length === 0 && !deps.isNotesLoaded()) {
       visibleNoteLinkTitles = [];
+      visibleNoteLinkIds = [];
       activeNoteLinkIndex = -1;
       noteLinkList.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text-light);font-size:13px">⏳ 메모 목록을 불러오는 중...</div>`;
       return;
@@ -1216,6 +1218,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     if (filtered.length === 0 && !canCreateCustomLink) {
       visibleNoteLinkTitles = [];
+      visibleNoteLinkIds = [];
       activeNoteLinkIndex = -1;
       noteLinkList.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text-light);font-size:13px">📝 연결할 메모가 없어요. 위 입력창에 새 메모 제목을 입력하면 바로 [[위키 링크]]를 만들 수 있어요.</div>`;
       return;
@@ -1230,10 +1233,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
     const visible = filtered.slice(0, noteLinkRenderLimit);
     const actionSpecs: string[] = [];
+    const actionIds: string[] = [];
     let createBtnHtml = '';
 
     if (canCreateCustomLink) {
       actionSpecs.push(kw);
+      actionIds.push('');
       const createActiveCls = activeNoteLinkIndex === 0 ? ' active' : '';
       createBtnHtml =
         `<button type="button" class="note-link-create-btn${createActiveCls}" data-link-insert="${escHtml(kw)}">` +
@@ -1249,6 +1254,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const isDuplicateTitle = (titleCountMap.get(titleRaw.toLowerCase()) || 0) > 1;
       const insertSpec = isDuplicateTitle && note.id ? `${note.id}|${titleRaw}` : titleRaw;
       actionSpecs.push(insertSpec);
+      actionIds.push(note.id || '');
 
       const titleHtml = kw ? highlightKoreanTitleMatch(note.title || '', kw) : escHtml(note.title || '');
       const activeCls = idx + offset === activeNoteLinkIndex ? ' active' : '';
@@ -1259,7 +1265,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const tagsRowHtml = dupCatBadge || tagsBadges
         ? `<span class="note-link-item-tags">${dupCatBadge}${tagsBadges}</span>`
         : '';
-      return `<button type="button" class="note-link-item${activeCls}" data-link-insert="${escHtml(insertSpec)}">`
+      return `<button type="button" class="note-link-item${activeCls}" data-link-insert="${escHtml(insertSpec)}" data-link-note-id="${escHtml(note.id || '')}">`
         + `<span class="note-link-item-row">`
         + `<span class="note-link-item-cat" aria-hidden="true">${catInfo?.icon || '📝'}</span>`
         + `<span class="note-link-item-title">${titleHtml}</span>`
@@ -1269,6 +1275,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }).join('');
 
     visibleNoteLinkTitles = actionSpecs;
+    visibleNoteLinkIds = actionIds;
     if (activeNoteLinkIndex >= actionSpecs.length) {
       activeNoteLinkIndex = -1;
     }
@@ -1390,7 +1397,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
   }
 
-  function insertNoteLink(title: string) {
+  function insertNoteLink(title: string, targetNoteId?: string) {
     const pos = savedNoteLinkPosition;
     const wasDoubleBracket = triggeredLinkByDoubleBracket;
     const ta = $('note-body') as HTMLTextAreaElement | null;
@@ -1402,11 +1409,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       const selStart = Math.max(0, Math.min(pos.selectionStart, len));
       const selEnd = Math.max(selStart, Math.min(pos.selectionEnd, len));
       const selectedLabel = ta.value.slice(selStart, selEnd).trim();
-      const pipeIdx = title.indexOf('|');
-      if (selectedLabel && !selectedLabel.includes('\n') && !selectedLabel.includes('[[') && pipeIdx > 0) {
-        const targetId = title.slice(0, pipeIdx);
-        if (/^[A-Za-z0-9_-]{8,64}$/.test(targetId)) {
-          finalTitle = `${targetId}|${selectedLabel}`;
+      if (selectedLabel && !selectedLabel.includes('\n') && !selectedLabel.includes('[[') && !selectedLabel.includes(']]') && !selectedLabel.includes('|')) {
+        const pipeIdx = title.indexOf('|');
+        const idFromSpec = pipeIdx > 0 ? title.slice(0, pipeIdx) : '';
+        const baseTitle = pipeIdx > 0 ? title.slice(pipeIdx + 1).trim() : title.trim();
+        const resolvedId = /^[A-Za-z0-9_-]{8,64}$/.test(idFromSpec)
+          ? idFromSpec
+          : (targetNoteId && /^[A-Za-z0-9_-]{8,64}$/.test(targetNoteId) ? targetNoteId : '');
+        if (resolvedId && selectedLabel.toLowerCase() !== baseTitle.toLowerCase()) {
+          finalTitle = `${resolvedId}|${selectedLabel}`;
         }
       }
     }
@@ -2156,7 +2167,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         return;
       }
       const item = (e.target as HTMLElement).closest('[data-link-insert]') as HTMLElement | null;
-      if (item && item.dataset.linkInsert !== undefined) insertNoteLink(item.dataset.linkInsert);
+      if (item && item.dataset.linkInsert !== undefined) {
+        insertNoteLink(item.dataset.linkInsert, item.dataset.linkNoteId || undefined);
+      }
     });
   }
 
@@ -2202,7 +2215,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         // 한글 조합 완료용 Enter 직후이거나 모바일 검색 키를 눌렀을 때도 최신 입력값으로 먼저 동기화
         renderNoteLinkList(noteLinkSearchInput.value, false);
         if (activeNoteLinkIndex >= 0 && activeNoteLinkIndex < visibleNoteLinkTitles.length) {
-          insertNoteLink(visibleNoteLinkTitles[activeNoteLinkIndex]);
+          insertNoteLink(
+            visibleNoteLinkTitles[activeNoteLinkIndex],
+            visibleNoteLinkIds[activeNoteLinkIndex] || undefined
+          );
           return;
         }
         // 결과가 단 1개이거나 검색어와 정확히 일치하는 제목이 1순위이면 엔터로 즉시 삽입
@@ -2211,7 +2227,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
           visibleNoteLinkTitles.length === 1 ||
           (qNorm && visibleNoteLinkTitles.length > 0 && visibleNoteLinkTitles[0].trim().toLowerCase() === qNorm)
         ) {
-          insertNoteLink(visibleNoteLinkTitles[0]);
+          insertNoteLink(visibleNoteLinkTitles[0], visibleNoteLinkIds[0] || undefined);
         }
       }
     });
