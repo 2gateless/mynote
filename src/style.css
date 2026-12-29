@@ -1568,6 +1568,44 @@
   }
   .note-link.broken:hover { transform: none; box-shadow: none; }
 
+  /* 본문 내 위키 링크: 독서 흐름을 깨지 않도록 박스/배경을 제거하고 본문 동일 글씨 + 얇은 밑줄 + 오른쪽 작은 📝 표시 */
+  .detail-body .note-link:not(.broken) {
+    display: inline;
+    background: none;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    margin: 0;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    line-height: inherit;
+    color: inherit;
+    vertical-align: baseline;
+    white-space: normal;
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    text-decoration-thickness: 1.5px;
+    text-decoration-color: var(--sky-dark);
+    text-underline-offset: 3px;
+    box-shadow: none;
+    transform: none;
+  }
+  .detail-body .note-link:not(.broken):hover {
+    background: rgba(90, 144, 176, 0.12);
+    border: none;
+    color: var(--sky-deep);
+    transform: none;
+    box-shadow: none;
+  }
+  .detail-body .note-link:not(.broken) .note-link-icon {
+    font-size: 0.78em;
+    margin-left: 1px;
+    vertical-align: super;
+    line-height: 0;
+    opacity: 0.85;
+  }
+
   /* 메모 링크 삽입 모달 (가시 영역 상단 고정 — 모바일 가상 키보드 올라와도 입력창·목록 항상 표시) */
   dialog#note-link-modal {
     align-items: flex-start;

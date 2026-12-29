@@ -389,7 +389,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
       if (found) {
         const resolvedLabel = escHtml(found.title || displayTitle);
         return `<button type="button" class="note-link" data-note-id="${escHtml(found.id)}" data-note-title="${resolvedLabel}" title="메모로 이동: ${resolvedLabel}">`
-          + `<span class="note-link-icon" aria-hidden="true">📝</span>${safeTitle}</button>`;
+          + `${safeTitle}<span class="note-link-icon" aria-hidden="true">📝</span></button>`;
       } else {
         return `<button type="button" class="note-link broken" data-broken-title="${safeTitle}" title="연결된 메모 없음 — 탭하여 '${safeTitle}' 새 메모 작성">`
           + `<span class="note-link-icon" aria-hidden="true">➕</span>${safeTitle}</button>`;
