@@ -790,7 +790,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
                   const rn = out.resolvedNote;
                   const cat = CATEGORIES[rn.category];
                   const icon = cat ? cat.icon : '📝';
-                  return `<button type="button" class="note-link" data-note-id="${escHtml(rn.id)}" title="메모로 이동: ${escHtml(rn.title)}"><span class="note-link-icon" aria-hidden="true">${icon}</span>${escHtml(rn.title || out.label)}</button>`;
+                  return `<button type="button" class="note-link" data-note-id="${escHtml(rn.id)}" title="메모로 이동: ${escHtml(rn.title)}"><span class="note-link-icon" aria-hidden="true">📝</span>${escHtml(rn.title || out.label)}</button>`;
                 }
                 return `<button type="button" class="note-link broken" data-broken-title="${escHtml(out.label)}" title="아직 작성되지 않은 메모 — 탭하여 '${escHtml(out.label)}' 새 메모 작성"><span class="note-link-icon" aria-hidden="true">➕</span>${escHtml(out.label)}</button>`;
               }).join('')}
