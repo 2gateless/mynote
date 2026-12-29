@@ -1394,7 +1394,23 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     const pos = savedNoteLinkPosition;
     const wasDoubleBracket = triggeredLinkByDoubleBracket;
     const ta = $('note-body') as HTMLTextAreaElement | null;
-    const linkText = `[[${title}]]`;
+    let finalTitle = title;
+    // 본문에서 단어(예: "포자체")를 드래그 선택해 링크할 때, 대상 메모 제목("포자체 배우체")으로 덮어쓰지 않고
+    // [[메모ID|포자체]] 별칭 링크로 삽입하여 본문 독서 흐름과 기존 메모 제목을 모두 보존
+    if (ta && !wasDoubleBracket && pos) {
+      const len = ta.value.length;
+      const selStart = Math.max(0, Math.min(pos.selectionStart, len));
+      const selEnd = Math.max(selStart, Math.min(pos.selectionEnd, len));
+      const selectedLabel = ta.value.slice(selStart, selEnd).trim();
+      const pipeIdx = title.indexOf('|');
+      if (selectedLabel && !selectedLabel.includes('\n') && !selectedLabel.includes('[[') && pipeIdx > 0) {
+        const targetId = title.slice(0, pipeIdx);
+        if (/^[A-Za-z0-9_-]{8,64}$/.test(targetId)) {
+          finalTitle = `${targetId}|${selectedLabel}`;
+        }
+      }
+    }
+    const linkText = `[[${finalTitle}]]`;
     // 1) 링크 모달을 즉시 닫아 하위 #note-modal의 inert 상태를 해제
     closeNoteLinkModal(false);
     // 2) 실행취소(Ctrl+Z) 스택을 보존하며 텍스트 삽입 + 커서 배치 + 정밀 스크롤 복원
@@ -1417,8 +1433,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     } else {
       savedNoteLinkPosition = null;
     }
-    const pipeIdx = title.indexOf('|');
-    const displayOnly = pipeIdx > 0 ? title.slice(pipeIdx + 1) : title;
+    const pipeIdx = finalTitle.indexOf('|');
+    const displayOnly = pipeIdx > 0 ? finalTitle.slice(pipeIdx + 1) : finalTitle;
     showToast(`"${displayOnly}" 메모 링크를 삽입했어요 📝`);
   }
 

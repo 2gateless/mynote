@@ -175,6 +175,12 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   // 최근 조회한 유사 메모 결과 경량 LRU 캐시 (최대 20건 · 같은 메모 재열람 시 IndexedDB 재스캔 0회)
   const MAX_RELATED_CACHE = 20;
   const relatedNotesCache = new Map<string, Array<{ note: NoteIndexItem; similarity: number }>>();
+  // 현재 상세 메모에서 스캔된 숨은 언급 목록 유지 (1건 연결 후 나머지 재검색 불편 해소)
+  let activeUnlinkedState: {
+    noteId: string;
+    title: string;
+    mentions: Array<{ note: NoteIndexItem; snippet: string }>;
+  } | null = null;
 
   function rememberRelatedCache(noteId: string, items: Array<{ note: NoteIndexItem; similarity: number }>) {
     if (!noteId) return;
@@ -203,6 +209,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
   function releaseDetailMemoryCache() {
     noteDetailCache.clear();
     relatedNotesCache.clear();
+    activeUnlinkedState = null;
     if (currentScreen() !== 'list') {
       renderedListEntries = [];
       renderedListShownCount = 0;
@@ -695,6 +702,38 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     }
   }
 
+  function renderActiveUnlinkedMentionsSlot() {
+    const unlinkedSlot = $('detail-unlinked-slot');
+    if (!unlinkedSlot || !activeUnlinkedState) return;
+    const { title: curTitle, mentions } = activeUnlinkedState;
+    if (mentions.length === 0) {
+      activeUnlinkedState = null;
+      unlinkedSlot.innerHTML = `<div style="font-size:12px;color:var(--text-light);padding-top:4px">✅ 발견된 모든 "${escHtml(curTitle)}" 언급을 링크로 연결했어요!</div>`;
+      return;
+    }
+    const allBtnHtml = mentions.length > 1
+      ? `<button type="button" class="btn-convert-wikilink" id="btn-convert-all-mentions" style="margin-left:auto" title="발견된 ${mentions.length}건 모두 [[${escHtml(curTitle)}]] 링크로 연결">🔗 모두 연결 (${mentions.length})</button>`
+      : '';
+    unlinkedSlot.innerHTML = `
+      <div class="detail-backlinks-title" style="font-size:12.5px;margin-top:4px;margin-bottom:6px;display:flex;align-items:center;gap:6px">
+        <span>🔍</span><span>링크되지 않은 언급 발견 (${mentions.length}건)</span>${allBtnHtml}
+      </div>
+      ${mentions.map(({ note: mn, snippet }) => {
+        const cat = CATEGORIES[mn.category];
+        const icon = cat ? cat.icon : '📝';
+        return `
+          <div class="unlinked-mention-card" data-unlinked-card="${escHtml(mn.id)}">
+            <div class="unlinked-mention-body" data-backlink-id="${escHtml(mn.id)}" title="탭하여 해당 메모 열기">
+              <div class="backlink-card-title" style="margin-bottom:3px">${icon} ${escHtml(mn.title || '제목 없음')}</div>
+              <div class="backlink-card-snippet">${highlightTargetMentionHtml(snippet, curTitle)}</div>
+            </div>
+            <button type="button" class="btn-convert-wikilink" data-convert-mention-id="${escHtml(mn.id)}" title="해당 메모의 텍스트 언급을 [[${escHtml(curTitle)}]] 링크로 자동 연결">🔗 [[연결]]</button>
+          </div>
+        `;
+      }).join('')}
+    `;
+  }
+
   function highlightTargetMentionHtml(snippetText: string, targetTitle: string): string {
     if (!snippetText) return '';
     const cleanTarget = targetTitle.trim();
@@ -799,15 +838,23 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         `
         : '';
 
-      const unlinkedTriggerHtml = canScanUnlinked
-        ? `
+      if (activeUnlinkedState && activeUnlinkedState.noteId !== note.id) {
+        activeUnlinkedState = null;
+      }
+      const hasActiveUnlinkedForNote = Boolean(
+        activeUnlinkedState && activeUnlinkedState.noteId === note.id && activeUnlinkedState.mentions.length > 0
+      );
+      const unlinkedTriggerHtml = hasActiveUnlinkedForNote
+        ? `<div class="unlinked-mentions-wrap" id="detail-unlinked-slot"></div>`
+        : canScanUnlinked
+          ? `
           <div class="unlinked-mentions-wrap" id="detail-unlinked-slot">
             <button type="button" class="btn-scan-unlinked" id="btn-scan-unlinked-mentions">
               <span>🔍</span><span>링크되지 않은 "${escHtml(noteTitleTrimmed.slice(0, 24))}${noteTitleTrimmed.length > 24 ? '…' : ''}" 언급 역추적</span>
             </button>
           </div>
         `
-        : '';
+          : '';
 
       slot.innerHTML = `
         <div class="detail-backlinks-section">
@@ -816,6 +863,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           ${unlinkedTriggerHtml}
         </div>
       `;
+      if (hasActiveUnlinkedForNote) {
+        renderActiveUnlinkedMentionsSlot();
+      }
 
       // 본문 200자 뒤에 위키 링크가 있어 스니펫에 언급 문장이 안 보였던 상위 카드만 비동기로 문맥 보강
       if (deferredContextIds.length > 0) {
@@ -1309,32 +1359,54 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           const unlinkedSlot = $('detail-unlinked-slot');
           if (!unlinkedSlot || checkToken !== detailRenderToken) return;
           if (mentions.length === 0) {
+            activeUnlinkedState = null;
             unlinkedSlot.innerHTML = `<div style="font-size:12px;color:var(--text-light);padding-top:4px">✨ 전체 ${allNotes.length.toLocaleString()}개 메모를 확인한 결과, 링크되지 않은 "${escHtml(curTitle)}" 텍스트 언급이 없습니다.</div>`;
             return;
           }
-          unlinkedSlot.innerHTML = `
-            <div class="detail-backlinks-title" style="font-size:12.5px;margin-top:4px;margin-bottom:6px">
-              <span>🔍</span><span>링크되지 않은 언급 발견 (${mentions.length}건)</span>
-            </div>
-            ${mentions.map(({ note: mn, snippet }) => {
-              const cat = CATEGORIES[mn.category];
-              const icon = cat ? cat.icon : '📝';
-              return `
-                <div class="unlinked-mention-card" data-unlinked-card="${escHtml(mn.id)}">
-                  <div class="unlinked-mention-body" data-backlink-id="${escHtml(mn.id)}" title="탭하여 해당 메모 열기">
-                    <div class="backlink-card-title" style="margin-bottom:3px">${icon} ${escHtml(mn.title || '제목 없음')}</div>
-                    <div class="backlink-card-snippet">${highlightTargetMentionHtml(snippet, curTitle)}</div>
-                  </div>
-                  <button type="button" class="btn-convert-wikilink" data-convert-mention-id="${escHtml(mn.id)}" title="해당 메모의 텍스트 언급을 [[${escHtml(curTitle)}]] 링크로 자동 연결">🔗 [[연결]]</button>
-                </div>
-              `;
-            }).join('')}
-          `;
+          activeUnlinkedState = { noteId: curNote.id, title: curTitle, mentions };
+          renderActiveUnlinkedMentionsSlot();
         } catch (err: any) {
           scanUnlinkedBtn.disabled = false;
           scanUnlinkedBtn.innerHTML = `<span>🔍</span><span>링크되지 않은 "${escHtml(curTitle.slice(0, 24))}" 언급 역추적</span>`;
           showToast('언급 역추적 실패: ' + (err?.message || '오류'));
         }
+        return;
+      }
+
+      // 숨은 언급 카드 [🔗 모두 연결] 일괄 변환
+      const convertAllBtn = targetEl.closest('#btn-convert-all-mentions') as HTMLButtonElement | null;
+      if (convertAllBtn && activeUnlinkedState && activeUnlinkedState.mentions.length > 0) {
+        const curNote = appState.currentNote;
+        const { noteId: targetNoteId, title: curTitle, mentions: pendingMentions } = activeUnlinkedState;
+        if (!curNote?.id || curNote.id !== targetNoteId) return;
+        const targets = [...pendingMentions];
+        convertAllBtn.disabled = true;
+        convertAllBtn.textContent = '연결 중...';
+        let linkedCount = 0;
+        const processedIds = new Set<string>();
+        for (const m of targets) {
+          try {
+            const sourceFull = await getSingleNote(m.note.id);
+            if (!sourceFull || sourceFull.locked || typeof sourceFull.body !== 'string') continue;
+            const converted = linkFirstUnlinkedMention(sourceFull.body, curTitle);
+            processedIds.add(m.note.id);
+            if (!converted.changed) continue;
+            const saved = await updateNoteWithIndex(m.note.id, { body: converted.body }, sourceFull);
+            const updatedSource: Note = { ...sourceFull, body: converted.body, updatedAt: saved.updatedAt };
+            if (!updatedSource.locked) rememberDetailCache(updatedSource);
+            deps.onCacheNoteUpdated?.(m.note.id, { body: converted.body, updatedAt: saved.updatedAt }, detailFrom);
+            linkedCount++;
+          } catch {
+            // 개별 메모 실패는 건너뛰고 나머지 계속 연결
+          }
+        }
+        if (activeUnlinkedState && activeUnlinkedState.noteId === targetNoteId) {
+          activeUnlinkedState.mentions = activeUnlinkedState.mentions.filter(x => !processedIds.has(x.note.id));
+        }
+        if (appState.currentNote?.id === targetNoteId) {
+          renderBacklinksForCurrentNote(curNote, detailRenderToken);
+        }
+        showToast(linkedCount > 0 ? `🔗 ${linkedCount}건의 메모에 [[${curTitle}]] 링크를 연결했어요` : '연결할 수 있는 언급이 없었어요');
         return;
       }
 
@@ -1361,13 +1433,21 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
           const converted = linkFirstUnlinkedMention(sourceFull.body, curTitle);
           if (!converted.changed) {
             showToast('이미 링크로 연결되었거나 원문 형식이 달라 직접 편집이 필요해요');
-            convertBtn.remove();
+            if (activeUnlinkedState && activeUnlinkedState.noteId === curNote.id) {
+              activeUnlinkedState.mentions = activeUnlinkedState.mentions.filter(x => x.note.id !== sourceNoteId);
+              renderActiveUnlinkedMentionsSlot();
+            } else {
+              convertBtn.remove();
+            }
             convertedAndDone = true;
             return;
           }
           const saved = await updateNoteWithIndex(sourceNoteId, { body: converted.body }, sourceFull);
           const updatedSource: Note = { ...sourceFull, body: converted.body, updatedAt: saved.updatedAt };
           if (!updatedSource.locked) rememberDetailCache(updatedSource);
+          if (activeUnlinkedState && activeUnlinkedState.noteId === curNote.id) {
+            activeUnlinkedState.mentions = activeUnlinkedState.mentions.filter(x => x.note.id !== sourceNoteId);
+          }
           deps.onCacheNoteUpdated?.(sourceNoteId, { body: converted.body, updatedAt: saved.updatedAt }, detailFrom);
           showToast(`"${sourceFull.title}" 메모에 [[${curTitle}]] 링크를 연결했어요 🔗`);
           convertedAndDone = true;
