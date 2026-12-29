@@ -295,11 +295,33 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       .join(', ');
   }
 
-  function autoResizeKeywordInput() {
-    if (!noteKeywordsEl || !(noteKeywordsEl instanceof HTMLTextAreaElement)) return;
+  let lastKeywordInputHeight = 0;
+  let keywordResizeRafId = 0;
+  let keywordChipsDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function autoResizeKeywordInput(): boolean {
+    if (!noteKeywordsEl || !(noteKeywordsEl instanceof HTMLTextAreaElement)) return false;
     noteKeywordsEl.style.height = 'auto';
     const nextH = Math.min(120, Math.max(46, noteKeywordsEl.scrollHeight));
     noteKeywordsEl.style.height = `${nextH}px`;
+    const changed = nextH !== lastKeywordInputHeight;
+    lastKeywordInputHeight = nextH;
+    return changed;
+  }
+
+  function scheduleKeywordChipsPreview(immediate = false) {
+    if (keywordChipsDebounceTimer) {
+      clearTimeout(keywordChipsDebounceTimer);
+      keywordChipsDebounceTimer = null;
+    }
+    if (immediate) {
+      renderKeywordChipsPreview();
+      return;
+    }
+    keywordChipsDebounceTimer = setTimeout(() => {
+      keywordChipsDebounceTimer = null;
+      renderKeywordChipsPreview();
+    }, 180);
   }
 
   function renderKeywordChipsPreview() {
@@ -614,19 +636,38 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     noteBodyEl.addEventListener(
       'keyup',
       (e: KeyboardEvent) => {
-        if (!e.isComposing && e.keyCode !== 229) syncBodySelectionSnapshot(false);
+        if (e.isComposing || e.keyCode === 229) return;
+        // 일반 문자 타이핑은 input 이벤트에서 이미 동기화하므로, 커서 이동 키에서만 보강 동기화
+        if (
+          e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          e.key === 'Home' ||
+          e.key === 'End' ||
+          e.key === 'PageUp' ||
+          e.key === 'PageDown'
+        ) {
+          syncBodySelectionSnapshot(false);
+        }
       },
       { passive: true }
     );
     noteBodyEl.addEventListener('contextmenu', () => syncBodySelectionSnapshot(true), { passive: true });
   }
 
-  // 모바일 물방울 커서 핸들 드래그 및 터치 커서 이동 시 레이아웃 리플로우 없이 정수 인덱스만 동기화
+  // 모바일 물방울 커서 핸들 드래그 및 터치 커서 이동 시 rAF 배칭으로 연속 타이핑 중복 호출 차단
+  let selectionSyncRafId = 0;
   document.addEventListener(
     'selectionchange',
     () => {
       if (!noteBodyEl || document.activeElement !== noteBodyEl || isAnySubDialogOpen()) return;
-      syncBodySelectionSnapshot(false);
+      if (selectionSyncRafId) return;
+      selectionSyncRafId = requestAnimationFrame(() => {
+        selectionSyncRafId = 0;
+        if (!noteBodyEl || document.activeElement !== noteBodyEl || isAnySubDialogOpen()) return;
+        syncBodySelectionSnapshot(false);
+      });
     },
     { passive: true }
   );
@@ -2173,9 +2214,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
   }
 
+  let noteLinkSearchTimer: ReturnType<typeof setTimeout> | null = null;
+
   if (noteLinkSearchClear && noteLinkSearchInput) {
     noteLinkSearchClear.addEventListener('mousedown', e => e.preventDefault());
     noteLinkSearchClear.addEventListener('click', () => {
+      if (noteLinkSearchTimer) {
+        clearTimeout(noteLinkSearchTimer);
+        noteLinkSearchTimer = null;
+      }
       noteLinkSearchInput.value = '';
       noteLinkRenderLimit = 80;
       activeNoteLinkIndex = -1;
@@ -2185,11 +2232,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   if (noteLinkSearchInput) {
-    // 한글 조합(IME) 중에도 엔터 없이 글자를 치는 즉시 아래 목록이 실시간 필터링되도록 즉시 렌더링
+    // 한글 조합(IME) 중에도 엔터 없이 실시간 필터링하되 70ms 디바운스로 매 자모마다 1,400건 전체 스캔·DOM 재생성 지연 방지
     noteLinkSearchInput.addEventListener('input', () => {
       noteLinkRenderLimit = 80;
       activeNoteLinkIndex = -1;
-      renderNoteLinkList(noteLinkSearchInput.value, true);
+      if (noteLinkSearchTimer) clearTimeout(noteLinkSearchTimer);
+      noteLinkSearchTimer = setTimeout(() => {
+        noteLinkSearchTimer = null;
+        renderNoteLinkList(noteLinkSearchInput.value, true);
+      }, 70);
     });
 
     noteLinkSearchInput.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -2318,7 +2369,8 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       scheduleActiveFieldVisibilityCheck(noteKeywordsEl);
     });
 
-    noteKeywordsEl.addEventListener('input', () => {
+    noteKeywordsEl.addEventListener('input', (e: Event) => {
+      const ie = e as InputEvent;
       // 붙여넣기 등으로 줄바꿈이 들어온 경우에도 쉼표로 자동 치환
       if (noteKeywordsEl.value.includes('\n')) {
         const pos = noteKeywordsEl.selectionStart ?? noteKeywordsEl.value.length;
@@ -2326,10 +2378,20 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         const safePos = Math.min(pos + 1, noteKeywordsEl.value.length);
         noteKeywordsEl.setSelectionRange(safePos, safePos);
       }
-      autoResizeKeywordInput();
-      renderKeywordChipsPreview();
-      const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
-      if (modalBox) ensureActiveFieldVisibleInModal(modalBox, noteKeywordsEl);
+      // 매 키 입력마다 강제 동기 리플로우(scrollHeight + getBoundingClientRect)가 겹치지 않도록 rAF 배칭
+      if (!keywordResizeRafId) {
+        keywordResizeRafId = requestAnimationFrame(() => {
+          keywordResizeRafId = 0;
+          const heightChanged = autoResizeKeywordInput();
+          if (heightChanged) {
+            const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
+            if (modalBox) ensureActiveFieldVisibleInModal(modalBox, noteKeywordsEl);
+          }
+        });
+      }
+      // 쉼표 입력이나 삭제 시에는 즉시, 일반 타이핑 중에는 디바운스로 칩 미리보기 갱신
+      const shouldRenderChipsNow = ie.data === ',' || !noteKeywordsEl.value.trim();
+      scheduleKeywordChipsPreview(shouldRenderChipsNow);
     });
   }
 

@@ -7,6 +7,7 @@ import {
   onSnapshot,
   getDocs,
   getDoc,
+  getDocFromCache,
   setDoc,
   runTransaction,
   writeBatch,
@@ -1264,6 +1265,18 @@ export function subscribeCategoryIndex(catId: string, onChange: (notes: NoteInde
     return () => {};
   }
   return subscribeCategoryShardsInternal(appState.currentUser.uid, catId, onChange, onError);
+}
+
+export async function getSingleNoteFromCache(noteId: string): Promise<Note | null> {
+  try {
+    const docSnap = await getDocFromCache(doc(db, 'notes', noteId));
+    if (docSnap.exists()) {
+      return { id: docSnap.id, ...docSnap.data() } as Note;
+    }
+  } catch {
+    // IndexedDB 캐시 미스 시 null 반환 (호출측에서 서버 조회로 폴백)
+  }
+  return null;
 }
 
 export async function getSingleNote(noteId: string) {

@@ -9,6 +9,7 @@ import {
   subscribeCategoryIndex,
   rebuildCategoryIndex,
   getSingleNote,
+  getSingleNoteFromCache,
   deleteNoteWithIndex,
   updateNoteWithIndex,
   updateNoteIndexSummaryMeta,
@@ -928,7 +929,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
     // Chromium/Android PWA에서 비동기 getSingleNote/parseMarkdownBody 이후 pushState가 스킵되지 않도록
     // 사용자 클릭 제스처가 살아 있는 동기 틱에서 즉시 상세 화면으로 전환
-    if (currentScreen() !== 'detail' && !(cachedDetail && !cachedDetail.locked) && !(cachedItem && !cachedItem.locked)) {
+    if (currentScreen() !== 'detail' && !(cachedDetail && !cachedDetail.locked)) {
       detailFrom = from || 'list';
       const detailHeaderTitle = $('detail-header-title');
       if (detailHeaderTitle) detailHeaderTitle.textContent = cachedItem?.title || '불러오는 중...';
@@ -959,46 +960,79 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       fastRenderedImagesCount = cachedDetail.images?.length || 0;
       await openDetail(cachedDetail, from, reqToken, false);
       if (reqToken !== detailRenderToken) return;
-    } else if (cachedItem && !cachedItem.locked && reqToken === detailRenderToken) {
-      // 2) Stale-While-Revalidate: 짧은 메모는 즉시 전체 표시, 긴 메모도 스니펫+로딩 표시로 1클릭 0ms 즉각 반응
-      const snip = cachedItem.snippet || '';
-      const isPartial = snip.length >= 200 || snip.length === 0;
-      const optimisticNote: Note = {
-        id: cachedItem.id,
-        uid: appState.currentUser?.uid || '',
-        title: cachedItem.title || '',
-        category: cachedItem.category || '',
-        categories: getNoteCategories(cachedItem),
-        tag: cachedItem.tag || '',
-        tags: getNoteTags(cachedItem),
-        body: snip,
-        keywords: cachedItem.keywords || '',
-        locked: false,
-        pinned: !!cachedItem.pinned,
-        pinnedAt: cachedItem.pinnedAt || undefined,
-        createdAt: cachedItem.createdAt || undefined,
-        updatedAt: cachedItem.updatedAt || undefined,
-        embeddingUpdatedAt: cachedItem.embeddingUpdatedAt instanceof Timestamp ? cachedItem.embeddingUpdatedAt : undefined,
-        embeddingModel: cachedItem.embeddingModel || undefined,
-      };
-      if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
-        detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
-        pushCurrentToHistory = false; // 중복 push 방지
+    } else if (reqToken === detailRenderToken) {
+      // 1-b) 메모리 LRU 미스 시 Firestore IndexedDB 영속 캐시에서 전체 본문(이미지·링크 포함)을 ~5ms 만에 먼저 로드
+      // (200자 잘린 snippet을 미리 렌더링하면 이미지 마크다운/링크 원문이 깨져 번쩍이는 문제 방지)
+      const idbNote = await getSingleNoteFromCache(noteId);
+      if (reqToken !== detailRenderToken) return;
+      if (idbNote && !idbNote.locked) {
+        rememberDetailCache(idbNote);
+        if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
+          detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
+          pushCurrentToHistory = false;
+        }
+        const noteCats = getNoteCategories(idbNote);
+        if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
+          appState.currentCat = noteCats[0] || idbNote.category;
+        }
+        const listTitle = $('list-title');
+        if (listTitle && appState.currentCat) {
+          listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
+        }
+        fastRendered = true;
+        fastRenderedIsPartial = false;
+        fastRenderedBody = idbNote.body || '';
+        fastRenderedTitle = idbNote.title || '';
+        fastRenderedImagesCount = idbNote.images?.length || 0;
+        await openDetail(idbNote, from, reqToken, false);
+        if (reqToken !== detailRenderToken) return;
+      } else if (cachedItem && !cachedItem.locked) {
+        // 2) IndexedDB 캐시도 없는 최초 열람: 200자 미만 완전한 짧은 텍스트 메모만 즉시 표시
+        // (200자에서 잘린 긴 메모나 이미지/링크 마크다운이 포함된 경우 깨진 원문 노출 대신 로딩 유지 후 1회 완성 렌더링)
+        const snip = cachedItem.snippet || '';
+        const hasTruncatedOrRichSyntax =
+          snip.length >= 200 ||
+          snip.length === 0 ||
+          /!\[|\[\[|\]\(|https?:\/\//i.test(snip);
+        if (!hasTruncatedOrRichSyntax) {
+          const optimisticNote: Note = {
+            id: cachedItem.id,
+            uid: appState.currentUser?.uid || '',
+            title: cachedItem.title || '',
+            category: cachedItem.category || '',
+            categories: getNoteCategories(cachedItem),
+            tag: cachedItem.tag || '',
+            tags: getNoteTags(cachedItem),
+            body: snip,
+            keywords: cachedItem.keywords || '',
+            locked: false,
+            pinned: !!cachedItem.pinned,
+            pinnedAt: cachedItem.pinnedAt || undefined,
+            createdAt: cachedItem.createdAt || undefined,
+            updatedAt: cachedItem.updatedAt || undefined,
+            embeddingUpdatedAt: cachedItem.embeddingUpdatedAt instanceof Timestamp ? cachedItem.embeddingUpdatedAt : undefined,
+            embeddingModel: cachedItem.embeddingModel || undefined,
+          };
+          if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
+            detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
+            pushCurrentToHistory = false;
+          }
+          const noteCats = getNoteCategories(optimisticNote);
+          if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
+            appState.currentCat = noteCats[0] || optimisticNote.category;
+          }
+          const listTitle = $('list-title');
+          if (listTitle && appState.currentCat) {
+            listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
+          }
+          fastRendered = true;
+          fastRenderedIsPartial = false;
+          fastRenderedBody = snip;
+          fastRenderedTitle = optimisticNote.title;
+          fastRenderedImagesCount = 0;
+          await openDetail(optimisticNote, from, reqToken, false);
+        }
       }
-      const noteCats = getNoteCategories(optimisticNote);
-      if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
-        appState.currentCat = noteCats[0] || optimisticNote.category;
-      }
-      const listTitle = $('list-title');
-      if (listTitle && appState.currentCat) {
-        listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
-      }
-      fastRendered = true;
-      fastRenderedIsPartial = isPartial;
-      fastRenderedBody = snip;
-      fastRenderedTitle = optimisticNote.title;
-      fastRenderedImagesCount = 0;
-      await openDetail(optimisticNote, from, reqToken, isPartial);
     }
 
     try {

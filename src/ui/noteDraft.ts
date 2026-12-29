@@ -50,6 +50,8 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
   const btnDraftDiscard = $('btn-draft-discard') as HTMLButtonElement | null;
 
   let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftIdleId: number | null = null;
+  let hasPrunedEditDraftsThisSession = false;
   const activeDiscardTimers = new Set<ReturnType<typeof setTimeout>>();
   let pendingRecoveryDraft: PendingRecoveryDraftInfo | null = null;
 
@@ -59,6 +61,8 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
   }
 
   function pruneOldEditDrafts(keepKey?: string) {
+    if (hasPrunedEditDraftsThisSession) return;
+    hasPrunedEditDraftsThisSession = true;
     try {
       const editEntries = Object.keys(localStorage)
         .filter(k => k.startsWith(NOTE_EDIT_DRAFT_PREFIX) && k !== keepKey)
@@ -83,6 +87,10 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
     if (draftSaveTimer) {
       clearTimeout(draftSaveTimer);
       draftSaveTimer = null;
+    }
+    if (draftIdleId !== null && typeof window !== 'undefined' && typeof (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback === 'function') {
+      (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(draftIdleId);
+      draftIdleId = null;
     }
     for (const t of activeDiscardTimers) {
       clearTimeout(t);
@@ -177,10 +185,24 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
 
   function scheduleSaveDraft() {
     if (draftSaveTimer) clearTimeout(draftSaveTimer);
-    // 타이핑 중 동기 localStorage 쓰기 빈도를 대폭 줄여 모바일 입력/스크롤 60fps 유지
+    if (draftIdleId !== null && typeof window !== 'undefined' && typeof (window as Window & { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback === 'function') {
+      (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(draftIdleId);
+      draftIdleId = null;
+    }
+    // 타이핑 중 동기 localStorage 쓰기 빈도를 줄이고 브라우저 유휴 시점에 저장해 60fps 입력 유지
     draftSaveTimer = setTimeout(() => {
       draftSaveTimer = null;
-      flushDraftNow();
+      const w = typeof window !== 'undefined'
+        ? (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number })
+        : null;
+      if (w && typeof w.requestIdleCallback === 'function') {
+        draftIdleId = w.requestIdleCallback(() => {
+          draftIdleId = null;
+          flushDraftNow();
+        }, { timeout: 1200 });
+      } else {
+        flushDraftNow();
+      }
     }, 2500);
   }
 

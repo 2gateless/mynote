@@ -349,11 +349,15 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     });
   }
 
-  // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (ID 및 제목→메모 Map으로 O(1) 조회)
+  // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (ID Map + 제목→메모 Map으로 O(1) 조회)
   if (noteLinkRefs.length > 0) {
     const titleMap: Map<string, any> | null | undefined =
       typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
     const allCached = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
+    const idMap = new Map<string, any>();
+    for (const item of allCached) {
+      if (item?.id) idMap.set(item.id, item);
+    }
     parsedBody = parsedBody.replace(linkPhRe, (_: string, i: string) => {
       const rawRef = noteLinkRefs[parseInt(i, 10)] || '';
       const parsedRef = parseWikiLinkInner(rawRef);
@@ -361,7 +365,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
       let found: any = undefined;
 
       if (parsedRef.targetId) {
-        found = allCached.find((n: any) => n?.id === parsedRef.targetId);
+        found = idMap.get(parsedRef.targetId);
         // 파이프(|)가 포함된 일반 메모 제목(예: "TypeScript_v6 | 정리")이 ID로 오인된 경우 전체 원문 제목으로 재매칭
         if (!found && !rawRef.trim().startsWith('id:')) {
           const fullTitleCandidate = rawRef.trim();
@@ -398,12 +402,14 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   }
 
   // ⑨-a 상세 조회 화면에서는 marked가 생성한 disabled 체크리스트(- [ ] / - [x])만 원탭 토글 대상으로 활성화
+  let hasPostSanitizeCustomHtml = mathBlocks.length > 0 || videoEmbeds.length > 0 || noteLinkRefs.length > 0;
   if (options?.interactiveTasks) {
     let taskSeq = 0;
     parsedBody = parsedBody.replace(/<input\b([^>]*)>/gi, (full, attrs: string) => {
       if (!/\btype=["']?checkbox["']?/i.test(attrs) || !/\bdisabled\b/i.test(attrs)) return full;
       const isChecked = /\bchecked\b/i.test(attrs);
       const idx = taskSeq++;
+      hasPostSanitizeCustomHtml = true;
       return `<input type="checkbox" class="detail-task-cb" data-task-idx="${idx}"${isChecked ? ' checked' : ''} aria-label="체크리스트 항목 ${idx + 1} 완료 전환">`;
     });
   }
@@ -413,21 +419,28 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     /<a\b[^>]*\bhref=["'](https?:\/\/drive\.google\.com\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi,
     (full, href: string, innerHtml: string) => {
       const card = buildPdfDriveCard(href.replace(/&amp;/g, '&'), innerHtml);
-      return card || full;
+      if (card) {
+        hasPostSanitizeCustomHtml = true;
+        return card;
+      }
+      return full;
     }
   );
 
-  // ⑨ 모든 치환 완료 후 최종 DOMPurify 살균 (mXSS 원천 차단, 검증된 동영상 iframe·위키링크 버튼·체크박스·KaTeX 마크업 허용)
-  parsedBody = purifyModule.sanitize(parsedBody, {
-    ADD_TAGS: ['iframe', 'button', 'input', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd', 'mtext', 'mspace', 'mover', 'munder', 'munderover', 'annotation'],
-    ADD_ATTR: [
-      'target', 'rel', 'loading', 'decoding', 'type', 'checked', 'disabled',
-      'data-note-id', 'data-note-title', 'data-broken-title', 'data-task-idx', 'aria-label',
-      'data-pdf-file-id', 'data-pdf-title',
-      'allow', 'allowfullscreen', 'referrerpolicy', 'frameborder', 'scrolling',
-      'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
-    ]
-  });
+  // ⑨ 1차 살균 이후 추가 HTML 치환(수식·동영상·위키링크·체크박스·PDF카드)이 발생한 경우에만 최종 살균 수행
+  // (일반 텍스트·이미지 메모는 1차 살균 1회로 마쳐 상세 화면 렌더링 지연을 절반으로 단축)
+  if (hasPostSanitizeCustomHtml) {
+    parsedBody = purifyModule.sanitize(parsedBody, {
+      ADD_TAGS: ['iframe', 'button', 'input', 'svg', 'path', 'math', 'semantics', 'mrow', 'mi', 'mo', 'mn', 'msup', 'msub', 'mfrac', 'msqrt', 'mroot', 'mtable', 'mtr', 'mtd', 'mtext', 'mspace', 'mover', 'munder', 'munderover', 'annotation'],
+      ADD_ATTR: [
+        'target', 'rel', 'loading', 'decoding', 'type', 'checked', 'disabled',
+        'data-note-id', 'data-note-title', 'data-broken-title', 'data-task-idx', 'aria-label',
+        'data-pdf-file-id', 'data-pdf-title',
+        'allow', 'allowfullscreen', 'referrerpolicy', 'frameborder', 'scrolling',
+        'aria-hidden', 'viewBox', 'd', 'fill', 'stroke', 'stroke-width', 'xmlns', 'encoding'
+      ]
+    });
+  }
 
   return parsedBody;
 }
