@@ -14,6 +14,8 @@ import {
   syncUserMetaCounts,
   subscribeAllNotes,
   syncMissingNoteBodiesForSearch,
+  getSingleNote,
+  updateNoteWithIndex,
   migrateLegacyTagsOnce,
   flushOfflineCategoryIndexes,
   fetchAllUserNotesForExport,
@@ -24,12 +26,13 @@ import { logIgnoredError } from './utils/logger';
 import {
   stripMarkupForSearch,
   extractWikiLinks,
+  linkFirstUnlinkedMention,
   escHtml,
   fmtDate,
   toMillis,
   clearFormatterTransientCaches
 } from './utils/formatter';
-import { invalidateBacklinkGraph } from './services/backlinks';
+import { invalidateBacklinkGraph, getBacklinksForNote, findUnlinkedMentionsForNote } from './services/backlinks';
 import {
   initPinModal,
   scheduleInitialPinSetupCheck,
@@ -57,6 +60,7 @@ import {
   loadNotesFromLocalDb,
   clearNotesLocalDb,
   hydrateNoteBodiesFromLocalDb,
+  getCachedPlainBodyLower,
   releaseNoteBodiesMemoryCache,
   removeNoteBodiesFromLocalDb,
   upsertNoteBodiesToLocalDb,
@@ -717,6 +721,117 @@ function handleCacheNoteCreated(newIndexItem: NoteIndexItem) {
   if (queryToSync) {
     searchApi.doSearch(queryToSync, true);
   }
+
+  // 제시안 1: 새 메모 저장 직후 기존 메모 본문에서 방금 만든 제목의 '숨은 언급'을 자동 감지하고 원클릭 연결 배너 표시
+  if (!newIndexItem.locked && (newIndexItem.title || '').trim().length >= 2) {
+    scheduleAutoMentionSuggestForNewNote(newIndexItem);
+  }
+}
+
+let mentionBannerTimer: ReturnType<typeof setTimeout> | null = null;
+function dismissMentionSuggestBanner() {
+  if (mentionBannerTimer) {
+    clearTimeout(mentionBannerTimer);
+    mentionBannerTimer = null;
+  }
+  const existing = document.getElementById('mention-suggest-banner');
+  if (existing) existing.remove();
+}
+
+function showMentionSuggestBanner(targetTitle: string, matchedNotes: NoteIndexItem[]) {
+  dismissMentionSuggestBanner();
+  if (matchedNotes.length === 0) return;
+
+  const firstTitle = matchedNotes[0].title || '제목 없음';
+  const countLabel = matchedNotes.length > 1
+    ? `<b>"${escHtml(firstTitle)}"</b> 외 ${matchedNotes.length - 1}건`
+    : `<b>"${escHtml(firstTitle)}"</b>`;
+
+  const banner = document.createElement('div');
+  banner.id = 'mention-suggest-banner';
+  banner.setAttribute('role', 'status');
+  banner.style.cssText =
+    'position:fixed;left:50%;bottom:calc(72px + env(safe-area-inset-bottom, 0px));transform:translateX(-50%);' +
+    'z-index:2600;max-width:min(92vw,460px);width:max-content;padding:11px 14px;border-radius:14px;' +
+    'background:#1e293b;color:#fff;box-shadow:0 10px 30px rgba(15,23,42,0.35);' +
+    'display:flex;align-items:center;gap:10px;font-size:12.5px;line-height:1.4;';
+  banner.innerHTML =
+    `<span style="flex:1;min-width:0">🔗 ${countLabel}에 <b>"${escHtml(targetTitle)}"</b> 언급이 있어요</span>` +
+    `<button type="button" id="btn-mention-banner-link" style="padding:5px 11px;border-radius:9px;border:1px solid #818cf8;background:#4f46e5;color:#fff;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap;flex-shrink:0">연결하기</button>` +
+    `<button type="button" id="btn-mention-banner-close" aria-label="닫기" style="border:none;background:transparent;color:#cbd5e1;font-size:16px;cursor:pointer;padding:0 2px;line-height:1;flex-shrink:0">✕</button>`;
+
+  document.body.appendChild(banner);
+  mentionBannerTimer = setTimeout(() => dismissMentionSuggestBanner(), 14000);
+
+  const closeBtn = banner.querySelector('#btn-mention-banner-close') as HTMLButtonElement | null;
+  if (closeBtn) closeBtn.onclick = () => dismissMentionSuggestBanner();
+
+  const linkBtn = banner.querySelector('#btn-mention-banner-link') as HTMLButtonElement | null;
+  if (linkBtn) {
+    linkBtn.onclick = async () => {
+      if (mentionBannerTimer) {
+        clearTimeout(mentionBannerTimer);
+        mentionBannerTimer = null;
+      }
+      linkBtn.disabled = true;
+      linkBtn.textContent = '연결 중…';
+      let linkedCount = 0;
+      for (const mn of matchedNotes) {
+        try {
+          const full = await getSingleNote(mn.id);
+          if (!full || full.locked || !full.body) continue;
+          const res = linkFirstUnlinkedMention(full.body, targetTitle);
+          if (!res.changed) continue;
+          const saved = await updateNoteWithIndex(mn.id, { body: res.body }, full);
+          handleCacheNoteUpdated(mn.id, { body: res.body, updatedAt: saved.updatedAt }, 'list');
+          linkedCount++;
+        } catch (err) {
+          logIgnoredError('autoMentionLink', err);
+        }
+      }
+      dismissMentionSuggestBanner();
+      if (linkedCount > 0) {
+        showToast(`🔗 ${linkedCount}건의 메모에 [[${targetTitle}]] 링크를 연결했어요`);
+      } else {
+        showToast('연결할 수 있는 언급을 찾지 못했어요');
+      }
+    };
+  }
+}
+
+function scheduleAutoMentionSuggestForNewNote(newIndexItem: NoteIndexItem) {
+  const uid = appState.currentUser?.uid;
+  const targetTitle = (newIndexItem.title || '').trim();
+  if (!uid || !newIndexItem.id || targetTitle.length < 2) return;
+
+  setTimeout(async () => {
+    try {
+      await hydrateNoteBodiesFromLocalDb(uid).catch(() => false);
+      await syncMissingNoteBodiesForSearch().catch(() => false);
+      if (appState.currentUser?.uid !== uid) return;
+      const allNotes = appState.allNotesCache || [];
+      const alreadyLinked = new Set(getBacklinksForNote(newIndexItem, allNotes).map(n => n.id));
+      const mentions = await findUnlinkedMentionsForNote({
+        targetId: newIndexItem.id,
+        targetTitle,
+        allNotes,
+        alreadyLinkedIds: alreadyLinked,
+        getBodyOrSnippet: (item) => {
+          const plain = getCachedPlainBodyLower(item.id) || '';
+          const snip = item.snippet || '';
+          return plain && snip && !plain.includes(snip.slice(0, 40).toLowerCase())
+            ? `${snip}\n${plain}`
+            : (plain || snip);
+        },
+        limit: 5,
+      });
+      if (mentions.length > 0 && appState.currentUser?.uid === uid) {
+        showMentionSuggestBanner(targetTitle, mentions.map(m => m.note));
+      }
+    } catch (err) {
+      logIgnoredError('autoMentionSuggest', err);
+    }
+  }, 500);
 }
 
 function handleCacheNoteUpdated(

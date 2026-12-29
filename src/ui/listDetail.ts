@@ -1297,11 +1297,13 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             targetTitle: curTitle,
             allNotes,
             alreadyLinkedIds: alreadyLinked,
-            getBodyOrSnippet: (item) =>
-              noteDetailCache.get(item.id)?.body ||
-              getCachedPlainBodyLower(item.id) ||
-              item.snippet ||
-              '',
+            getBodyOrSnippet: (item) => {
+              const cachedDetail = noteDetailCache.get(item.id)?.body || '';
+              const cachedPlain = getCachedPlainBodyLower(item.id) || '';
+              const snip = item.snippet || '';
+              // 캐시 타이밍 차이로 예전 본문만 있는 경우를 대비해 snippet도 함께 검사
+              return cachedDetail || (cachedPlain && snip && !cachedPlain.includes(snip.slice(0, 40).toLowerCase()) ? `${snip}\n${cachedPlain}` : (cachedPlain || snip));
+            },
             isCancelled: () => checkToken !== detailRenderToken || appState.currentNote?.id !== curNote.id,
           });
           const unlinkedSlot = $('detail-unlinked-slot');
