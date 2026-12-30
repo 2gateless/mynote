@@ -1568,7 +1568,7 @@
   }
   .note-link.broken:hover { transform: none; box-shadow: none; }
 
-  /* 본문 내 위키 링크: 독서 흐름을 깨지 않도록 박스/배경을 제거하고 본문 동일 글씨 + 얇은 밑줄 + 오른쪽 작은 📝 표시 */
+  /* 본문 내 위키 링크: 박스/배경 없이 딥 스카이 블루 글씨·밑줄과 오른쪽 작은 📝로 가독성 및 시인성 확보 */
   .detail-body .note-link:not(.broken) {
     display: inline;
     background: none;
@@ -1578,23 +1578,24 @@
     margin: 0;
     font-family: inherit;
     font-size: inherit;
-    font-weight: inherit;
+    font-weight: 500;
     line-height: inherit;
-    color: inherit;
+    color: #256D96;
     vertical-align: baseline;
     white-space: normal;
     text-decoration: underline;
     text-decoration-style: dotted;
     text-decoration-thickness: 1.5px;
-    text-decoration-color: var(--sky-dark);
+    text-decoration-color: #256D96;
     text-underline-offset: 3px;
     box-shadow: none;
     transform: none;
   }
   .detail-body .note-link:not(.broken):hover {
-    background: rgba(90, 144, 176, 0.12);
+    background: rgba(37, 109, 150, 0.1);
     border: none;
-    color: var(--sky-deep);
+    color: #1A5170;
+    text-decoration-color: #1A5170;
     transform: none;
     box-shadow: none;
   }
