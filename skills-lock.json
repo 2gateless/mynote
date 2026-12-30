@@ -1,0 +1,21 @@
+{
+  "skills": {
+    "finding-google-skills": {
+      "commit": "a1997c6750fd9130f05c22ec68b7e0afff743cf4",
+      "computedHash": "c82558a8659b2979f55498d7e9d502565b7e3581a2187296c18dadc69c5ee777",
+      "installMode": "copy",
+      "skillPath": "skills/developers/finding-google-skills/SKILL.md",
+      "source": "google/skills",
+      "sourceType": "github"
+    },
+    "sign-in-with-google-web": {
+      "commit": "a1997c6750fd9130f05c22ec68b7e0afff743cf4",
+      "computedHash": "1b0b8405aa793d62ce71ecd1ee6e21aaeae2e0ffc2290e576fb6290df7ec5517",
+      "installMode": "copy",
+      "skillPath": "skills/identity/sign-in-with-google-web/SKILL.md",
+      "source": "google/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
