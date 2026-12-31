@@ -5,6 +5,12 @@ export default defineConfig({
   base: '/mynote/',
   build: {
     chunkSizeWarningLimit: 600,
+    // 홈 화면 44px 아이콘(notes.jpg)만 HTML에 인라인하여 첫 프레임(0ms)에 즉시 렌더링하고,
+    // KaTeX 폰트 등 나머지 정적 파일은 기본 정책(4KB)을 유지해 CSS 비대화를 방지
+    assetsInlineLimit(filePath) {
+      if (filePath.replace(/\\/g, '/').endsWith('/src/notes.jpg')) return true;
+      return undefined;
+    },
     rollupOptions: {
       output: {
         manualChunks(id) {
