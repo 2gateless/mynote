@@ -71,9 +71,9 @@ export async function compressImage(input: File | Blob, maxW = 2560, maxH = 2560
     let h = decoded.height;
     const needsResize = w > maxW || h > maxH;
 
-    // 이미 충분히 작고(1.5MB 이하) 웹 친화적인 포맷이면 재인코딩 생략
+    // 이미 WebP이고 충분히 작으며(1.5MB 이하) 리사이즈가 필요 없으면 재인코딩 생략
     const webFriendly = mimeType === 'image/jpeg' || mimeType === 'image/png' || mimeType === 'image/webp';
-    if (!needsResize && webFriendly && safeBlob.size <= PASSTHROUGH_MAX_BYTES) {
+    if (!needsResize && mimeType === 'image/webp' && safeBlob.size <= PASSTHROUGH_MAX_BYTES) {
       return safeBlob;
     }
 
@@ -95,11 +95,13 @@ export async function compressImage(input: File | Blob, maxW = 2560, maxH = 2560
     // 캔버스에 그리기 완료 즉시 원본 비트맵을 먼저 닫아 인코딩 구간의 피크 메모리 축소
     decoded.close();
 
-    // PNG(스크린샷 등 투명도 가능)는 WebP 우선 시도 후 실패 시 JPEG로 폴백
-    const isPngLike = mimeType === 'image/png' || mimeType === 'image/webp';
+    // JPG/PNG/WebP 모두 WebP 우선 인코딩 시도 후 미지원·실패 시 JPEG로 자동 폴백
     let blob: Blob;
     try {
-      blob = await canvasToBlob(canvas, isPngLike ? 'image/webp' : 'image/jpeg', quality);
+      const webpBlob = await canvasToBlob(canvas, 'image/webp', quality);
+      blob = webpBlob.type === 'image/webp'
+        ? webpBlob
+        : await canvasToBlob(canvas, 'image/jpeg', quality);
     } catch {
       blob = await canvasToBlob(canvas, 'image/jpeg', quality);
     }
