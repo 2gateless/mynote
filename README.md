@@ -124,7 +124,7 @@
 
 ## ⚠️ 모바일 메모리 관리 및 에디터 안정성 필수 수칙 (향후 개선 작업 시 필독)
 
-모바일(PWA/WebView) 환경에서 대량 메모 사용 시 **RAM 폭주로 인한 GC 프리징, 키보드 입력 지연, 편집 화면 스크롤 먹통·커서 초기화, 뒤로가기 조기 종료**가 재발하지 않도록, 향후 기능 추가·리팩토링 시 아래 7가지 원칙을 **예외 없이 준수**해야 합니다.
+모바일(PWA/WebView) 환경에서 대량 메모 사용 시 **RAM 폭주로 인한 GC 프리징, 키보드 입력 지연, 편집 화면 스크롤 먹통·커서 초기화, 뒤로가기 조기 종료, 상세 이미지 지연 및 0px 선 확장 현상**이 재발하지 않도록, 향후 기능 추가·리팩토링 시 아래 8가지 원칙을 **예외 없이 준수**해야 합니다.
 
 1. **전체 본문·임베딩 벡터의 상시(Permanent) RAM 적재 절대 금지**
    - 상시 메모리(`appState.allNotesCache`)에는 경량 인덱스 메타데이터(제목·카테고리·태그·키워드·200자 `snippet`·`links`)만 유지합니다.
@@ -147,6 +147,11 @@
 7. **초기 부팅 및 `popstate` 내부의 비활성 `history.pushState` 절대 금지 (`pwa.ts`)**
    - Chromium / Android PWA는 사용자 제스처 없이(`popstate` 콜백이나 초기 로드 시) `history.pushState`를 호출한 히스토리 엔트리를 `skippable`로 마킹하여 다음 뒤로가기 시 하부메뉴를 건너뛰고 앱을 즉시 종료시킵니다.
    - 첫화면(`home`)은 항상 `step: 0`(`replaceState`) 바닥 상태를 유지하고, 모든 화면·검색 깊이 동기화는 `createNavigationHistoryController`(`pwa.ts`)를 통해서만 수행하며 `tests/pwaNavigation.test.ts` 회귀 테스트를 항상 통과해야 합니다.
+8. **홈 아이콘 0ms 표시 및 상세 메모 이미지 즉시 표시·선 확장 차단 유지 (`listDetail.ts`, `formatter.ts`, `style.css`, `sw.js`, `vite.config.js`, `index.html`, `image.ts`)**
+   - **상세 화면 오프스크린 선(先) 디코딩 & 1회 전환 유지**: `openNoteById`는 로컬 캐시(LRU / IndexedDB) 확인 전에 스피너나 빈 상세 화면으로 먼저 전환하지 않으며(서버 조회 220ms 이상 지연 시에만 지연 스피너 표시), `openDetail`은 `tmpRoot`에서 DOM을 구성한 뒤 상단 이미지(최대 2장)의 `waitForInitialDetailImages(tmpRoot, 2, 380)` 디코딩 완료 후 제목·본문·이미지를 한 프레임에 동시 마운트·전환합니다. 목록 진입 유휴 시점에 `warmupMarkdownModules()`로 마크다운 파서를 사전 로드하고, 상세 화면 상단 첫 3장 이미지는 `loading="eager" decoding="sync"`를 유지합니다.
+   - **0px 테두리 선 확장 원천 차단**: 380ms 디코딩 제한 시간을 초과한 저속 네트워크 이미지는 `.detail-img-frame.img-loading`으로 0px `<img>` 테두리·그림자와 `🔍 확대` 버튼을 숨기고 부드러운 플레이스홀더를 표시한 뒤 디코딩 완료 시 1회 전환(`.img-revealed`)합니다. 이미 디코딩이 완료된 이미지에는 불필요한 진입 애니메이션을 걸지 않습니다.
+   - **불변 메모 이미지 SW Cache-First & 로그아웃 정리 유지**: `public/sw.js`는 `req.destination === 'image'`인 Firebase Storage 메모 이미지(`notes%2F`, `alt=media`)만 `mynote-images-v1`에 Cache-First로 캐싱(비-이미지 `fetch`/Storage SDK는 통과)하고, `main.ts:clearAuthCache()`에서 로그아웃 시 `caches.delete('mynote-images-v1')`로 즉시 파기합니다. 불필요하게 `CACHE_NAME`/`ASSETS_CACHE_NAME` 버전을 올려 기존 캐시를 날리지 않으며, `sw.js` 수정 시 반드시 `node --check public/sw.js`로 구문 오류를 검증합니다.
+   - **홈 아이콘 인라인·사전 연결·WebP 우선 업로드 유지**: `src/notes.jpg`(132×132)는 `vite.config.js`의 `assetsInlineLimit`으로 `dist/index.html`에 인라인을 유지하고, `index.html` `<head>`의 `firebasestorage.googleapis.com` `preconnect`와 `src/utils/image.ts`의 JPEG/PNG → WebP 우선 업로드(실패 시 JPEG 폴백)를 유지합니다.
 
 ---
 
