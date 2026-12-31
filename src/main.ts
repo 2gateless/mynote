@@ -581,6 +581,10 @@ function clearAuthCache() {
   activeHomeQuickMode = null;
   syncHomeQuickPanelUI();
   clearNotesLocalDb().catch(() => {});
+  // 로그아웃 시 서비스 워커에 캐시된 메모 이미지도 즉시 파기하여 개인정보 잔류 방지
+  if (typeof caches !== 'undefined') {
+    caches.delete('mynote-images-v1').catch(() => {});
+  }
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.clearAiLocalCache(true)).catch(() => {});
   } else if (typeof indexedDB !== 'undefined') {

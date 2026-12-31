@@ -21,6 +21,7 @@ import {
   fmtDate,
   toMillis,
   parseMarkdownBody,
+  warmupMarkdownModules,
   toggleMarkdownTaskAtIndex,
   extractWikiLinkContextSnippet,
   linkFirstUnlinkedMention,
@@ -221,6 +222,82 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
    * 상세 화면의 일반 이미지(.video-drive-card 제외)에 명시적 [🔍 확대] 버튼을 부착하여
    * 모바일 스크롤 중 이미지에 살짝 닿아도 확대되지 않고 의도적으로 선택했을 때만 열리도록 합니다.
    */
+  /**
+   * 상세 화면을 화면에 그리기 전 상단 이미지(최대 2장)를 오프스크린에서 먼저 디코딩합니다.
+   * - 캐시 히트(~5~20ms)나 빠른 네트워크에서는 텍스트와 이미지가 첫 프레임에 동시에 나타나
+   *   0px 테두리 선이 갑자기 커지는 현상을 원천 차단합니다.
+   */
+  function waitForInitialDetailImages(container: HTMLElement, maxCount = 2, timeoutMs = 380): Promise<void> {
+    const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
+      .filter(img => !img.closest('.video-drive-card') && Boolean(img.getAttribute('src')))
+      .slice(0, maxCount);
+    if (imgs.length === 0) return Promise.resolve();
+
+    const pending = imgs.filter(img => !(img.complete && img.naturalWidth > 0));
+    if (pending.length === 0) return Promise.resolve();
+
+    const waitOne = (img: HTMLImageElement) => {
+      img.loading = 'eager';
+      img.decoding = 'sync';
+      if (typeof img.decode === 'function') {
+        return img.decode().catch(() => {});
+      }
+      return new Promise<void>(resolve => {
+        if (img.complete) {
+          resolve();
+          return;
+        }
+        img.addEventListener('load', () => resolve(), { once: true });
+        img.addEventListener('error', () => resolve(), { once: true });
+      });
+    };
+
+    return new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      Promise.all(pending.map(waitOne)).then(finish, finish);
+    });
+  }
+
+  /**
+   * 제한 시간 내에 아직 로딩 중인 이미지는 0px 테두리 선이 확장되는 대신
+   * 깔끔한 플레이스홀더로 표시하고, 디코딩이 완료되는 즉시 부드럽게 전환합니다.
+   */
+  function applyPendingImagePlaceholders(container: HTMLElement) {
+    const frames = Array.from(container.querySelectorAll<HTMLElement>('.detail-img-frame'));
+    for (const frame of frames) {
+      const img = frame.querySelector('img') as HTMLImageElement | null;
+      if (!img) continue;
+      if (img.complete) continue;
+      frame.classList.add('img-loading');
+      let revealed = false;
+      const reveal = (animate: boolean) => {
+        if (revealed) return;
+        revealed = true;
+        frame.classList.remove('img-loading');
+        if (animate) frame.classList.add('img-revealed');
+      };
+      img.addEventListener(
+        'load',
+        () => {
+          if (typeof img.decode === 'function') {
+            img.decode().catch(() => {}).finally(() => reveal(true));
+          } else {
+            reveal(true);
+          }
+        },
+        { once: true }
+      );
+      img.addEventListener('error', () => reveal(false), { once: true });
+    }
+  }
+
   function decorateDetailImages(container: HTMLElement) {
     const imgs = Array.from(container.querySelectorAll<HTMLImageElement>('img'))
       .filter(img => !img.closest('.video-drive-card') && !img.closest('.detail-img-frame') && !img.closest('a'));
@@ -538,6 +615,13 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     syncSortButtonUI();
     showAppScreen('list');
     loadList(catId);
+    // 첫 메모 열람 지연을 줄이기 위해 목록 진입 유휴 시점에 마크다운 파서 모듈 사전 로드
+    if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+      (window as Window & { requestIdleCallback: (cb: () => void, opts?: { timeout?: number }) => number })
+        .requestIdleCallback(() => warmupMarkdownModules(), { timeout: 1500 });
+    } else {
+      setTimeout(() => warmupMarkdownModules(), 120);
+    }
   }
   appState.openList = openList;
 
@@ -560,7 +644,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     }
     detailFrom = from || 'list';
     const detailHeaderTitle = $('detail-header-title');
-    if (detailHeaderTitle) detailHeaderTitle.textContent = note.title || '제목 없음';
 
     const backBtn = $('detail-back');
     if (backBtn) {
@@ -620,7 +703,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       : canGenerateSummary
         ? `<div id="detail-summary-slot" style="margin:0 0 10px;"><button type="button" id="btn-generate-note-summary" style="font-size:12px;font-weight:700;padding:5px 11px;border-radius:9px;border:1px solid #C7D2FE;background:#EEF2FF;color:#4338CA;cursor:pointer;display:inline-flex;align-items:center;gap:4px;"><span>✨</span><span>AI 요약 만들기</span></button></div>`
         : '<div id="detail-summary-slot"></div>';
-    content.innerHTML = `
+    const tmpRoot = document.createElement('div');
+    tmpRoot.innerHTML = `
       ${chatbotBannerHtml}
       <div class="detail-meta">
         ${catBadgesHtml}
@@ -633,10 +717,16 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       ${imgHtml}
       <div id="detail-backlinks-slot"></div>
       ${relatedSlotHtml}`;
-    decorateDetailImages(content);
-    if (currentScreen() !== 'detail') {
-      showAppScreen('detail');
-    }
+    decorateDetailImages(tmpRoot);
+
+    // 상단 이미지(최대 2장)를 오프스크린에서 먼저 디코딩(최대 380ms)한 뒤 한 프레임에 화면 전환·마운트
+    await waitForInitialDetailImages(tmpRoot, 2, 380);
+    if (token !== detailRenderToken) return;
+
+    applyPendingImagePlaceholders(tmpRoot);
+    if (detailHeaderTitle) detailHeaderTitle.textContent = note.title || '제목 없음';
+    content.replaceChildren(...Array.from(tmpRoot.childNodes));
+    showAppScreen('detail');
 
     // ⑤ 역방향 링크(Backlinks): scheduler.yield로 메인 스레드를 양보하며 비동기 스캔 (Long Task 방지)
     renderBacklinksForCurrentNote(note, token);
@@ -968,8 +1058,17 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       fastRenderedCats = getNoteCategories(n).join(',');
     };
 
-    // Chromium/Android PWA에서 비동기 getSingleNote/parseMarkdownBody 이후 pushState가 스킵되지 않도록
-    // 사용자 클릭 제스처가 살아 있는 동기 틱에서 즉시 상세 화면으로 전환 (LRU 히트·히스토리 누적 포함)
+    // 로컬 캐시(LRU / IndexedDB) 히트 시 스피너 화면을 먼저 띄우지 않고
+    // 본문 파싱·상단 이미지 디코딩 완료 후 1회 전환하여 선 확장/번쩍임 제거
+    // (로컬 캐시가 없어 서버 조회가 220ms 이상 지연될 때만 로딩 화면 표시 — 5초 userActivation 범위 내)
+    let deferredLoadingTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelDeferredLoading = () => {
+      if (deferredLoadingTimer) {
+        clearTimeout(deferredLoadingTimer);
+        deferredLoadingTimer = null;
+      }
+    };
+
     if (cachedDetail && !cachedDetail.locked) {
       if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
         detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
@@ -977,39 +1076,37 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       }
       detailFrom = from || 'list';
       syncActiveCategoryForNote(cachedDetail);
-      // 이전 메모 잔상이 잠깐 보이지 않도록 제목을 즉시 갱신하고 다른 메모 DOM은 비운 뒤 전환
-      const detailHeaderTitle = $('detail-header-title');
-      if (detailHeaderTitle) detailHeaderTitle.textContent = cachedDetail.title || '제목 없음';
-      if (prevNoteId !== noteId) {
-        const content = $('detail-content');
-        if (content) content.innerHTML = '';
-      }
-      if (currentScreen() !== 'detail') {
-        showAppScreen('detail');
-      }
       recordFastRenderedMeta(cachedDetail);
       await openDetail(cachedDetail, from, reqToken, false);
       if (reqToken !== detailRenderToken) return;
     } else {
       if (currentScreen() !== 'detail') {
-        detailFrom = from || 'list';
-        appState.currentNote = null;
-        isCurrentNotePartial = true;
-        setDetailActionButtonsDisabled(true);
-        const detailHeaderTitle = $('detail-header-title');
-        if (detailHeaderTitle) detailHeaderTitle.textContent = cachedItem?.title || '불러오는 중...';
-        const content = $('detail-content');
-        if (content) {
-          content.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:48px 16px;color:var(--text-light);font-size:14px"><div class="spinner" style="width:18px;height:18px;border-width:2px;margin:0"></div><span>메모를 불러오는 중...</span></div>`;
-        }
-        showAppScreen('detail');
+        deferredLoadingTimer = setTimeout(() => {
+          deferredLoadingTimer = null;
+          if (reqToken !== detailRenderToken || fastRendered || currentScreen() === 'detail') return;
+          detailFrom = from || 'list';
+          appState.currentNote = null;
+          isCurrentNotePartial = true;
+          setDetailActionButtonsDisabled(true);
+          const detailHeaderTitle = $('detail-header-title');
+          if (detailHeaderTitle) detailHeaderTitle.textContent = cachedItem?.title || '불러오는 중...';
+          const content = $('detail-content');
+          if (content) {
+            content.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:48px 16px;color:var(--text-light);font-size:14px"><div class="spinner" style="width:18px;height:18px;border-width:2px;margin:0"></div><span>메모를 불러오는 중...</span></div>`;
+          }
+          showAppScreen('detail');
+        }, 220);
       }
 
       if (reqToken === detailRenderToken) {
         // 1-b) 메모리 LRU 미스 시 Firestore IndexedDB 영속 캐시에서 전체 본문(이미지·링크 포함)을 ~5ms 만에 먼저 로드
         const idbNote = await getSingleNoteFromCache(noteId);
-        if (reqToken !== detailRenderToken) return;
+        if (reqToken !== detailRenderToken) {
+          cancelDeferredLoading();
+          return;
+        }
         if (idbNote && !idbNote.locked) {
+          cancelDeferredLoading();
           rememberDetailCache(idbNote);
           if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
             detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
@@ -1027,6 +1124,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
             snip.length === 0 ||
             /!\[|\[\[|\]\(|https?:\/\//i.test(snip);
           if (!hasTruncatedOrRichSyntax) {
+            cancelDeferredLoading();
             const optimisticNote: Note = {
               id: cachedItem.id,
               uid: appState.currentUser?.uid || '',
@@ -1060,6 +1158,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
     try {
       const note = await getSingleNote(noteId);
+      cancelDeferredLoading();
       if (reqToken !== detailRenderToken) return;
       if (!note) {
         noteDetailCache.delete(noteId);
@@ -1121,6 +1220,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         }
       }
     } finally {
+      cancelDeferredLoading();
       if (inFlightNoteId === noteId) {
         inFlightNoteId = null;
       }

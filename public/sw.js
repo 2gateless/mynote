@@ -1,10 +1,15 @@
-// MyNote 오프라인 앱 셸 캐싱용 서비스 워커
+// MyNote 오프라인 앱 셸 및 메모 이미지 캐싱용 서비스 워커
 // - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
+// - Firebase Storage 메모 이미지(불변 URL): Cache-First + 상한 정리 (재열람 시 ~5ms 즉시 표시)
 // - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
 const CACHE_NAME = 'mynote-shell-v10';
 const ASSETS_CACHE_NAME = 'mynote-assets-v10';
+const NOTE_IMAGES_CACHE_NAME = 'mynote-images-v1';
 const MAX_CACHE_ENTRIES = 120;
 const MAX_SHELL_ENTRIES = 20;
+const MAX_IMAGE_CACHE_ENTRIES = 80;
+const MAX_OPAQUE_IMAGE_CACHE_ENTRIES = 40;
+let storageCorsSupported = true;
 
 async function trimCache(cacheName, maxItems) {
   try {
@@ -26,11 +31,6 @@ function fetchWithTimeout(req, options, timeoutMs) {
   return fetch(req, { ...options, signal: ctrl.signal }).finally(() => clearTimeout(timer));
 }
 
-self.addEventListener('install', () => {
-  // 깨진 구버전 워커(v9)에서 앱 JS가 로드되지 않아도 즉시 새 워커(v10)로 자동 교체되도록 skipWaiting 실행
-  self.skipWaiting();
-});
-
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
@@ -42,7 +42,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== CACHE_NAME && k !== ASSETS_CACHE_NAME)
+          .filter((k) => k !== CACHE_NAME && k !== ASSETS_CACHE_NAME && k !== NOTE_IMAGES_CACHE_NAME)
           .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
@@ -54,6 +54,63 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);
+
+  // Firebase Storage 불변 메모 이미지(<img> 태그 요청 한정): Cache-First로 재열람 시 ~5ms 즉시 표시
+  // (비-이미지 fetch/Storage SDK 호출은 가로채지 않아 CORS/클립보드 복사와 충돌 없음)
+  const isNoteStorageImage =
+    req.destination === 'image' &&
+    url.origin === 'https://firebasestorage.googleapis.com' &&
+    url.pathname.includes('/o/notes%2F') &&
+    url.searchParams.get('alt') === 'media';
+
+  if (isNoteStorageImage) {
+    event.respondWith(
+      (async () => {
+        try {
+          const cache = await caches.open(NOTE_IMAGES_CACHE_NAME);
+          const cached = await cache.match(req.url);
+          if (cached) return cached;
+
+          if (storageCorsSupported) {
+            try {
+              const corsRes = await fetch(req.url, { mode: 'cors', credentials: 'omit' });
+              if (corsRes && corsRes.status === 200) {
+                const clone = corsRes.clone();
+                event.waitUntil(
+                  cache.put(req.url, clone)
+                    .then(() => trimCache(NOTE_IMAGES_CACHE_NAME, MAX_IMAGE_CACHE_ENTRIES))
+                    .catch(() => {})
+                );
+                return corsRes;
+              }
+            } catch {
+              // 아래 기본 no-cors 폴백으로 진행
+            }
+          }
+
+          const res = await fetch(req);
+          if (res && (res.status === 200 || res.type === 'opaque')) {
+            if (res.type === 'opaque') {
+              // 버킷 CORS 미설정 시 이후 이미지에서 불필요한 CORS 실패 RTT 생략
+              storageCorsSupported = false;
+            }
+            const clone = res.clone();
+            const cap = res.type === 'opaque' ? MAX_OPAQUE_IMAGE_CACHE_ENTRIES : MAX_IMAGE_CACHE_ENTRIES;
+            event.waitUntil(
+              cache.put(req.url, clone)
+                .then(() => trimCache(NOTE_IMAGES_CACHE_NAME, cap))
+                .catch(() => {})
+            );
+          }
+          return res;
+        } catch {
+          return fetch(req);
+        }
+      })()
+    );
+    return;
+  }
+
   // 동일 출처의 앱 셸/정적 에셋만 캐싱 (Firebase, Gemini API 등 외부 요청은 통과)
   if (url.origin !== self.location.origin) return;
 

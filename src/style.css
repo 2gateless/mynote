@@ -655,8 +655,43 @@
     100% { transform: scale(1); background: rgba(15, 23, 36, 0.72); }
   }
 
+  .detail-img-frame.img-loading {
+    display: block;
+    width: min(100%, 420px);
+    min-height: 200px;
+    border-radius: 12px;
+    background: linear-gradient(
+      110deg,
+      rgba(189, 224, 240, 0.14) 25%,
+      rgba(189, 224, 240, 0.28) 50%,
+      rgba(189, 224, 240, 0.14) 75%
+    );
+    background-size: 200% 100%;
+    animation: detailImgShimmer 1.2s ease-in-out infinite;
+  }
+  .detail-img-frame.img-loading > img {
+    position: absolute;
+    inset: 0;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    border: none;
+    box-shadow: none;
+    pointer-events: none;
+  }
+  .detail-img-frame.img-loading > .detail-img-zoom-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .detail-img-frame.img-revealed > img {
+    animation: detailImgFadeIn 0.16s ease-out;
+  }
+  @keyframes detailImgShimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
+  }
   @keyframes detailImgFadeIn {
-    from { opacity: 0.55; }
+    from { opacity: 0; }
     to { opacity: 1; }
   }
   /* 마크다운 삽입 이미지 및 첨부 이미지 공통 스타일 (중앙 정렬 및 화면 최적화) */
@@ -670,17 +705,16 @@
     box-sizing: border-box;
     border-radius: 12px;
     border: 1.5px solid var(--sky-mid);
-    background: rgba(189, 224, 240, 0.14);
+    background: rgba(189, 224, 240, 0.12);
     margin: 14px auto;
     display: block;
     cursor: zoom-in;
     box-shadow: 0 4px 18px rgba(90, 144, 176, 0.16);
-    animation: detailImgFadeIn 0.18s ease-out;
     transition: transform 0.18s ease, box-shadow 0.18s ease;
   }
   @media (prefers-reduced-motion: reduce) {
-    .detail-body img,
-    .detail-img {
+    .detail-img-frame.img-loading,
+    .detail-img-frame.img-revealed > img {
       animation: none;
     }
   }

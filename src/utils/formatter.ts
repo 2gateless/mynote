@@ -46,6 +46,11 @@ async function loadMarkdownModules() {
   purifyModule = p.default || (p as unknown as typeof import('dompurify').default);
 }
 
+/** 최초 메모 열람 지연을 줄이기 위해 유휴 시간에 마크다운 파서 모듈을 사전 로드합니다. */
+export function warmupMarkdownModules(): void {
+  loadMarkdownModules().catch(() => {});
+}
+
 // KaTeX 모듈 지연 로드
 let katexModule: any = null;
 async function loadKatex() {
@@ -336,10 +341,10 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   // 마크다운 본문 내 외부 링크(<a>) 클릭 시 PWA 단독 창이 이탈하지 않도록 새 탭 열기 속성 보장
   parsedBody = parsedBody.replace(/<a\s+(?![^>]*\btarget=)([^>]*\bhref=["']https?:\/\/[^>]*)>/gi, '<a target="_blank" rel="noopener noreferrer" $1>');
 
-  // 마크다운 본문 이미지 로딩 속성 보장 (상세 화면 첫 2장은 즉시 표시해 지연 디코딩 깜빡임 방지)
+  // 마크다운 본문 이미지 로딩 속성 보장 (상세 화면 첫 3장은 즉시 로드·동기 디코딩)
   let detailImgSeq = 0;
   parsedBody = parsedBody.replace(/<img\s+(?![^>]*\bloading=)/gi, () => {
-    const eager = Boolean(options?.interactiveTasks && detailImgSeq < 2);
+    const eager = Boolean(options?.interactiveTasks && detailImgSeq < 3);
     detailImgSeq++;
     return eager ? '<img loading="eager" decoding="sync" ' : '<img loading="lazy" decoding="async" ';
   });
