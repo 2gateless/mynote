@@ -21,7 +21,6 @@ import {
   fmtDate,
   toMillis,
   parseMarkdownBody,
-  normalizeWikiLinkKey,
   toggleMarkdownTaskAtIndex,
   extractWikiLinkContextSnippet,
   linkFirstUnlinkedMention,
@@ -44,7 +43,7 @@ import { requestVerifiedPin } from './pinModal';
 import { verifyLockPinForNote } from './pinModal';
 import { currentScreen, showAppScreen, syncNavigationHistory } from '../pwa';
 import { Note, NoteIndexItem } from '../types';
-import { $, tagChipHtml, handleTagLink, openDialog, closeDialog, yieldToMain } from './dom';
+import { $, tagChipHtml, handleTagLink, openDialog, closeDialog, yieldToMain, copyTextToClipboard } from './dom';
 
 export interface ListDetailDeps {
   getAi: () => Promise<typeof import('../services/ai')>;
@@ -54,7 +53,7 @@ export interface ListDetailDeps {
   getLastCounts: () => Record<string, number>;
   openEditModal: (note: Note) => void;
   openAddModal?: (preferredCatId?: string | null, prefillTitle?: string) => void;
-  reopenChatbotModal?: () => void;
+  reopenChatbotModal?: () => void | Promise<void>;
   openSearchFromList: () => void;
   closeSearchWrapIfOpen?: () => void;
   restoreSearchScreenIfHasContent: () => boolean;
@@ -90,6 +89,7 @@ export interface ListDetailApi {
   getSavedSearchScrollY: () => number;
   hasActiveListSubscription: () => boolean;
   releaseDetailMemoryCache: () => void;
+  evictDetailCache: (noteId: string) => void;
   closePdfViewerModal: () => void;
   protectLockedDetailOnBackground: () => void;
   flushPendingDeleteImmediate: () => Promise<void>;
@@ -116,7 +116,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     savedListSort === 'title' ? 'title' : savedListSort === 'updated' ? 'updated' : 'date';
 
   const LIST_RENDER_CHUNK = 80;
-  let renderedListEntries: Array<{ note: NoteIndexItem; tags: string[]; blCount: number }> = [];
+  let renderedListEntries: Array<{ note: NoteIndexItem; tags: string[] }> = [];
   let renderedListShownCount = 0;
 
   let listUnsubscribe: (() => void) | null = null;
@@ -361,14 +361,19 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const allForBacklinks = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
     const hasAllForBacklinks = allForBacklinks.length > 0;
     const ordered = [...pinned, ...unpinned];
-    // 태그·백링크 개수를 1회만 계산하여 시그니처 비교와 HTML 렌더링에 재사용 (2중 계산 제거)
     const entries = ordered.map(note => ({
       note,
       tags: getNoteTags(note),
-      blCount: hasAllForBacklinks ? getBacklinkCountForNote(note, allForBacklinks) : 0,
     }));
 
-    const sig = `${appState.currentCat || ''}::${appState.currentTag || ''}::${listSortMode}::${entries
+    const initialCount = Math.min(entries.length, Math.max(LIST_RENDER_CHUNK, renderedListShownCount || LIST_RENDER_CHUNK));
+    // 백링크 집계는 화면에 실제로 그릴 상위 슬라이스에만 계산해 대규모 폴더 스크롤·렌더 비용 절감
+    const visibleWithBl = entries.slice(0, initialCount).map(entry => ({
+      ...entry,
+      blCount: hasAllForBacklinks ? getBacklinkCountForNote(entry.note, allForBacklinks) : 0,
+    }));
+
+    const sig = `${appState.currentCat || ''}::${appState.currentTag || ''}::${listSortMode}::${entries.length}::${visibleWithBl
       .map(({ note: n, tags, blCount }) => `${n.id}|${n.title || ''}|${n.pinned ? 1 : 0}|${n.locked ? 1 : 0}|${tags.join(',')}|${toMillis(n.createdAt)}|${toMillis(n.updatedAt)}|${blCount}`)
       .join(';;')}`;
     if (!force && sig === lastRenderedListSignature && content.querySelector('.note-list-item')) {
@@ -376,24 +381,29 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     }
     lastRenderedListSignature = sig;
     renderedListEntries = entries;
-
-    const initialCount = Math.min(entries.length, Math.max(LIST_RENDER_CHUNK, renderedListShownCount || LIST_RENDER_CHUNK));
     renderedListShownCount = initialCount;
     const remaining = entries.length - initialCount;
     const moreBtnHtml = remaining > 0
       ? `<button type="button" id="btn-list-more" style="width:100%;margin:8px 0 12px;padding:11px;border-radius:10px;border:1.5px solid var(--border-color);background:var(--white);color:var(--text);font-size:13px;font-weight:600;cursor:pointer">더 보기 (남은 ${remaining}건)</button>`
       : '';
 
-    content.innerHTML = entries.slice(0, initialCount).map(renderListItemHtml).join('') + moreBtnHtml;
+    content.innerHTML = visibleWithBl.map(renderListItemHtml).join('') + moreBtnHtml;
   }
 
   function appendMoreListItems() {
     const content = $('list-content');
     if (!content || renderedListShownCount >= renderedListEntries.length) return;
+    const allForBacklinks = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
+    const hasAllForBacklinks = allForBacklinks.length > 0;
     const nextEnd = Math.min(renderedListEntries.length, renderedListShownCount + LIST_RENDER_CHUNK);
     const sliceHtml = renderedListEntries
       .slice(renderedListShownCount, nextEnd)
-      .map(renderListItemHtml)
+      .map(entry =>
+        renderListItemHtml({
+          ...entry,
+          blCount: hasAllForBacklinks ? getBacklinkCountForNote(entry.note, allForBacklinks) : 0,
+        })
+      )
       .join('');
     renderedListShownCount = nextEnd;
     const moreBtn = content.querySelector('#btn-list-more') as HTMLButtonElement | null;
@@ -828,8 +838,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
               ${outboundLinks.map(out => {
                 if (out.resolvedNote) {
                   const rn = out.resolvedNote;
-                  const cat = CATEGORIES[rn.category];
-                  const icon = cat ? cat.icon : '📝';
                   return `<button type="button" class="note-link" data-note-id="${escHtml(rn.id)}" title="메모로 이동: ${escHtml(rn.title)}"><span class="note-link-icon" aria-hidden="true">📝</span>${escHtml(rn.title || out.label)}</button>`;
                 }
                 return `<button type="button" class="note-link broken" data-broken-title="${escHtml(out.label)}" title="아직 작성되지 않은 메모 — 탭하여 '${escHtml(out.label)}' 새 메모 작성"><span class="note-link-icon" aria-hidden="true">➕</span>${escHtml(out.label)}</button>`;
@@ -843,7 +851,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         activeUnlinkedState = null;
       }
       const hasActiveUnlinkedForNote = Boolean(
-        activeUnlinkedState && activeUnlinkedState.noteId === note.id && activeUnlinkedState.mentions.length > 0
+        activeUnlinkedState && activeUnlinkedState.noteId === note.id
       );
       const unlinkedTriggerHtml = hasActiveUnlinkedForNote
         ? `<div class="unlinked-mentions-wrap" id="detail-unlinked-slot"></div>`
@@ -888,6 +896,17 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     })();
   }
 
+  function syncActiveCategoryForNote(note: Pick<Note, 'category' | 'categories'>) {
+    const noteCats = getNoteCategories(note);
+    if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
+      appState.currentCat = noteCats[0] || note.category;
+    }
+    const listTitle = $('list-title');
+    if (listTitle && appState.currentCat) {
+      listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
+    }
+  }
+
   async function openNoteById(
     noteId: string,
     from: string,
@@ -921,116 +940,105 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     let fastRenderedBody = '';
     let fastRenderedTitle = '';
     let fastRenderedImagesCount = 0;
+    let fastRenderedPinned = false;
+    let fastRenderedSummary = '';
+    let fastRenderedTags = '';
+    let fastRenderedCats = '';
 
     const cachedDetail = noteDetailCache.get(noteId);
     const cachedItem =
       listNotesCache.find(n => n.id === noteId) ||
       (appState.allNotesCache || []).find(n => n.id === noteId);
 
-    // Chromium/Android PWA에서 비동기 getSingleNote/parseMarkdownBody 이후 pushState가 스킵되지 않도록
-    // 사용자 클릭 제스처가 살아 있는 동기 틱에서 즉시 상세 화면으로 전환
-    if (currentScreen() !== 'detail' && !(cachedDetail && !cachedDetail.locked)) {
-      detailFrom = from || 'list';
-      const detailHeaderTitle = $('detail-header-title');
-      if (detailHeaderTitle) detailHeaderTitle.textContent = cachedItem?.title || '불러오는 중...';
-      const content = $('detail-content');
-      if (content) {
-        content.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:48px 16px;color:var(--text-light);font-size:14px"><div class="spinner" style="width:18px;height:18px;border-width:2px;margin:0"></div><span>메모를 불러오는 중...</span></div>`;
-      }
-      showAppScreen('detail');
-    }
+    const recordFastRenderedMeta = (n: Note) => {
+      fastRendered = true;
+      fastRenderedIsPartial = false;
+      fastRenderedBody = n.body || '';
+      fastRenderedTitle = n.title || '';
+      fastRenderedImagesCount = n.images?.length || 0;
+      fastRenderedPinned = !!n.pinned;
+      fastRenderedSummary = n.summary || '';
+      fastRenderedTags = getNoteTags(n).join(',');
+      fastRenderedCats = getNoteCategories(n).join(',');
+    };
 
+    // Chromium/Android PWA에서 비동기 getSingleNote/parseMarkdownBody 이후 pushState가 스킵되지 않도록
+    // 사용자 클릭 제스처가 살아 있는 동기 틱에서 즉시 상세 화면으로 전환 (LRU 히트·히스토리 누적 포함)
     if (cachedDetail && !cachedDetail.locked) {
       if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
         detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
         pushCurrentToHistory = false;
       }
-      const noteCats = getNoteCategories(cachedDetail);
-      if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
-        appState.currentCat = noteCats[0] || cachedDetail.category;
-      }
-      const listTitle = $('list-title');
-      if (listTitle && appState.currentCat) {
-        listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
-      }
-      fastRendered = true;
-      fastRenderedIsPartial = false;
-      fastRenderedBody = cachedDetail.body || '';
-      fastRenderedTitle = cachedDetail.title || '';
-      fastRenderedImagesCount = cachedDetail.images?.length || 0;
+      detailFrom = from || 'list';
+      syncActiveCategoryForNote(cachedDetail);
+      showAppScreen('detail');
+      recordFastRenderedMeta(cachedDetail);
       await openDetail(cachedDetail, from, reqToken, false);
       if (reqToken !== detailRenderToken) return;
-    } else if (reqToken === detailRenderToken) {
-      // 1-b) 메모리 LRU 미스 시 Firestore IndexedDB 영속 캐시에서 전체 본문(이미지·링크 포함)을 ~5ms 만에 먼저 로드
-      // (200자 잘린 snippet을 미리 렌더링하면 이미지 마크다운/링크 원문이 깨져 번쩍이는 문제 방지)
-      const idbNote = await getSingleNoteFromCache(noteId);
-      if (reqToken !== detailRenderToken) return;
-      if (idbNote && !idbNote.locked) {
-        rememberDetailCache(idbNote);
-        if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
-          detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
-          pushCurrentToHistory = false;
+    } else {
+      if (currentScreen() !== 'detail') {
+        detailFrom = from || 'list';
+        appState.currentNote = null;
+        isCurrentNotePartial = true;
+        setDetailActionButtonsDisabled(true);
+        const detailHeaderTitle = $('detail-header-title');
+        if (detailHeaderTitle) detailHeaderTitle.textContent = cachedItem?.title || '불러오는 중...';
+        const content = $('detail-content');
+        if (content) {
+          content.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;gap:8px;padding:48px 16px;color:var(--text-light);font-size:14px"><div class="spinner" style="width:18px;height:18px;border-width:2px;margin:0"></div><span>메모를 불러오는 중...</span></div>`;
         }
-        const noteCats = getNoteCategories(idbNote);
-        if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
-          appState.currentCat = noteCats[0] || idbNote.category;
-        }
-        const listTitle = $('list-title');
-        if (listTitle && appState.currentCat) {
-          listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
-        }
-        fastRendered = true;
-        fastRenderedIsPartial = false;
-        fastRenderedBody = idbNote.body || '';
-        fastRenderedTitle = idbNote.title || '';
-        fastRenderedImagesCount = idbNote.images?.length || 0;
-        await openDetail(idbNote, from, reqToken, false);
+        showAppScreen('detail');
+      }
+
+      if (reqToken === detailRenderToken) {
+        // 1-b) 메모리 LRU 미스 시 Firestore IndexedDB 영속 캐시에서 전체 본문(이미지·링크 포함)을 ~5ms 만에 먼저 로드
+        const idbNote = await getSingleNoteFromCache(noteId);
         if (reqToken !== detailRenderToken) return;
-      } else if (cachedItem && !cachedItem.locked) {
-        // 2) IndexedDB 캐시도 없는 최초 열람: 200자 미만 완전한 짧은 텍스트 메모만 즉시 표시
-        // (200자에서 잘린 긴 메모나 이미지/링크 마크다운이 포함된 경우 깨진 원문 노출 대신 로딩 유지 후 1회 완성 렌더링)
-        const snip = cachedItem.snippet || '';
-        const hasTruncatedOrRichSyntax =
-          snip.length >= 200 ||
-          snip.length === 0 ||
-          /!\[|\[\[|\]\(|https?:\/\//i.test(snip);
-        if (!hasTruncatedOrRichSyntax) {
-          const optimisticNote: Note = {
-            id: cachedItem.id,
-            uid: appState.currentUser?.uid || '',
-            title: cachedItem.title || '',
-            category: cachedItem.category || '',
-            categories: getNoteCategories(cachedItem),
-            tag: cachedItem.tag || '',
-            tags: getNoteTags(cachedItem),
-            body: snip,
-            keywords: cachedItem.keywords || '',
-            locked: false,
-            pinned: !!cachedItem.pinned,
-            pinnedAt: cachedItem.pinnedAt || undefined,
-            createdAt: cachedItem.createdAt || undefined,
-            updatedAt: cachedItem.updatedAt || undefined,
-            embeddingUpdatedAt: cachedItem.embeddingUpdatedAt instanceof Timestamp ? cachedItem.embeddingUpdatedAt : undefined,
-            embeddingModel: cachedItem.embeddingModel || undefined,
-          };
+        if (idbNote && !idbNote.locked) {
+          rememberDetailCache(idbNote);
           if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
             detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
             pushCurrentToHistory = false;
           }
-          const noteCats = getNoteCategories(optimisticNote);
-          if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
-            appState.currentCat = noteCats[0] || optimisticNote.category;
+          syncActiveCategoryForNote(idbNote);
+          recordFastRenderedMeta(idbNote);
+          await openDetail(idbNote, from, reqToken, false);
+          if (reqToken !== detailRenderToken) return;
+        } else if (!idbNote && cachedItem && !cachedItem.locked) {
+          // 2) IndexedDB 캐시도 없는 최초 열람: 200자 미만 완전한 짧은 텍스트 메모만 즉시 표시
+          const snip = cachedItem.snippet || '';
+          const hasTruncatedOrRichSyntax =
+            snip.length >= 200 ||
+            snip.length === 0 ||
+            /!\[|\[\[|\]\(|https?:\/\//i.test(snip);
+          if (!hasTruncatedOrRichSyntax) {
+            const optimisticNote: Note = {
+              id: cachedItem.id,
+              uid: appState.currentUser?.uid || '',
+              title: cachedItem.title || '',
+              category: cachedItem.category || '',
+              categories: getNoteCategories(cachedItem),
+              tag: cachedItem.tag || '',
+              tags: getNoteTags(cachedItem),
+              body: snip,
+              keywords: cachedItem.keywords || '',
+              summary: cachedItem.summary || '',
+              locked: false,
+              pinned: !!cachedItem.pinned,
+              pinnedAt: cachedItem.pinnedAt || undefined,
+              createdAt: cachedItem.createdAt || undefined,
+              updatedAt: cachedItem.updatedAt || undefined,
+              embeddingUpdatedAt: cachedItem.embeddingUpdatedAt instanceof Timestamp ? cachedItem.embeddingUpdatedAt : undefined,
+              embeddingModel: cachedItem.embeddingModel || undefined,
+            };
+            if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
+              detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
+              pushCurrentToHistory = false;
+            }
+            syncActiveCategoryForNote(optimisticNote);
+            recordFastRenderedMeta(optimisticNote);
+            await openDetail(optimisticNote, from, reqToken, false);
           }
-          const listTitle = $('list-title');
-          if (listTitle && appState.currentCat) {
-            listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
-          }
-          fastRendered = true;
-          fastRenderedIsPartial = false;
-          fastRenderedBody = snip;
-          fastRenderedTitle = optimisticNote.title;
-          fastRenderedImagesCount = 0;
-          await openDetail(optimisticNote, from, reqToken, false);
         }
       }
     }
@@ -1041,7 +1049,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (!note) {
         noteDetailCache.delete(noteId);
         showToast('해당 메모를 찾을 수 없어요');
-        if (fastRendered) goBackFromDetail();
+        if (fastRendered || currentScreen() === 'detail') goBackFromDetail();
         return;
       }
       if (note.locked && !verified) {
@@ -1068,22 +1076,19 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (pushCurrentToHistory && prevNoteId && prevNoteId !== noteId) {
         detailHistoryStack.push({ noteId: prevNoteId, from: prevFrom });
       }
-      const noteCats = getNoteCategories(note);
-      if (!appState.currentCat || !noteCats.includes(appState.currentCat)) {
-        appState.currentCat = noteCats[0] || note.category;
-      }
-      const listTitle = $('list-title');
-      if (listTitle && appState.currentCat) {
-        listTitle.textContent = (CATEGORIES[appState.currentCat]?.icon || '') + ' ' + (CATEGORIES[appState.currentCat]?.name || '');
-      }
-      // 이미 1차 렌더링한 내용과 완전히 동일하고 부분 미리보기가 아니며 첨부 이미지 개수도 동일하면 중복 2차 렌더링 생략
+      syncActiveCategoryForNote(note);
+      // 이미 1차 렌더링한 내용·메타와 완전히 동일하고 부분 미리보기가 아니면 중복 2차 렌더링 생략
       if (
         fastRendered &&
         !fastRenderedIsPartial &&
         !note.locked &&
         (note.body || '') === fastRenderedBody &&
         (note.title || '') === fastRenderedTitle &&
-        (note.images?.length || 0) === fastRenderedImagesCount
+        (note.images?.length || 0) === fastRenderedImagesCount &&
+        !!note.pinned === fastRenderedPinned &&
+        (note.summary || '') === fastRenderedSummary &&
+        getNoteTags(note).join(',') === fastRenderedTags &&
+        getNoteCategories(note).join(',') === fastRenderedCats
       ) {
         appState.currentNote = note;
         isCurrentNotePartial = false;
@@ -1095,6 +1100,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       if (reqToken === detailRenderToken) {
         if (!fastRendered) {
           showToast('메모를 불러오는 중 오류가 발생했어요');
+          if (currentScreen() === 'detail') goBackFromDetail();
         } else if (fastRenderedIsPartial) {
           showToast('전체 내용을 불러오지 못했어요. 네트워크를 확인 후 다시 열어주세요');
         }
@@ -1153,7 +1159,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         appState.currentTag = null;
         showAppScreen('home');
       }
-      deps.reopenChatbotModal?.();
+      await deps.reopenChatbotModal?.();
       return;
     }
     if (detailFrom === 'home') {
@@ -1416,22 +1422,31 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         const targets = [...pendingMentions];
         convertAllBtn.disabled = true;
         convertAllBtn.textContent = '연결 중...';
+        const unlinkedSlotEl = $('detail-unlinked-slot');
+        unlinkedSlotEl?.querySelectorAll<HTMLButtonElement>('[data-convert-mention-id]').forEach(b => {
+          b.disabled = true;
+        });
         let linkedCount = 0;
+        let failedCount = 0;
         const processedIds = new Set<string>();
         for (const m of targets) {
           try {
             const sourceFull = await getSingleNote(m.note.id);
             if (!sourceFull || sourceFull.locked || typeof sourceFull.body !== 'string') continue;
             const converted = linkFirstUnlinkedMention(sourceFull.body, curTitle);
-            processedIds.add(m.note.id);
-            if (!converted.changed) continue;
+            if (!converted.changed) {
+              processedIds.add(m.note.id);
+              continue;
+            }
             const saved = await updateNoteWithIndex(m.note.id, { body: converted.body }, sourceFull);
+            processedIds.add(m.note.id);
             const updatedSource: Note = { ...sourceFull, body: converted.body, updatedAt: saved.updatedAt };
             if (!updatedSource.locked) rememberDetailCache(updatedSource);
             deps.onCacheNoteUpdated?.(m.note.id, { body: converted.body, updatedAt: saved.updatedAt }, detailFrom);
             linkedCount++;
           } catch {
-            // 개별 메모 실패는 건너뛰고 나머지 계속 연결
+            // 개별 메모 실패는 목록에 남겨 재시도할 수 있도록 processedIds에 추가하지 않음
+            failedCount++;
           }
         }
         if (activeUnlinkedState && activeUnlinkedState.noteId === targetNoteId) {
@@ -1440,7 +1455,15 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         if (appState.currentNote?.id === targetNoteId) {
           renderBacklinksForCurrentNote(curNote, detailRenderToken);
         }
-        showToast(linkedCount > 0 ? `🔗 ${linkedCount}건의 메모에 [[${curTitle}]] 링크를 연결했어요` : '연결할 수 있는 언급이 없었어요');
+        if (linkedCount > 0 && failedCount > 0) {
+          showToast(`🔗 ${linkedCount}건 연결 완료 (실패 ${failedCount}건은 목록에 남아 있어요)`);
+        } else if (linkedCount > 0) {
+          showToast(`🔗 ${linkedCount}건의 메모에 [[${curTitle}]] 링크를 연결했어요`);
+        } else if (failedCount > 0) {
+          showToast(`링크 연결에 실패했어요 (${failedCount}건). 잠시 후 다시 시도해주세요`);
+        } else {
+          showToast('연결할 수 있는 언급이 없었어요');
+        }
         return;
       }
 
@@ -1617,7 +1640,6 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
       // 2) 리치 텍스트(HTML): Safari/iOS User Activation 유지를 위해 클릭 제스처 안에서 Promise<Blob> 기반 ClipboardItem으로 즉시 기록
       let copiedRich = false;
-      let copiedPlain = false;
       try {
         if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
           const htmlBlobPromise = (async () => {
@@ -1645,22 +1667,8 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
       // 3) 폴백: HTML 복사 미지원 또는 실패 시 순수 텍스트 복사
       if (!copiedRich) {
-        try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(textToCopy);
-            copiedPlain = true;
-          } else {
-            const ta = document.createElement('textarea');
-            ta.value = textToCopy;
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            document.execCommand('copy');
-            document.body.removeChild(ta);
-            copiedPlain = true;
-          }
-        } catch {
+        const ok = await copyTextToClipboard(textToCopy);
+        if (!ok) {
           showToast('클립보드 복사에 실패했어요');
           return;
         }
@@ -1972,6 +1980,11 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     getSavedSearchScrollY: () => savedSearchScrollY,
     hasActiveListSubscription: () => Boolean(listUnsubscribe || appState.isAllNotesComplete),
     releaseDetailMemoryCache,
+    evictDetailCache: (noteId: string) => {
+      if (!noteId) return;
+      noteDetailCache.delete(noteId);
+      relatedNotesCache.delete(noteId);
+    },
     closePdfViewerModal,
     protectLockedDetailOnBackground: () => {
       if (currentScreen() === 'detail' && appState.currentNote?.locked) {

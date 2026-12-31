@@ -17,6 +17,7 @@ import {
 import {
   escHtml,
   toMillis,
+  stripMarkupForSearch,
   scoreKoreanTitleMatch,
   highlightKoreanTitleMatch,
   computeMarkdownFormatEdit,
@@ -77,12 +78,13 @@ export interface NoteModalApi {
   isEditorDirty: () => boolean;
   refreshNoteLinkListIfOpen: () => void;
   clearDraftTimer: () => void;
+  disposeDraftTimers: () => void;
   invalidateEmbeddingPipeline: (noteId: string) => void;
 }
 
 /**
  * 저장 직후 백그라운드 AI 자동 태깅/요약을 실행해야 하는지 판별하는 순수 함수.
- * - 잠금 메모 제외, 기존 키워드/요약 덮어쓰기 금지, 본문 200자 이상일 때만 허용
+ * - 잠금 메모 제외, 기존 키워드/요약 덮어쓰기 금지, 마크다운 이미지·URL을 제외한 순수 본문 200자 이상일 때만 허용
  */
 export function shouldRunConditionalAutoMetaEnrich(params: {
   locked: boolean;
@@ -93,7 +95,7 @@ export function shouldRunConditionalAutoMetaEnrich(params: {
   if (params.locked) return false;
   if (params.keywords.trim().length > 0) return false;
   if (params.summary.trim().length > 0) return false;
-  return params.body.length >= 200;
+  return stripMarkupForSearch(params.body || '').length >= 200;
 }
 
 export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
@@ -174,7 +176,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
   }
   const isAnySubDialogOpen = () =>
-    isDialogOpen(noteLinkModal) || isDialogOpen(imgSourceModal) || isDialogOpen('img-crop-modal');
+    isDialogOpen(noteLinkModal) ||
+    isDialogOpen(imgSourceModal) ||
+    isDialogOpen('img-crop-modal') ||
+    isDialogOpen('pdf-insert-modal');
   let isSaving = false;
 
   const embeddingPipelineSeqMap = new Map<string, number>();
@@ -1004,6 +1009,22 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       cancelAnimationFrame(bodyPointerUpRafId);
       bodyPointerUpRafId = 0;
     }
+    if (selectionSyncRafId) {
+      cancelAnimationFrame(selectionSyncRafId);
+      selectionSyncRafId = 0;
+    }
+    if (keywordResizeRafId) {
+      cancelAnimationFrame(keywordResizeRafId);
+      keywordResizeRafId = 0;
+    }
+    if (keywordChipsDebounceTimer) {
+      clearTimeout(keywordChipsDebounceTimer);
+      keywordChipsDebounceTimer = null;
+    }
+    if (noteLinkSearchTimer) {
+      clearTimeout(noteLinkSearchTimer);
+      noteLinkSearchTimer = null;
+    }
     clearFocusVisibilityTimers();
     if (restoreCursorTimer) {
       clearTimeout(restoreCursorTimer);
@@ -1014,14 +1035,18 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     hideDraftRecoveryBanner();
     savedEditCursor = null;
     savedNoteLinkPosition = null;
+    savedPdfCursorRange = null;
     triggeredLinkByDoubleBracket = false;
     bodyInsertState.resetSession();
     lastFocusedFieldId = null;
     clearAwaitingExternalPicker();
     galleryPickNeedsCrop = false;
     closeImageSubModals();
+    closePdfInsertModal();
     closeDialog(noteLinkModal);
     appState.sortedNotesByTitle = null;
+    cachedTitleCountMap = null;
+    cachedTitleCountSource = null;
     releaseCaretMirror();
     closeDialog('note-modal');
     resetNoteModalViewportStyle();
@@ -1193,6 +1218,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   // ── 메모 링크 삽입 모달
+  let cachedTitleCountSource: NoteIndexItem[] | null = null;
+  let cachedTitleCountMap: Map<string, number> | null = null;
+
   function getSortedNotesByTitle(): NoteIndexItem[] {
     if (!appState.sortedNotesByTitle) {
       appState.sortedNotesByTitle = (appState.allNotesCache || [])
@@ -1200,6 +1228,20 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         .sort((a, b) => koCollator.compare(a.title || '', b.title || ''));
     }
     return appState.sortedNotesByTitle;
+  }
+
+  function getTitleCountMap(baseSorted: NoteIndexItem[]): Map<string, number> {
+    if (cachedTitleCountSource === baseSorted && cachedTitleCountMap) {
+      return cachedTitleCountMap;
+    }
+    const map = new Map<string, number>();
+    for (const n of baseSorted) {
+      const key = (n.title || '').trim().toLowerCase();
+      if (key) map.set(key, (map.get(key) || 0) + 1);
+    }
+    cachedTitleCountSource = baseSorted;
+    cachedTitleCountMap = map;
+    return map;
   }
 
   function syncActiveNoteLinkItemUI(scrollIntoView = false) {
@@ -1252,9 +1294,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       filtered = scored.map(x => x.note);
     }
 
+    // 동명(같은 제목) 메모 판별 및 정확 일치 여부 확인용 캐시 Map (O(1) 조회)
+    const titleCountMap = getTitleCountMap(baseSorted);
     const kwLower = kw.toLowerCase();
-    const hasExactExistingTitle =
-      kw.length > 0 && baseSorted.some(n => (n.title || '').trim().toLowerCase() === kwLower);
+    const hasExactExistingTitle = kw.length > 0 && titleCountMap.has(kwLower);
     const canCreateCustomLink = kw.length > 0 && !hasExactExistingTitle && !kw.includes(']]');
 
     if (filtered.length === 0 && !canCreateCustomLink) {
@@ -1263,13 +1306,6 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       activeNoteLinkIndex = -1;
       noteLinkList.innerHTML = `<div style="text-align:center;padding:24px;color:var(--text-light);font-size:13px">📝 연결할 메모가 없어요. 위 입력창에 새 메모 제목을 입력하면 바로 [[위키 링크]]를 만들 수 있어요.</div>`;
       return;
-    }
-
-    // 동명(같은 제목) 메모 판별: 동일 제목이 2개 이상이면 [[ID|제목]]으로 정확히 구분 연결
-    const titleCountMap = new Map<string, number>();
-    for (const n of baseSorted) {
-      const key = (n.title || '').trim().toLowerCase();
-      if (key) titleCountMap.set(key, (titleCountMap.get(key) || 0) + 1);
     }
 
     const visible = filtered.slice(0, noteLinkRenderLimit);
@@ -1426,6 +1462,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function closeNoteLinkModal(restoreBodyFocus = true) {
+    if (noteLinkSearchTimer) {
+      clearTimeout(noteLinkSearchTimer);
+      noteLinkSearchTimer = null;
+    }
     suppressFocusRestoreUntil = Date.now() + 450;
     savedEditCursor = null;
     activeNoteLinkIndex = -1;
@@ -1501,12 +1541,12 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     });
   }
 
-  function insertImageUploadPlaceholder(
+  function insertBodyPlaceholder(
+    placeholder: string,
     explicitRange?: { start: number; end: number } | null
   ): string | null {
     if (!noteBodyEl) return null;
     const target = resolveBodyInsertRange(explicitRange);
-    const placeholder = `\n![이미지 업로드 중... #${++imagePastePlaceholderSeq}]()\n`;
     insertAtCursor(noteBodyEl, placeholder, {
       start: target.start,
       end: target.end,
@@ -1523,6 +1563,15 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextCaret);
     }
     return placeholder;
+  }
+
+  function insertImageUploadPlaceholder(
+    explicitRange?: { start: number; end: number } | null
+  ): string | null {
+    return insertBodyPlaceholder(
+      `\n![이미지 업로드 중... #${++imagePastePlaceholderSeq}]()\n`,
+      explicitRange
+    );
   }
 
   function replaceTextTokenPreservingSelection(tokenText: string, replacement: string): boolean {
@@ -2263,6 +2312,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       }
       if (e.key === 'Enter') {
         e.preventDefault();
+        if (noteLinkSearchTimer) {
+          clearTimeout(noteLinkSearchTimer);
+          noteLinkSearchTimer = null;
+        }
         // 한글 조합 완료용 Enter 직후이거나 모바일 검색 키를 눌렀을 때도 최신 입력값으로 먼저 동기화
         renderNoteLinkList(noteLinkSearchInput.value, false);
         if (activeNoteLinkIndex >= 0 && activeNoteLinkIndex < visibleNoteLinkTitles.length) {
@@ -2619,25 +2672,10 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function insertOcrPlaceholder(explicitRange?: { start: number; end: number } | null): string | null {
-    if (!noteBodyEl) return null;
-    const target = resolveBodyInsertRange(explicitRange);
-    const placeholder = `\n[📝 글자 추출 중... #${++imagePastePlaceholderSeq}]\n`;
-    insertAtCursor(noteBodyEl, placeholder, {
-      start: target.start,
-      end: target.end,
-      preventScroll: true,
-    });
-    const nextCaret = target.start + placeholder.length;
-    bodyInsertState.setExplicitSelection({
-      start: nextCaret,
-      end: nextCaret,
-      scrollTop: noteBodyEl.scrollTop,
-    });
-    const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
-    if (modalBox) {
-      scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextCaret);
-    }
-    return placeholder;
+    return insertBodyPlaceholder(
+      `\n[📝 글자 추출 중... #${++imagePastePlaceholderSeq}]\n`,
+      explicitRange
+    );
   }
 
   async function runOcrAndInsertText(
@@ -2688,66 +2726,45 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     }
   }
 
+  function launchExternalImagePicker(
+    inputEl: HTMLInputElement | null,
+    opts?: { needsCrop?: boolean; multiple?: boolean }
+  ) {
+    // <dialog>.close()의 비동기 close 이벤트가 예약 범위를 지우지 않도록 반드시 closeDialog 전에 상태 전이
+    bodyInsertState.chooseExternalPicker({
+      bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
+    });
+    closeDialog(imgSourceModal);
+    if (opts?.needsCrop !== undefined) {
+      galleryPickNeedsCrop = opts.needsCrop;
+    }
+    markAwaitingExternalPicker();
+    if (inputEl) {
+      if (opts?.multiple !== undefined) inputEl.multiple = opts.multiple;
+      inputEl.value = '';
+      inputEl.click();
+    }
+  }
+
   if (btnImgSourceCamera) {
-    btnImgSourceCamera.onclick = () => {
-      // <dialog>.close()의 비동기 close 이벤트가 예약 범위를 지우지 않도록 반드시 closeDialog 전에 상태 전이
-      bodyInsertState.chooseExternalPicker({
-        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
-      });
-      closeDialog(imgSourceModal);
-      markAwaitingExternalPicker();
-      if (cameraImgInput) {
-        cameraImgInput.value = '';
-        cameraImgInput.click();
-      }
-    };
+    btnImgSourceCamera.onclick = () => launchExternalImagePicker(cameraImgInput);
   }
 
   if (btnImgSourceGallery) {
-    btnImgSourceGallery.onclick = () => {
-      bodyInsertState.chooseExternalPicker({
-        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
-      });
-      closeDialog(imgSourceModal);
-      galleryPickNeedsCrop = false;
-      markAwaitingExternalPicker();
-      if (inlineImgInput) {
-        inlineImgInput.multiple = true;
-        inlineImgInput.value = '';
-        inlineImgInput.click();
-      }
-    };
+    btnImgSourceGallery.onclick = () =>
+      launchExternalImagePicker(inlineImgInput, { needsCrop: false, multiple: true });
   }
 
   if (btnImgSourceGalleryCrop) {
-    btnImgSourceGalleryCrop.onclick = () => {
-      bodyInsertState.chooseExternalPicker({
-        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
-      });
-      closeDialog(imgSourceModal);
-      galleryPickNeedsCrop = true;
-      markAwaitingExternalPicker();
-      if (inlineImgInput) {
-        inlineImgInput.multiple = false;
-        inlineImgInput.value = '';
-        inlineImgInput.click();
-      }
-    };
+    btnImgSourceGalleryCrop.onclick = () =>
+      launchExternalImagePicker(inlineImgInput, { needsCrop: true, multiple: false });
   }
 
   if (btnImgSourceOcr) {
     btnImgSourceOcr.onclick = () => {
       // iOS Safari/WebKit에서 비동기 대기 후 file input.click() 차단을 막기 위해 사용자 제스처 안에서 즉시 호출하고,
       // AI 키/PIN 확인은 파일 스냅샷 확보 직후 runOcrAndInsertText 내부에서 수행합니다.
-      bodyInsertState.chooseExternalPicker({
-        bodyLength: noteBodyEl ? noteBodyEl.value.length : 0,
-      });
-      closeDialog(imgSourceModal);
-      markAwaitingExternalPicker();
-      if (ocrImgInput) {
-        ocrImgInput.value = '';
-        ocrImgInput.click();
-      }
+      launchExternalImagePicker(ocrImgInput);
     };
   }
 
@@ -2976,10 +2993,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
 
   function openPdfInsertModal() {
     if (!pdfInsertModal || !pdfLinkInput || !noteBodyEl) return;
-    savedPdfCursorRange = {
-      start: noteBodyEl.selectionStart ?? noteBodyEl.value.length,
-      end: noteBodyEl.selectionEnd ?? noteBodyEl.value.length,
-    };
+    savedPdfCursorRange = resolveBodyInsertRange();
     pdfLinkInput.value = '';
     openDialog(pdfInsertModal);
     // 클립보드에 이미 구글 드라이브 링크가 복사되어 있으면 자동 채우기
@@ -3000,7 +3014,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
   }
 
   function closePdfInsertModal() {
-    if (pdfInsertModal) closeDialog(pdfInsertModal);
+    if (pdfInsertModal && isDialogOpen(pdfInsertModal)) closeDialog(pdfInsertModal);
   }
 
   function confirmPdfInsert() {
@@ -3016,11 +3030,11 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       pdfLinkInput.focus();
       return;
     }
-    const start = savedPdfCursorRange?.start ?? noteBodyEl.selectionStart ?? noteBodyEl.value.length;
-    const end = savedPdfCursorRange?.end ?? noteBodyEl.selectionEnd ?? noteBodyEl.value.length;
+    const target = resolveBodyInsertRange(savedPdfCursorRange);
+    savedPdfCursorRange = null;
     const current = noteBodyEl.value;
-    const prefix = start > 0 && current[start - 1] !== '\n' ? '\n' : '';
-    const suffix = end < current.length && current[end] !== '\n' ? '\n' : '';
+    const prefix = target.start > 0 && current[target.start - 1] !== '\n' ? '\n' : '';
+    const suffix = target.end < current.length && current[target.end] !== '\n' ? '\n' : '';
     const fileIdMatch =
       rawUrl.match(/https?:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/i) ||
       rawUrl.match(/https?:\/\/drive\.google\.com\/(?:open|uc)\?(?:[^#\s]*&)?id=([A-Za-z0-9_-]+)/i);
@@ -3032,14 +3046,19 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
       normalizedUrl = `${normalizedUrl}${normalizedUrl.includes('?') ? '&' : '?'}authuser=${encodeURIComponent(loginEmail)}`;
     }
     const snippet = `${prefix}[📄 참조 PDF 보기](${normalizedUrl})${suffix}`;
-    noteBodyEl.value = current.slice(0, start) + snippet + current.slice(end);
-    const nextPos = start + snippet.length;
-    noteBodyEl.setSelectionRange(nextPos, nextPos);
-    noteBodyEl.dispatchEvent(new Event('input', { bubbles: true }));
-    scheduleSaveDraft();
+    // 먼저 PDF 서브 모달을 닫아 #note-modal의 inert를 해제한 뒤 Undo 스택을 보존하며 커서 위치에 삽입
     closePdfInsertModal();
+    insertAtCursor(noteBodyEl, snippet, { start: target.start, end: target.end, preventScroll: true });
+    const nextPos = target.start + snippet.length;
+    bodyInsertState.setExplicitSelection({
+      start: nextPos,
+      end: nextPos,
+      scrollTop: noteBodyEl.scrollTop,
+    });
+    const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
+    if (modalBox) scrollTextareaCaretIntoView(modalBox, noteBodyEl, nextPos);
+    scheduleSaveDraft();
     showToast('📄 참조 PDF 보기 링크를 삽입했어요');
-    noteBodyEl.focus({ preventScroll: true });
   }
 
   if (btnPdfPaste && pdfLinkInput) {
@@ -3088,17 +3107,29 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     existingTags: string[];
   }) {
     const { noteId, title, body, category, categories, existingTags } = params;
+    const uidAtStart = appState.currentUser?.uid || '';
+    const seqAtStart = embeddingPipelineSeqMap.get(noteId) ?? 0;
+    const isStaleEnrich = () => {
+      if (!uidAtStart || appState.currentUser?.uid !== uidAtStart) return true;
+      if (deletedNoteIds.has(noteId)) return true;
+      if ((embeddingPipelineSeqMap.get(noteId) ?? 0) !== seqAtStart) return true;
+      const latestIdx = Array.isArray(appState.allNotesCache)
+        ? appState.allNotesCache.find(n => n.id === noteId)
+        : null;
+      if (latestIdx?.locked) return true;
+      return false;
+    };
     (async () => {
       try {
         const ai = await deps.getAi();
-        if (!ai.hasAiCredentials()) return;
+        if (!ai.hasAiCredentials() || isStaleEnrich()) return;
         const allowedTags = Array.from(new Set(categories.flatMap(cid => SUB_TAGS[cid] || [])));
         const suggested = await ai.suggestNoteTagsAndKeywords({
           title,
           body,
           allowedTags,
         });
-        if (deletedNoteIds.has(noteId)) return;
+        if (isStaleEnrich()) return;
 
         const patch: Record<string, unknown> = {};
         if (suggested.keywords.length > 0) {
@@ -3425,6 +3456,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     },
     clearDraftTimer: () => {
       draftCtrl.clearDraftTimer();
+    },
+    disposeDraftTimers: () => {
+      draftCtrl.disposeDiscardTimers();
     },
     invalidateEmbeddingPipeline,
   };

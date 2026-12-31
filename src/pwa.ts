@@ -467,9 +467,11 @@ export function registerServiceWorker() {
 
   if (!(import.meta as any).env?.PROD) return;
   if ('serviceWorker' in navigator) {
+    // 최초 방문 시 clients.claim()으로 인한 원치 않는 강제 새로고침(OAuth 중단 등)을 방지하기 위해 기존 컨트롤러 유무 기록
+    const hadController = Boolean(navigator.serviceWorker.controller);
     let refreshing = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (refreshing) return;
+      if (!hadController || refreshing) return;
       refreshing = true;
       window.location.reload();
     });

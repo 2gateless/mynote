@@ -315,3 +315,128 @@ export async function streamGenerateContentSse(
 
   return { ok: false, status: 503, errorMsg: `${cleanModel} 재시도 초과` };
 }
+
+export interface GenerateGeminiOnceOptions {
+  modelName: string;
+  apiKey: string;
+  systemInstruction: string;
+  contents: GeminiContentMessage[];
+  buildGenerationConfig: (cleanModel: string, disableThinking: boolean) => Record<string, unknown>;
+  retryWaitMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface GenerateGeminiOnceResult extends GeminiStreamModelResult {
+  truncated?: boolean;
+}
+
+/**
+ * Gemini `:generateContent` 단건 공통 호출기.
+ * thinking-400 폴백과 429/503 일시 오류 1회 재시도를 독립 플래그로 분리해 충돌 없이 처리합니다.
+ */
+export async function generateContentOnce(
+  options: GenerateGeminiOnceOptions
+): Promise<GenerateGeminiOnceResult> {
+  const {
+    modelName,
+    apiKey,
+    systemInstruction,
+    contents,
+    buildGenerationConfig,
+    retryWaitMs = 1200,
+    signal,
+  } = options;
+
+  const cleanModel = modelName.replace(/^models\//, '');
+  const url = `${GEMINI_API_BASE}/models/${cleanModel}:generateContent`;
+
+  let useThinkingDisabled = true;
+  let retriedTransient = false;
+  for (let loop = 0; loop < 4; loop++) {
+    throwIfAborted(signal);
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: buildGeminiHeaders(apiKey, true),
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemInstruction }] },
+        contents,
+        generationConfig: buildGenerationConfig(cleanModel, useThinkingDisabled),
+      }),
+      signal,
+    });
+
+    if (!res.ok) {
+      const errJson = (await res.json().catch(() => ({}))) as GeminiErrorPayload;
+      const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
+      if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
+        useThinkingDisabled = false;
+        continue;
+      }
+      if (isSpendingCapErrorMessage(errorMsg)) {
+        throw new Error(SPENDING_CAP_USER_MSG);
+      }
+      if ((res.status === 429 || res.status === 503) && !retriedTransient) {
+        retriedTransient = true;
+        await sleep(retryWaitMs, signal);
+        continue;
+      }
+      const fatal = res.status === 401 || res.status === 403;
+      return { ok: false, status: res.status, errorMsg, fatal };
+    }
+
+    const json = (await res.json()) as {
+      candidates?: Array<{
+        finishReason?: string;
+        content?: { parts?: GeminiContentPart[] };
+      }>;
+    };
+    const candidate = json?.candidates?.[0];
+    const parts = candidate?.content?.parts || [];
+    const answer = extractVisibleTextFromParts(parts).trim();
+
+    if (!answer) {
+      return {
+        ok: false,
+        status: 200,
+        errorMsg: `모델(${cleanModel})이 빈 응답을 반환했습니다.`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      answer,
+      truncated: candidate?.finishReason === 'MAX_TOKENS',
+    };
+  }
+
+  return { ok: false, status: 503, errorMsg: `${cleanModel} 재시도 초과` };
+}
+
+/**
+ * 보안 프록시(`/generate`) 공통 POST 호출기.
+ */
+export async function postAiProxyGenerate(
+  proxyUrl: string,
+  payload: Record<string, unknown>,
+  idToken?: string | null,
+  signal?: AbortSignal,
+  errLabel = 'AI 프록시 오류'
+): Promise<string> {
+  throwIfAborted(signal);
+  const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`${errLabel} (${res.status}): ${errText}`);
+  }
+  const data = (await res.json()) as { text?: unknown; answer?: unknown };
+  return String(data?.text || data?.answer || '').trim();
+}

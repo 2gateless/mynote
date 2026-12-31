@@ -1,4 +1,7 @@
+/// <reference types="vite/client" />
 import { describe, it, expect, vi } from 'vitest';
+import indexHtml from '../index.html?raw';
+import rulesText from '../firestore.rules?raw';
 
 vi.mock('../src/services/firebase', () => ({
   db: {},
@@ -7,6 +10,7 @@ vi.mock('../src/services/firebase', () => ({
 }));
 
 import {
+  CATEGORIES,
   getNoteCategories,
   getNoteTags,
   toIndexItem,
@@ -135,5 +139,24 @@ describe('database 및 imagePaths 헬퍼', () => {
     expect(parsedLong[0].title.length).toBe(200);
     expect(parsedLong[0].tags[0].length).toBe(100);
     expect(parsedLong[0].tag?.length).toBe(100);
+  });
+
+  it('CATEGORIES 키 목록이 index.html과 firestore.rules(isNoteIndexOwner)와 정확히 일치해야 한다', () => {
+    const expectedCats = Object.keys(CATEGORIES);
+
+    const dataCatMatches = Array.from(indexHtml.matchAll(/class="folder-row"\s+data-cat="([^"]+)"/g)).map(m => m[1]);
+    expect(dataCatMatches).toEqual(expectedCats);
+
+    const inlineCatsMatch = indexHtml.match(/var\s+cats\s*=\s*\[([^\]]+)\]/);
+    expect(inlineCatsMatch).not.toBeNull();
+    const inlineCats = inlineCatsMatch![1]
+      .split(',')
+      .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
+      .filter(Boolean);
+    expect(inlineCats).toEqual(expectedCats);
+
+    const rulesCatsMatch = rulesText.match(/request\.auth\.uid\s*\+\s*'_\(([^)]+)\)\(__s/);
+    expect(rulesCatsMatch).not.toBeNull();
+    expect(rulesCatsMatch![1].split('|')).toEqual(expectedCats);
   });
 });

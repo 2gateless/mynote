@@ -1,5 +1,36 @@
-import { CATEGORIES } from '../services/database';
 import { appState } from '../state';
+
+// 코드 블록(``` / ~~~) 및 인라인 코드(`...`) 공통 정규식
+const CODE_SPAN_OR_FENCE_RE = /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g;
+
+function stripCodeSpans(raw: string): string {
+  return String(raw).replace(CODE_SPAN_OR_FENCE_RE, ' ');
+}
+
+function maskCodeSpans(raw: string, basePrefix: string): { masked: string; restore: (text: string) => string } {
+  let ph = basePrefix;
+  while (raw.includes(ph)) ph += 'X';
+  const blocks: string[] = [];
+  const masked = String(raw).replace(CODE_SPAN_OR_FENCE_RE, (match) => {
+    const idx = blocks.length;
+    blocks.push(match);
+    return `${ph}${idx}END`;
+  });
+  return {
+    masked,
+    restore: (text: string) => {
+      if (blocks.length === 0) return text;
+      const re = new RegExp(`${ph}(\\d+)END`, 'g');
+      return text.replace(re, (full, i) => {
+        const block = blocks[parseInt(i, 10)];
+        return block !== undefined ? block : full;
+      });
+    },
+  };
+}
+
+/** 제목 단어 단위 정확 매칭용 공통 구분자 정규식 (main.ts · search.ts 단일 진실 공급원) */
+export const TITLE_WORD_SPLIT_RE = /[\s,.;:!?()\[\]{}"'“”‘’/·\-—–_+|&~*#@<>=、「」『』《》【】〈〉]+/;
 
 // Lazy loading marked & DOMPurify module (내장 공식 타입 사용)
 let markedModule: typeof import('marked').marked | null = null;
@@ -228,7 +259,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   const mathIPhRe = new RegExp(`${phPrefix}MATHI(\\d+)END`, 'g');
 
   const codeBlocks: string[] = [];
-  let processed = rawBody.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, (match) => {
+  let processed = rawBody.replace(CODE_SPAN_OR_FENCE_RE, (match) => {
     const idx = codeBlocks.length;
     codeBlocks.push(match);
     return `${phPrefix}CODE${idx}END`;
@@ -349,14 +380,18 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
     });
   }
 
-  // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (ID Map + 제목→메모 Map으로 O(1) 조회)
+  // ⑧ [[메모 제목]] 또는 [[메모ID|표시 제목]] 복원 (지연 캐시된 ID Map + 제목 Map으로 O(1) 조회)
   if (noteLinkRefs.length > 0) {
     const titleMap: Map<string, any> | null | undefined =
       typeof appState.getNotesByTitle === 'function' ? appState.getNotesByTitle() : appState.notesByTitle;
     const allCached = Array.isArray(appState.allNotesCache) ? appState.allNotesCache : [];
-    const idMap = new Map<string, any>();
-    for (const item of allCached) {
-      if (item?.id) idMap.set(item.id, item);
+    let idMap: Map<string, any> | null | undefined =
+      typeof appState.getNotesById === 'function' ? appState.getNotesById() : appState.notesById;
+    if (!idMap) {
+      idMap = new Map<string, any>();
+      for (const item of allCached) {
+        if (item?.id) idMap.set(item.id, item);
+      }
     }
     parsedBody = parsedBody.replace(linkPhRe, (_: string, i: string) => {
       const rawRef = noteLinkRefs[parseInt(i, 10)] || '';
@@ -365,14 +400,14 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
       let found: any = undefined;
 
       if (parsedRef.targetId) {
-        found = idMap.get(parsedRef.targetId);
+        found = idMap!.get(parsedRef.targetId);
         // 파이프(|)가 포함된 일반 메모 제목(예: "TypeScript_v6 | 정리")이 ID로 오인된 경우 전체 원문 제목으로 재매칭
         if (!found && !rawRef.trim().startsWith('id:')) {
           const fullTitleCandidate = rawRef.trim();
           const fullNorm = normalizeWikiLinkKey(fullTitleCandidate);
           const byFullTitle =
             (titleMap && (titleMap.get(fullTitleCandidate) || titleMap.get(fullNorm))) ||
-            allCached.find((n: any) => normalizeWikiLinkKey(n.title || '') === fullNorm);
+            (!titleMap ? allCached.find((n: any) => normalizeWikiLinkKey(n.title || '') === fullNorm) : undefined);
           if (byFullTitle) {
             found = byFullTitle;
             displayTitle = fullTitleCandidate;
@@ -385,7 +420,7 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
       if (!found && titleMap) {
         found = titleMap.get(displayTitle) || titleMap.get(normTitle);
       }
-      if (!found && allCached.length > 0) {
+      if (!found && !titleMap && allCached.length > 0) {
         found = allCached.find(
           (n: any) => normalizeWikiLinkKey(n.title || '') === normTitle
         );
@@ -457,14 +492,8 @@ export function toggleMarkdownTaskAtIndex(
     return { body: rawBody, changed: false, checked: false };
   }
 
-  let taskPh = 'MYNOTEPHCBTASK';
-  while (rawBody.includes(taskPh)) taskPh += 'X';
-  const codeBlocks: string[] = [];
-  let masked = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, (match) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push(match);
-    return `${taskPh}${idx}END`;
-  });
+  const { masked: initialMasked, restore } = maskCodeSpans(rawBody, 'MYNOTEPHCBTASK');
+  let masked = initialMasked;
 
   let currentIdx = 0;
   let changed = false;
@@ -490,10 +519,7 @@ export function toggleMarkdownTaskAtIndex(
     return { body: rawBody, changed: false, checked: finalChecked };
   }
 
-  if (codeBlocks.length > 0) {
-    masked = masked.replace(/MYNOTEPHCBTASK(\d+)END/g, (_, i) => codeBlocks[parseInt(i, 10)]);
-  }
-  return { body: masked, changed: true, checked: finalChecked };
+  return { body: restore(masked), changed: true, checked: finalChecked };
 }
 
 // ─────────────────────────────────────────────
@@ -524,7 +550,7 @@ export function parseWikiLinkInner(rawInner: string): { targetId?: string; label
  */
 export function extractWikiLinks(rawBody: string): string[] {
   if (!rawBody) return [];
-  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, ' ');
+  const withoutCode = stripCodeSpans(rawBody);
   const out = new Set<string>();
   const re = /\[\[([^\n]+?)\]\]/g;
   let m: RegExpExecArray | null;
@@ -549,7 +575,7 @@ export interface WikiLinkReference {
  */
 export function extractWikiLinkDetails(rawBody: string): WikiLinkReference[] {
   if (!rawBody) return [];
-  const withoutCode = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, ' ');
+  const withoutCode = stripCodeSpans(rawBody);
   const seen = new Set<string>();
   const refs: WikiLinkReference[] = [];
   const re = /\[\[([^\n]+?)\]\]/g;
@@ -582,7 +608,7 @@ export function extractWikiLinkContextSnippet(
   if (!normTarget && !targetId) return '';
 
   const cleaned = String(rawBody)
-    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' 🖼️ ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -637,19 +663,26 @@ export function findUnlinkedTitleMention(
     return { matched: false, snippet: '' };
   }
 
-  // 보호 대상(코드 블록, 이미지/일반 마크다운 링크 URL, 기존 [[위키 링크]], 단독 URL)을 공백 치환해 오탐 방지
+  const targetLower = cleanTarget.toLowerCase();
+  // 1차 고속 사전 필터: 대상 제목의 첫 단어가 원문에 전혀 없으면 정규식 마스킹 생략
+  const firstToken = targetLower.split(' ')[0];
+  if (firstToken && !String(rawBody).toLowerCase().includes(firstToken)) {
+    return { matched: false, snippet: '' };
+  }
+
+  // linkFirstUnlinkedMention과 동일한 보호 대상(코드 블록, 기존 [[위키 링크]], 이미지·일반 마크다운 링크, HTML 태그, 단독 URL) 제외
   const scrubbed = String(rawBody)
-    .replace(/```[\s\S]*?```|`[^`\n]+`/g, ' ')
+    .replace(CODE_SPAN_OR_FENCE_RE, ' ')
     .replace(/\[\[([^\n]+?)\]\]/g, ' ')
     .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, ' $1 ')
+    .replace(/\[[^\]]+\]\([^)]*\)/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
     .replace(/https?:\/\/\S+/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
   if (!scrubbed) return { matched: false, snippet: '' };
 
-  const targetLower = cleanTarget.toLowerCase();
   const scrubbedLower = scrubbed.toLowerCase();
   let hitIdx = -1;
 
@@ -698,7 +731,7 @@ export function linkFirstUnlinkedMention(
   };
 
   let masked = String(rawBody)
-    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, maskToken)
+    .replace(CODE_SPAN_OR_FENCE_RE, maskToken)
     .replace(/\[\[([^\n]+?)\]\]/g, maskToken)
     .replace(/!\[[^\]]*\]\([^)]*\)/g, maskToken)
     .replace(/\[[^\]]+\]\([^)]*\)/g, maskToken)
@@ -729,6 +762,7 @@ export function linkFirstUnlinkedMention(
 
 /**
  * 메모 제목이 변경되었을 때 다른 메모 본문(코드 블록 제외) 내 [[이전 제목]] 링크를 [[새 제목]]으로 안전하게 갱신합니다.
+ * - `[[id|사용자 지정 별칭]]`은 원문 별칭을 보존하고, 표시명이 이전 제목과 일치하는 동일 메모 ID 링크만 갱신합니다.
  */
 export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTitle: string, targetNoteId?: string): { body: string; changed: boolean } {
   const normOld = normalizeWikiLinkKey(oldTitle);
@@ -737,20 +771,17 @@ export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTi
     return { body: rawBody, changed: false };
   }
 
-  let rnPh = 'MYNOTEPHRNCODE';
-  while (rawBody.includes(rnPh)) rnPh += 'X';
-  const codeBlocks: string[] = [];
-  let masked = String(rawBody).replace(/```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`/g, (match) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push(match);
-    return `${rnPh}${idx}END`;
-  });
+  const { masked: initialMasked, restore } = maskCodeSpans(rawBody, 'MYNOTEPHRNCODE');
+  let masked = initialMasked;
 
   let changed = false;
   masked = masked.replace(/\[\[([^\n]+?)\]\]/g, (full, inner) => {
     const parsed = parseWikiLinkInner(inner);
     if (parsed.targetId) {
-      if ((targetNoteId && parsed.targetId === targetNoteId) || normalizeWikiLinkKey(parsed.label) === normOld) {
+      if (
+        normalizeWikiLinkKey(parsed.label) === normOld &&
+        (!targetNoteId || parsed.targetId === targetNoteId)
+      ) {
         const updated = `[[${parsed.targetId}|${cleanNew}]]`;
         if (updated !== full) changed = true;
         return updated;
@@ -772,11 +803,7 @@ export function replaceRenamedWikiLinks(rawBody: string, oldTitle: string, newTi
 
   if (!changed) return { body: rawBody, changed: false };
 
-  if (codeBlocks.length > 0) {
-    const rnRe = new RegExp(`${rnPh}(\\d+)END`, 'g');
-    masked = masked.replace(rnRe, (_, i) => codeBlocks[parseInt(i, 10)]);
-  }
-  return { body: masked, changed: true };
+  return { body: restore(masked), changed: true };
 }
 
 // ─────────────────────────────────────────────
@@ -823,6 +850,7 @@ const HANGUL_JONG_SPLIT: Record<number, [number, string]> = {
 };
 
 const koreanImeRegexCache = new Map<string, RegExp>();
+const koreanImeGlobalRegexCache = new Map<string, RegExp>();
 
 function choRangePattern(choChar: string): string {
   const choIdx = HANGUL_CHO.indexOf(choChar);
@@ -1045,10 +1073,18 @@ export function highlightKoreanTitleMatch(title: string, rawQuery: string): stri
   const tokens = q.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return escHtml(title);
 
-  // 첫 번째 매칭 토큰 기준으로 깔끔하게 하이라이트 (다중 토큰은 순차 범위 마킹)
+  // 첫 번째 매칭 토큰 기준으로 깔끔하게 하이라이트 (다중 토큰은 순차 범위 마킹, 전역 정규식 캐시 재사용)
   const ranges: [number, number][] = [];
   for (const tok of tokens) {
-    const re = new RegExp(buildKoreanImeTokenRegex(tok).source, 'gi');
+    let re = koreanImeGlobalRegexCache.get(tok);
+    if (!re) {
+      re = new RegExp(buildKoreanImeTokenRegex(tok).source, 'gi');
+      if (koreanImeGlobalRegexCache.size > 250) {
+        koreanImeGlobalRegexCache.clear();
+      }
+      koreanImeGlobalRegexCache.set(tok, re);
+    }
+    re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(title)) !== null) {
       if (m[0].length === 0) {
@@ -1289,7 +1325,7 @@ export function computeMarkdownFormatEdit(
       replaceStart: selStart,
       replaceEnd: selEnd,
       replacement: wrapped,
-      selectStartOffset: selected ? 2 : 2,
+      selectStartOffset: 2,
       selectEndOffset: selected ? 2 + selected.length : 2,
     };
   }

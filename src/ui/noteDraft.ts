@@ -92,6 +92,10 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
       (window as Window & { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(draftIdleId);
       draftIdleId = null;
     }
+  }
+
+  /** 로그아웃 시에만 지연 삭제 타이머(실행 취소 대기)를 취소해 타 계정에 영향을 주지 않도록 정리합니다. */
+  function disposeDiscardTimers() {
     for (const t of activeDiscardTimers) {
       clearTimeout(t);
     }
@@ -99,7 +103,7 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
   }
 
   function hasPendingSaveTimer(): boolean {
-    return draftSaveTimer !== null;
+    return draftSaveTimer !== null || draftIdleId !== null;
   }
 
   function clearDraft(noteId?: string | null) {
@@ -284,6 +288,7 @@ export function createNoteDraftController(deps: NoteDraftControllerDeps) {
   return {
     getActiveDraftKey,
     clearDraftTimer,
+    disposeDiscardTimers,
     hasPendingSaveTimer,
     clearDraft,
     flushDraftNow,

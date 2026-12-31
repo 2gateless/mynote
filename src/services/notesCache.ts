@@ -3,6 +3,7 @@
 // Firestore 인덱스의 200자 snippet 한계를 넘어 비잠금 메모 전체 본문에 대한 실시간 키워드 검색을 지원합니다.
 import { NoteIndexItem } from '../types';
 import { stripMarkupForSearch } from '../utils/formatter';
+import { createIdbOpener, getAdaptiveIdleEvictMs } from './idbUtils';
 
 const DB_NAME = 'mynote_cache_db';
 const DB_VERSION = 2;
@@ -17,22 +18,12 @@ export interface LocalNoteBodyRecord {
   updatedMs: number;
 }
 
-let dbPromise: Promise<IDBDatabase | null> | null = null;
 const memoryBodyMap = new Map<string, LocalNoteBodyRecord>();
 let isMemoryBodyHydrated = false;
+// bodyCacheEpoch: 인메모리 RAM 해제용(hydrate 가드), dbClearEpoch: 로그아웃 영구 IDB 삭제 전용
 let bodyCacheEpoch = 0;
+let dbClearEpoch = 0;
 
-// 검색·챗봇 미사용 시 전체 본문 힙 메모리를 자동 반납하기 위한 적응형 유휴 타이머 (모바일/저사양 45초, 데스크톱 90초)
-function getAdaptiveBodyEvictMs(): number {
-  if (typeof navigator !== 'undefined') {
-    const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-    if (typeof devMem === 'number' && devMem <= 4) return 45_000;
-  }
-  if (typeof window !== 'undefined' && window.innerWidth < 768) {
-    return 45_000;
-  }
-  return 90_000;
-}
 let bodyEvictTimer: ReturnType<typeof setTimeout> | null = null;
 let lastBodyEvictScheduledAt = 0;
 
@@ -46,7 +37,7 @@ function scheduleBodyMemoryEviction(force = false) {
     bodyEvictTimer = null;
     lastBodyEvictScheduledAt = 0;
     releaseNoteBodiesMemoryCache();
-  }, getAdaptiveBodyEvictMs());
+  }, getAdaptiveIdleEvictMs());
 }
 
 /**
@@ -64,47 +55,19 @@ export function releaseNoteBodiesMemoryCache() {
   isMemoryBodyHydrated = false;
 }
 
-function getDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  if (dbPromise) return dbPromise;
-
-  dbPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
-        }
-        if (!db.objectStoreNames.contains(BODY_STORE_NAME)) {
-          db.createObjectStore(BODY_STORE_NAME, { keyPath: 'id' });
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        db.onclose = () => {
-          dbPromise = null;
-        };
-        db.onversionchange = () => {
-          dbPromise = null;
-          try {
-            db.close();
-          } catch {}
-        };
-        resolve(db);
-      };
-      req.onerror = () => {
-        dbPromise = null;
-        resolve(null);
-      };
-    } catch {
-      dbPromise = null;
-      resolve(null);
+const getDb = createIdbOpener(
+  DB_NAME,
+  DB_VERSION,
+  (db) => {
+    if (!db.objectStoreNames.contains(STORE_NAME)) {
+      db.createObjectStore(STORE_NAME);
     }
-  });
-
-  return dbPromise;
-}
+    if (!db.objectStoreNames.contains(BODY_STORE_NAME)) {
+      db.createObjectStore(BODY_STORE_NAME, { keyPath: 'id' });
+    }
+  },
+  'notesCacheIdb'
+);
 
 /**
  * IndexedDB에 메모 인덱스 목록 영구 저장 (비동기)
@@ -143,7 +106,7 @@ export async function loadNotesFromLocalDb(expectedUid?: string): Promise<NoteIn
       req.onsuccess = () => {
         const res = req.result;
         if (Array.isArray(res) && res.length > 0) {
-          resolve(res);
+          resolve(expectedUid ? null : res);
         } else if (res && typeof res === 'object' && Array.isArray(res.notes) && res.notes.length > 0) {
           if (expectedUid && res.uid && res.uid !== expectedUid) {
             resolve(null);
@@ -268,9 +231,9 @@ export async function upsertNoteBodiesToLocalDb(
     }
   }
 
-  const epoch = bodyCacheEpoch;
+  const clearEpoch = dbClearEpoch;
   const db = await getDb();
-  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return;
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || clearEpoch !== dbClearEpoch) return;
 
   return new Promise((resolve) => {
     try {
@@ -290,9 +253,9 @@ export async function upsertNoteBodiesToLocalDb(
 export async function removeNoteBodiesFromLocalDb(noteIds: string[]): Promise<void> {
   if (noteIds.length === 0) return;
   for (const id of noteIds) memoryBodyMap.delete(id);
-  const epoch = bodyCacheEpoch;
+  const clearEpoch = dbClearEpoch;
   const db = await getDb();
-  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || epoch !== bodyCacheEpoch) return;
+  if (!db || !db.objectStoreNames.contains(BODY_STORE_NAME) || clearEpoch !== dbClearEpoch) return;
 
   return new Promise((resolve) => {
     try {
@@ -357,6 +320,7 @@ export async function pruneOrphanNoteBodies(
  * 로그아웃 시 로컬 인덱스 및 전체 본문 캐시 모두 삭제
  */
 export async function clearNotesLocalDb(): Promise<void> {
+  dbClearEpoch++;
   releaseNoteBodiesMemoryCache();
   const db = await getDb();
   if (!db) return;

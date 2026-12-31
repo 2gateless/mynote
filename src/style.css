@@ -655,8 +655,9 @@
     100% { transform: scale(1); background: rgba(15, 23, 36, 0.72); }
   }
 
-  /* 마크다운으로 삽입된 이미지 스타일 (중앙 정렬 및 화면 최적화) */
-  .detail-body img {
+  /* 마크다운 삽입 이미지 및 첨부 이미지 공통 스타일 (중앙 정렬 및 화면 최적화) */
+  .detail-body img,
+  .detail-img {
     width: auto;
     max-width: 100%;
     max-height: 72vh;
@@ -671,13 +672,17 @@
     box-shadow: 0 4px 18px rgba(90, 144, 176, 0.16);
     transition: transform 0.18s ease, box-shadow 0.18s ease;
   }
+  .detail-img {
+    margin: 4px auto;
+  }
   @media (hover: none) and (pointer: coarse) {
     .detail-body img,
     .detail-img {
       cursor: default;
     }
   }
-  .detail-body img:hover {
+  .detail-body img:hover,
+  .detail-img:hover {
     transform: scale(1.008);
     box-shadow: 0 6px 22px rgba(90, 144, 176, 0.28);
   }
@@ -914,24 +919,6 @@
     gap: 12px;
     justify-content: center;
   }
-  .detail-img {
-    width: auto;
-    max-width: 100%;
-    max-height: 72vh;
-    height: auto;
-    object-fit: contain;
-    border-radius: 12px;
-    border: 1.5px solid var(--sky-mid);
-    cursor: zoom-in;
-    margin: 4px auto;
-    display: block;
-    box-shadow: 0 4px 18px rgba(90, 144, 176, 0.16);
-    transition: transform 0.18s ease, box-shadow 0.18s ease;
-  }
-  .detail-img:hover {
-    transform: scale(1.008);
-    box-shadow: 0 6px 22px rgba(90, 144, 176, 0.28);
-  }
   
   /* Image Viewer (Native <dialog> Top Layer) */
   dialog.img-viewer-overlay {
@@ -1154,7 +1141,16 @@
     .img-viewer-share { padding: 8px 12px; font-size: 12.5px; }
   }
 
-  /* 이미지 다운로드 컨텍스트 메뉴 (Native Popover) */
+  /* 이미지·PDF 입력 소스 선택 및 확인 시트 */
+  .confirm-sheet {
+    background: var(--white);
+    border-radius: 20px;
+    padding: 22px 20px calc(20px + env(safe-area-inset-bottom, 0px));
+    margin: auto;
+    box-shadow: 0 12px 40px rgba(44, 74, 90, 0.24);
+    border: 1.5px solid var(--border-color);
+    animation: fadeIn 0.18s ease;
+  }
   .img-source-sheet {
     background: var(--white); border-radius: 24px 24px 0 0; padding: 22px 20px calc(22px + env(safe-area-inset-bottom, 0px));
     width: 100%; max-width: 480px;
@@ -1275,6 +1271,8 @@
     box-shadow: 0 4px 14px rgba(2, 132, 199, 0.4);
   }
   .img-crop-btn-confirm:disabled { opacity: 0.6; cursor: wait; }
+
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: translateY(0); } }
 
   /* 이미지 다운로드 컨텍스트 메뉴 (Native Popover) */
   .img-ctx-menu {
@@ -1564,7 +1562,7 @@
   .note-link-icon { font-size: 0.9em; flex-shrink: 0; }
   .note-link.broken {
     background: #EDECE8; border-color: #C8C4BC;
-    color: #9E9888; cursor: default;
+    color: #9E9888; cursor: pointer; border-style: dashed;
   }
   .note-link.broken:hover { transform: none; box-shadow: none; }
 
@@ -2081,12 +2079,6 @@
     border: 1.5px solid var(--sky-mid);
     box-shadow: 0 3px 12px rgba(90, 144, 176, 0.15);
   }
-  .search-result-body {
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
   .ai-sim-badge {
     display: inline-flex;
     align-items: center;
@@ -2149,7 +2141,6 @@
       animation: none;
     }
     dialog.modal-overlay { align-items: center; }
-    @keyframes fadeIn { from{opacity:0;transform:translateY(20px)} to{opacity:1;transform:translateY(0)} }
     .search-wrap { max-width: 480px; margin: 0 auto; }
     #ai-rag-container { max-width: 480px; margin: 8px auto 14px; }
     .user-bar { max-width: 480px; margin: 0 auto 16px; }
@@ -2171,6 +2162,7 @@
     .img-viewer-nav.prev { left: max(10px, env(safe-area-inset-left, 0px)); }
     .img-viewer-nav.next { right: max(10px, env(safe-area-inset-right, 0px)); }
     .img-viewer-bottombar { bottom: 10px; }
+    .img-viewer-slideshow,
     .img-viewer-copy,
     .img-viewer-download,
     .img-viewer-share { padding: 7px 15px; font-size: 13px; }
@@ -2271,10 +2263,6 @@
     font-size: 11.5px;
     cursor: pointer;
     text-decoration: underline;
-  }
-  .note-link.broken {
-    cursor: pointer;
-    border-style: dashed;
   }
   .ai-rag-sources {
     display: flex;

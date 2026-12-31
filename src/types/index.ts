@@ -57,9 +57,3 @@ export interface EncryptedAiConfigPayload {
   iv: string;
   cipherText: string;
 }
-
-export interface UserMeta {
-  categoryCount: Record<string, number>;
-  totalNotesCount?: number;
-  encryptedAiConfig?: EncryptedAiConfigPayload | null;
-}

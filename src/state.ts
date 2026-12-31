@@ -26,11 +26,13 @@ export interface AppState {
   // allNotesCache 갱신 시 필요 시점에만 지연 계산해 두는 파생 데이터 (검색/링크 성능용)
   searchIndex: SearchIndexEntry[] | null;
   notesByTitle: Map<string, NoteIndexItem> | null;
+  notesById: Map<string, NoteIndexItem> | null;
   sortedNotesByTitle: NoteIndexItem[] | null;
 
   // 콜백/구독 관리용 훅 및 유틸리티 매핑
   handleNoteLinkClick: ((el: HTMLElement) => void) | null;
   getNotesByTitle: (() => Map<string, NoteIndexItem>) | null;
+  getNotesById: (() => Map<string, NoteIndexItem>) | null;
   openList: ((catId: string, tag?: string | null) => void) | null;
   openImageViewer: ((url: string, initialScale?: number, galleryUrls?: string[], startIndex?: number) => void) | null;
   closeImageViewer: (() => void) | null;
@@ -50,10 +52,12 @@ export const appState: AppState = {
 
   searchIndex: null,
   notesByTitle: null,
+  notesById: null,
   sortedNotesByTitle: null,
 
   handleNoteLinkClick: null,
   getNotesByTitle: null,
+  getNotesById: null,
   openList: null,
   openImageViewer: null,
   closeImageViewer: null,

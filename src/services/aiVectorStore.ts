@@ -1,5 +1,6 @@
 // ── IndexedDB 영구 로컬 벡터 캐시 레이어 ──
 import { logIgnoredError } from '../utils/logger';
+import { createIdbOpener } from './idbUtils';
 
 const IDB_NAME = 'mynote_ai_vector_cache_db';
 const IDB_VERSION = 1;
@@ -14,53 +15,16 @@ export interface LocalVectorRecord {
   normVec?: Float32Array;
 }
 
-let idbPromise: Promise<IDBDatabase | null> | null = null;
-
-export function openVectorIdb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  if (idbPromise) return idbPromise;
-
-  idbPromise = new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
-      req.onupgradeneeded = () => {
-        const dbInst = req.result;
-        if (!dbInst.objectStoreNames.contains(IDB_STORE)) {
-          dbInst.createObjectStore(IDB_STORE, { keyPath: 'id' });
-        }
-      };
-      req.onsuccess = () => {
-        const dbInst = req.result;
-        dbInst.onclose = () => {
-          idbPromise = null;
-        };
-        dbInst.onversionchange = () => {
-          idbPromise = null;
-          try {
-            dbInst.close();
-          } catch (err) {
-            logIgnoredError('vectorIdbClose', err);
-          }
-        };
-        resolve(dbInst);
-      };
-      req.onerror = () => {
-        idbPromise = null;
-        resolve(null);
-      };
-      req.onblocked = () => {
-        logIgnoredError('vectorIdbBlocked', new Error('IndexedDB version change blocked'));
-        idbPromise = null;
-        resolve(null);
-      };
-    } catch (err) {
-      logIgnoredError('vectorIdbOpen', err);
-      idbPromise = null;
-      resolve(null);
+export const openVectorIdb = createIdbOpener(
+  IDB_NAME,
+  IDB_VERSION,
+  (dbInst) => {
+    if (!dbInst.objectStoreNames.contains(IDB_STORE)) {
+      dbInst.createObjectStore(IDB_STORE, { keyPath: 'id' });
     }
-  });
-  return idbPromise;
-}
+  },
+  'vectorIdb'
+);
 
 export async function clearAllVectorsInIdb(): Promise<void> {
   const idb = await openVectorIdb();

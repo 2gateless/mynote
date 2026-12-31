@@ -9,7 +9,8 @@ import { appState } from '../state';
 import { showToast } from '../utils/toast';
 import { logIgnoredError } from '../utils/logger';
 import { escHtml } from '../utils/formatter';
-import { openDialog, closeDialog } from './dom';
+import { STORAGE_KEY_CLOUD_SYNC_ENABLED } from '../services/aiConfig';
+import { $, openDialog, closeDialog } from './dom';
 
 const LEGACY_LOCK_PIN_STORAGE_KEY = 'mynote_lock_pin';
 const LOCK_PIN_HASH_KEY = 'mynote_lock_pin_hash_v1';
@@ -62,8 +63,6 @@ if (typeof document !== 'undefined') {
     }
   });
 }
-
-const $ = (id: string) => document.getElementById(id);
 
 // ─────────────────────────────────────────────
 // 잠금 및 대기시간 연장(24시간) 관리 헬퍼
@@ -287,11 +286,14 @@ export function shouldRestoreRemotePinFailCount(params: {
 }
 
 /**
- * subscribeUserMeta(onSnapshot)로 이미 수신한 user_meta 문서를 재사용하여
- * 추가 getDoc 네트워크 호출 없이 PIN 해시·솔트·24시간 잠금 상태를 동기화합니다.
+ * user_meta 문서와 로컬 PIN 해시·솔트·24시간 잠금·보안 알림 상태를 통합 동기화합니다.
+ * - subscribeUserMeta(실시간 스냅샷)와 syncPinFromUserMeta(getDoc) 양쪽에서 동일 규칙을 공유합니다.
  */
-export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>) {
+function reconcilePinUserMeta(uid: string, data: Record<string, any>) {
   if (!uid || !data) return;
+  const metaRef = doc(db, 'user_meta', uid);
+
+  // 1) PIN 해시 & 솔트 양방향 동기화
   if (typeof data.pinHash === 'string' && data.pinHash && typeof data.pinSalt === 'string' && data.pinSalt) {
     try {
       localStorage.setItem(LOCK_PIN_HASH_KEY, data.pinHash);
@@ -305,8 +307,25 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
     } catch (err) {
       logIgnoredError('pinHashSyncWrite', err);
     }
+  } else {
+    // 클라우드에 아직 없고 로컬에만 해시가 있다면 클라우드에 백업
+    try {
+      const localHash = localStorage.getItem(LOCK_PIN_HASH_KEY);
+      const localSalt = localStorage.getItem(LOCK_PIN_SALT_KEY);
+      const localVer = localStorage.getItem(LOCK_PIN_HASH_VER_KEY);
+      if (localHash && localSalt) {
+        setDoc(
+          metaRef,
+          { pinHash: localHash, pinSalt: localSalt, ...(localVer ? { pinHashVer: localVer } : {}) },
+          { merge: true }
+        ).catch(err => logIgnoredError('pinHashCloudBackup', err));
+      }
+    } catch (err) {
+      logIgnoredError('pinHashLocalRead', err);
+    }
   }
 
+  // 2) 24시간 잠금 만료 시각 & 실패 횟수 복원
   const now = Date.now();
   const remoteUntil = data.pinLockoutUntil
     ? (typeof data.pinLockoutUntil.toMillis === 'function' ? data.pinLockoutUntil.toMillis() : Number(data.pinLockoutUntil) || 0)
@@ -333,11 +352,7 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
   const localFails = Number(localStorage.getItem(LOCK_PIN_FAIL_COUNT_KEY) || 0);
   if (remoteUntil > 0 && remoteUntil <= now && remoteFails > 0) {
     // 만료된 원격 잠금 잔여 카운트는 서버에서도 정리하여 다음 세션 혼선 방지
-    setDoc(
-      doc(db, 'user_meta', uid),
-      { pinFailCount: 0, pinLockoutUntil: null },
-      { merge: true }
-    ).catch(() => {});
+    setDoc(metaRef, { pinFailCount: 0, pinLockoutUntil: null }, { merge: true }).catch(() => {});
   } else if (
     shouldRestoreRemotePinFailCount({
       remoteFails,
@@ -354,7 +369,7 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
     }
   }
 
-  // 타 기기 또는 이전 세션에서 5회 연속 오류 보안 잠금이 발생했다면 인앱 경고 표시 (1회)
+  // 3) 타 기기 또는 이전 세션에서 5회 연속 오류 보안 잠금이 발생했다면 인앱 경고 표시 (1회)
   const alertMs = data.lastSecurityAlertAt
     ? (typeof data.lastSecurityAlertAt.toMillis === 'function'
         ? data.lastSecurityAlertAt.toMillis()
@@ -365,7 +380,6 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
       const seenKey = 'mynote_seen_sec_alert_ms';
       const seenRaw = localStorage.getItem(seenKey);
       if (seenRaw === null) {
-        // 최초 기기 동기화 시 과거 이력은 기준점으로만 기록
         localStorage.setItem(seenKey, String(alertMs));
       } else if (alertMs > Number(seenRaw)) {
         localStorage.setItem(seenKey, String(alertMs));
@@ -376,6 +390,14 @@ export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>)
   }
 
   pinMetaSyncedUid = uid;
+}
+
+/**
+ * subscribeUserMeta(onSnapshot)로 이미 수신한 user_meta 문서를 재사용하여
+ * 추가 getDoc 네트워크 호출 없이 PIN 해시·솔트·24시간 잠금 상태를 동기화합니다.
+ */
+export function applyPinDataFromUserMeta(uid: string, data: Record<string, any>) {
+  reconcilePinUserMeta(uid, data);
 }
 
 /**
@@ -393,73 +415,7 @@ export async function syncPinFromUserMeta(force = false): Promise<void> {
       const metaRef = doc(db, 'user_meta', user.uid);
       const snap = await getDoc(metaRef);
       const data = snap.exists() ? snap.data() : {};
-
-      // 1) PIN 해시 & 솔트 동기화
-      if (typeof data.pinHash === 'string' && data.pinHash && typeof data.pinSalt === 'string' && data.pinSalt) {
-        try {
-          localStorage.setItem(LOCK_PIN_HASH_KEY, data.pinHash);
-          localStorage.setItem(LOCK_PIN_SALT_KEY, data.pinSalt);
-          if (String(data.pinHashVer || '') === PIN_HASH_VER_PBKDF2) {
-            localStorage.setItem(LOCK_PIN_HASH_VER_KEY, PIN_HASH_VER_PBKDF2);
-          } else {
-            localStorage.removeItem(LOCK_PIN_HASH_VER_KEY);
-          }
-          localStorage.removeItem(LEGACY_LOCK_PIN_STORAGE_KEY);
-        } catch { }
-      } else {
-        // 클라우드에 아직 없고 로컬에만 해시가 있다면 클라우드에 백업
-        try {
-          const localHash = localStorage.getItem(LOCK_PIN_HASH_KEY);
-          const localSalt = localStorage.getItem(LOCK_PIN_SALT_KEY);
-          const localVer = localStorage.getItem(LOCK_PIN_HASH_VER_KEY);
-          if (localHash && localSalt) {
-            await setDoc(
-              metaRef,
-              { pinHash: localHash, pinSalt: localSalt, ...(localVer ? { pinHashVer: localVer } : {}) },
-              { merge: true }
-            );
-          }
-        } catch { }
-      }
-
-      // 2) 24시간 잠금 만료 시각 & 실패 횟수 복원
-      const now = Date.now();
-      const remoteUntil = data.pinLockoutUntil
-        ? (typeof data.pinLockoutUntil.toMillis === 'function' ? data.pinLockoutUntil.toMillis() : Number(data.pinLockoutUntil) || 0)
-        : 0;
-      let localUntil = Number(localStorage.getItem(LOCK_PIN_LOCKOUT_UNTIL_KEY) || 0);
-      if (localUntil > 0 && localUntil <= now) {
-        try {
-          localStorage.removeItem(LOCK_PIN_LOCKOUT_UNTIL_KEY);
-          localStorage.removeItem(LOCK_PIN_FAIL_COUNT_KEY);
-        } catch {}
-        localUntil = 0;
-      }
-      if (remoteUntil > now && remoteUntil > localUntil) {
-        try {
-          localStorage.setItem(LOCK_PIN_LOCKOUT_UNTIL_KEY, String(remoteUntil));
-        } catch { }
-      }
-
-      const remoteFails = Number(data.pinFailCount || 0);
-      const localFails = Number(localStorage.getItem(LOCK_PIN_FAIL_COUNT_KEY) || 0);
-      if (remoteUntil > 0 && remoteUntil <= now && remoteFails > 0) {
-        setDoc(metaRef, { pinFailCount: 0, pinLockoutUntil: null }, { merge: true }).catch(() => {});
-      } else if (
-        shouldRestoreRemotePinFailCount({
-          remoteFails,
-          localFails,
-          remoteUntil,
-          localUntil,
-          nowMs: now,
-        })
-      ) {
-        try {
-          localStorage.setItem(LOCK_PIN_FAIL_COUNT_KEY, String(remoteFails));
-        } catch { }
-      }
-
-      pinMetaSyncedUid = user.uid;
+      reconcilePinUserMeta(user.uid, data);
     } catch (e) {
       console.warn('Firestore PIN 상태 동기화 실패:', e);
     } finally {
@@ -540,27 +496,30 @@ function updateModalTexts() {
   }
 }
 
-function updateLockoutUI() {
+function updateLockoutUI(onlyCountdown = false) {
   const remMs = getLockoutRemainingMs();
-  const keypad = $('pin-keypad');
-  const dotsWrap = $('pin-dots');
-  const iconEl = $('pin-modal-icon');
-  const titleEl = $('pin-modal-title');
-  const descEl = $('pin-modal-desc');
-
   if (remMs > 0) {
-    if (keypad) keypad.classList.add('locked-out');
-    if (dotsWrap) dotsWrap.style.display = 'none';
-    if (iconEl) iconEl.textContent = '🚫';
-    if (titleEl) titleEl.textContent = '암호 입력 24시간 차단됨';
-    if (descEl) {
-      const notifyNote = ALERT_WEBHOOK_URL
-        ? `<b style="color:var(--danger)">${escHtml(ALERT_EMAIL)}</b>으로 보안 경고가 통지되었습니다.`
-        : `보안 감사 로그에 기록되었습니다.`;
-      descEl.innerHTML = `암호 5회 연속 오류로 24시간 동안 잠겼습니다.<br>${notifyNote}`;
+    if (!onlyCountdown) {
+      const keypad = $('pin-keypad');
+      const dotsWrap = $('pin-dots');
+      const iconEl = $('pin-modal-icon');
+      const titleEl = $('pin-modal-title');
+      const descEl = $('pin-modal-desc');
+      if (keypad) keypad.classList.add('locked-out');
+      if (dotsWrap) dotsWrap.style.display = 'none';
+      if (iconEl) iconEl.textContent = '🚫';
+      if (titleEl) titleEl.textContent = '암호 입력 24시간 차단됨';
+      if (descEl) {
+        const notifyNote = ALERT_WEBHOOK_URL
+          ? `<b style="color:var(--danger)">${escHtml(ALERT_EMAIL)}</b>으로 보안 경고가 통지되었습니다.`
+          : `보안 감사 로그에 기록되었습니다.`;
+        descEl.innerHTML = `암호 5회 연속 오류로 24시간 동안 잠겼습니다.<br>${notifyNote}`;
+      }
     }
     setErrorMsg(`⏳ 남은 잠금 시간: ${formatRemainingTime(remMs)}`, false);
   } else {
+    const keypad = $('pin-keypad');
+    const dotsWrap = $('pin-dots');
     if (keypad) keypad.classList.remove('locked-out');
     if (dotsWrap) dotsWrap.style.display = 'flex';
     if (lockoutTimerInterval) {
@@ -574,16 +533,16 @@ function updateLockoutUI() {
 
 function startLockoutTimer() {
   if (lockoutTimerInterval) clearInterval(lockoutTimerInterval);
-  updateLockoutUI();
+  updateLockoutUI(false);
   lockoutTimerInterval = setInterval(() => {
     const rem = getLockoutRemainingMs();
     if (rem <= 0) {
       clearInterval(lockoutTimerInterval);
       lockoutTimerInterval = null;
-      updateLockoutUI();
+      updateLockoutUI(false);
       showToast('24시간 잠금이 해제되었습니다. 암호를 다시 입력해주세요.');
     } else {
-      updateLockoutUI();
+      updateLockoutUI(true);
     }
   }, 1000);
 }
@@ -644,9 +603,13 @@ function finishModal(result: boolean) {
 export function openPinModal(
   mode: PinModalMode,
   canCancel = true,
-  options?: { syncHistory?: boolean }
+  options?: { syncHistory?: boolean; verifyTitle?: string | null; verifyDesc?: string | null }
 ): Promise<boolean> {
   pinSessionToken++;
+  if (lockoutTimerInterval) {
+    clearInterval(lockoutTimerInterval);
+    lockoutTimerInterval = null;
+  }
   if (pendingResolve) {
     const prev = pendingResolve;
     pendingResolve = null;
@@ -659,7 +622,14 @@ export function openPinModal(
   firstPin = '';
   currentInput = '';
   isProcessingStep = false;
+  customVerifyTitle = options?.verifyTitle ?? null;
+  customVerifyDesc = options?.verifyDesc ?? null;
   isOpen = true;
+
+  const keypad = $('pin-keypad');
+  if (keypad) keypad.classList.remove('locked-out');
+  const dotsWrap = $('pin-dots');
+  if (dotsWrap) dotsWrap.style.display = 'flex';
 
   openDialog('pin-modal', options);
 
@@ -707,9 +677,10 @@ export async function changeLockPinFlow(): Promise<boolean> {
   }
   const hasExisting = Boolean(getStoredLockPin());
   if (hasExisting) {
-    customVerifyTitle = '현재 암호 확인';
-    customVerifyDesc = '암호를 변경하려면 먼저 현재 4자리 암호를 입력해주세요';
-    const verified = await openPinModal('verify', true);
+    const verified = await openPinModal('verify', true, {
+      verifyTitle: '현재 암호 확인',
+      verifyDesc: '암호를 변경하려면 먼저 현재 4자리 암호를 입력해주세요',
+    });
     lastVerifiedPinOnce = null;
     if (!verified) return false;
   }
@@ -725,7 +696,7 @@ export async function changeLockPinFlow(): Promise<boolean> {
     // 클라우드 암호화 동기화 중인 AI API 키는 반드시 새 PIN으로 재암호화 완료까지 대기하여 타 기기 복호화 불일치 방지
     if (newPinOnce && appState.currentUser) {
       try {
-        if (localStorage.getItem('mynote_ai_cloud_sync_enabled') === '1') {
+        if (localStorage.getItem(STORAGE_KEY_CLOUD_SYNC_ENABLED) === '1') {
           const ai = await import('../services/ai');
           let key = ai.getGeminiApiKey();
           let proxy = ai.getAiProxyUrl();
@@ -752,10 +723,13 @@ export async function requestVerifiedPin(titleText?: string, descText?: string):
     await syncPinFromUserMeta();
   }
   lastVerifiedPinOnce = null;
-  customVerifyTitle = titleText || null;
-  customVerifyDesc = descText || null;
   const savedPin = getStoredLockPin();
-  const ok = !savedPin ? await openPinModal('setup', true) : await openPinModal('verify', true);
+  const ok = !savedPin
+    ? await openPinModal('setup', true)
+    : await openPinModal('verify', true, {
+        verifyTitle: titleText || null,
+        verifyDesc: descText || null,
+      });
   const pin = ok ? lastVerifiedPinOnce : null;
   lastVerifiedPinOnce = null;
   return pin;

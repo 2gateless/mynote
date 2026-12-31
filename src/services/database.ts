@@ -19,13 +19,14 @@ import { db } from './firebase';
 import { appState } from '../state';
 import { Note, NoteIndexItem } from '../types';
 import {
-  extractWikiLinks,
   normalizeWikiLinkKey,
   replaceRenamedWikiLinks,
   toMillis
 } from '../utils/formatter';
 import {
   getCachedBodyRecord,
+  hydrateNoteBodiesFromLocalDb,
+  isNoteBodiesMemoryHydrated,
   upsertNoteBodiesToLocalDb
 } from './notesCache';
 import { logIgnoredError } from '../utils/logger';
@@ -446,9 +447,6 @@ export async function updateNoteWithIndex(
           t.set(noteRef, restorePayload);
         }
         const countUpdates: Record<string, any> = {};
-        if (!noteSnap.exists()) {
-          countUpdates.totalNotesCount = increment(1);
-        }
 
         allCats.forEach((c) => {
           const state = shardStates.get(c) || { notes: [], prevShardCount: 1, exists: false };
@@ -469,8 +467,15 @@ export async function updateNoteWithIndex(
           }
         });
 
+        const metaPayload: Record<string, any> = {};
         if (Object.keys(countUpdates).length > 0) {
-          t.set(metaRefOf(uid), { categoryCount: countUpdates }, { merge: true });
+          metaPayload.categoryCount = countUpdates;
+        }
+        if (!noteSnap.exists()) {
+          metaPayload.totalNotesCount = increment(1);
+        }
+        if (Object.keys(metaPayload).length > 0) {
+          t.set(metaRefOf(uid), metaPayload, { merge: true });
         }
       });
     } catch (err) {
@@ -494,11 +499,11 @@ export async function updateNoteWithIndex(
   return { updatedAt: nowTs };
 }
 
-// 백그라운드 AI 요약·태깅 보강 시 카테고리 샤드 인덱스 내 지정 필드만 부분 동기화
+// 백그라운드 AI 요약·태깅·임베딩 보강 시 카테고리 샤드 인덱스 내 지정 필드만 부분 동기화
 export async function updateNoteIndexFieldsMeta(
   noteId: string,
   categories: string[],
-  fields: Partial<Pick<NoteIndexItem, 'keywords' | 'summary' | 'tags' | 'tag'>>
+  fields: Partial<Pick<NoteIndexItem, 'keywords' | 'summary' | 'tags' | 'tag' | 'embeddingModel' | 'embeddingUpdatedAt'>>
 ) {
   if (!appState.currentUser || !noteId) return;
   const uid = appState.currentUser.uid;
@@ -542,36 +547,12 @@ export async function updateNoteIndexEmbeddingMeta(
   embeddingModel: string | null,
   embeddingUpdatedAt: Timestamp | null
 ) {
-  if (!appState.currentUser || !noteId) return;
-  const uid = appState.currentUser.uid;
-  const targetCats = Array.from(new Set(categories.filter(c => c && c in CATEGORIES)));
-  if (targetCats.length === 0) return;
-
-  await runTransaction(db, async (t) => {
-    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
-    targetCats.forEach((c) => {
-      const state = shardStates.get(c);
-      if (!state || !state.exists) return;
-      let changed = false;
-      const updatedList = state.notes.map(item => {
-        if (item.id !== noteId) return item;
-        changed = true;
-        return {
-          ...item,
-          embeddingModel,
-          embeddingUpdatedAt
-        };
-      });
-      if (changed) {
-        writeCategoryShardsInTx(t, uid, c, updatedList, state.prevShardCount);
-      }
-    });
-  });
+  return updateNoteIndexFieldsMeta(noteId, categories, { embeddingModel, embeddingUpdatedAt });
 }
 
 /**
  * 일괄 임베딩 완료 후 notes 전체 컬렉션을 다시 읽지 않고(추가 읽기 0건),
- * 변경된 카테고리 인덱스 샤드들의 임베딩 메타데이터만 한 번에 일괄 갱신합니다.
+ * 변경된 카테고리 인덱스 샤드들의 임베딩 메타데이터만 카테고리별 트랜잭션으로 안전하게 일괄 갱신합니다.
  */
 export async function batchUpdateNoteIndexEmbeddingMeta(
   updatesByNoteId: Map<string, { categories: string[]; embeddingModel: string | null; embeddingUpdatedAt: Timestamp | null }>
@@ -587,11 +568,13 @@ export async function batchUpdateNoteIndexEmbeddingMeta(
   const targetCats = Array.from(touchedCatsSet);
   if (targetCats.length === 0) return;
 
-  await runTransaction(db, async (t) => {
-    const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
-    for (const c of targetCats) {
+  // 다수 카테고리 전체 샤드를 1개 트랜잭션에 몰아 10MiB 한도·경합을 유발하지 않도록 카테고리별 독립 트랜잭션으로 갱신
+  for (const c of targetCats) {
+    if (appState.currentUser?.uid !== uid) break;
+    await runTransaction(db, async (t) => {
+      const shardStates = await readCategoryShardsInTx(t, uid, [c]);
       const state = shardStates.get(c);
-      if (!state || !state.exists) continue;
+      if (!state || !state.exists) return;
       let changed = false;
       const updatedList = state.notes.map(item => {
         const upd = updatesByNoteId.get(item.id);
@@ -606,8 +589,8 @@ export async function batchUpdateNoteIndexEmbeddingMeta(
       if (changed) {
         writeCategoryShardsInTx(t, uid, c, updatedList, state.prevShardCount);
       }
-    }
-  });
+    });
+  }
 }
 
 // 메모 삭제: 메모 문서 + 속해 있던 모든 카테고리 샤드 인덱스 + 카운트를 하나의 트랜잭션으로 처리 (오프라인 시 로컬 캐시 배치 폴백)
@@ -690,6 +673,7 @@ export async function fetchAllUserNotesForExport(includeLocked: boolean): Promis
       tag: data.tag || null,
       tags: getNoteTags(data),
       body: data.body || '',
+      summary: typeof data.summary === 'string' ? data.summary : '',
       images: Array.isArray(data.images) ? data.images : [],
       keywords: data.keywords || '',
       pinned: !!data.pinned,
@@ -881,26 +865,24 @@ export function migrateLegacyTagsOnce(currentIndexNotes?: NoteIndexItem[]): Prom
       if (aborted) return 0;
 
       if (entries.length > 0 || hasAnyInIndex) {
-        if (appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) return 0;
         const targetCats = Array.from(touchedCats).filter(c => c in CATEGORIES);
-        if (targetCats.length > 0) {
+        for (const c of targetCats) {
+          if (appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) return 0;
           await runTransaction(db, async (t) => {
-            const shardStates = await readCategoryShardsInTx(t, uid, targetCats);
-            for (const c of targetCats) {
-              const state = shardStates.get(c);
-              if (!state || !state.exists) continue;
-              if (!state.notes.some(hasRawLegacyTag)) continue;
-              const updatedNotes = state.notes.map(item => {
-                if (!hasRawLegacyTag(item)) return item;
-                const normalizedTags = getNoteTags(item);
-                return {
-                  ...item,
-                  tag: normalizedTags[0] || '',
-                  tags: normalizedTags,
-                };
-              });
-              writeCategoryShardsInTx(t, uid, c, updatedNotes, state.prevShardCount);
-            }
+            const shardStates = await readCategoryShardsInTx(t, uid, [c]);
+            const state = shardStates.get(c);
+            if (!state || !state.exists) return;
+            if (!state.notes.some(hasRawLegacyTag)) return;
+            const updatedNotes = state.notes.map(item => {
+              if (!hasRawLegacyTag(item)) return item;
+              const normalizedTags = getNoteTags(item);
+              return {
+                ...item,
+                tag: normalizedTags[0] || '',
+                tags: normalizedTags,
+              };
+            });
+            writeCategoryShardsInTx(t, uid, c, updatedNotes, state.prevShardCount);
           });
         }
       }
@@ -943,6 +925,14 @@ export function syncMissingNoteBodiesForSearch(): Promise<boolean> {
     try {
       const allItems = appState.allNotesCache || [];
       if (allItems.length === 0) return false;
+
+      // RAM 본문 맵이 아직 복원되지 않은 상태에서 실행되면 전체 장문 메모가 캐시 미스로 오판되어 Firestore를 대량 재조회하므로 선복원 보장
+      if (!isNoteBodiesMemoryHydrated()) {
+        await hydrateNoteBodiesFromLocalDb(uid);
+        if (!isNoteBodiesMemoryHydrated() || appState.currentUser?.uid !== uid || isEditorModalCurrentlyOpen()) {
+          return false;
+        }
+      }
 
       const missingIds: string[] = [];
       const shortItemsToSeed: Array<{ id: string; body: string; locked: boolean; updatedMs: number }> = [];
@@ -1063,12 +1053,13 @@ export async function syncUserMetaCounts(categoryCount: Record<string, number>, 
 function subscribeCategoryShardsInternal(
   uid: string,
   catId: string,
-  onChange: (notes: NoteIndexItem[]) => void,
+  onChange: (notes: NoteIndexItem[], hasShardError?: boolean) => void,
   onError?: (err: Error) => void
 ): () => void {
   let activeShardCount = 1;
   const shardNotes = new Map<number, NoteIndexItem[]>();
   const loadedShards = new Set<number>();
+  const erroredShards = new Set<number>();
   const overflowUnsubs = new Map<number, () => void>();
   let isDisposed = false;
 
@@ -1081,7 +1072,7 @@ function subscribeCategoryShardsInternal(
     for (let s = 0; s < activeShardCount; s++) {
       mergedLists.push(shardNotes.get(s) || []);
     }
-    onChange(dedupeIndexItems(mergedLists.flat()));
+    onChange(dedupeIndexItems(mergedLists.flat()), erroredShards.size > 0);
   };
 
   const syncOverflowListeners = (nextShardCount: number) => {
@@ -1092,6 +1083,7 @@ function subscribeCategoryShardsInternal(
         overflowUnsubs.delete(s);
         shardNotes.delete(s);
         loadedShards.delete(s);
+        erroredShards.delete(s);
       }
     }
     // 새로 늘어난 오버플로우 샤드 구독 추가
@@ -1104,6 +1096,7 @@ function subscribeCategoryShardsInternal(
           if (isDisposed) return;
           shardNotes.set(shardIdx, snap.exists() ? (snap.data()?.notes || []) : []);
           loadedShards.add(shardIdx);
+          erroredShards.delete(shardIdx);
           emitIfReady();
         },
         err => {
@@ -1111,6 +1104,7 @@ function subscribeCategoryShardsInternal(
           console.warn(`오버플로우 샤드 구독 오류 (${catId}__s${shardIdx}):`, err);
           overflowUnsubs.delete(shardIdx);
           loadedShards.add(shardIdx);
+          erroredShards.add(shardIdx);
           onError?.(err);
           emitIfReady();
         }
@@ -1209,7 +1203,7 @@ export function subscribeAllNotes(
             ...newer,
             categories: mergedCats,
             locked: isAnyLocked,
-            ...(isAnyLocked ? { snippet: '', links: [] } : {}),
+            ...(isAnyLocked ? { snippet: '', summary: '', links: [] } : {}),
           };
           if (!isAnyLocked && (!cloned.links || cloned.links.length === 0) && Array.isArray(older.links) && older.links.length > 0) {
             cloned.links = older.links;
@@ -1237,9 +1231,10 @@ export function subscribeAllNotes(
     subscribeCategoryShardsInternal(
       uid,
       cat,
-      notes => {
+      (notes, hasShardError) => {
         perCategory[cat] = notes;
-        erroredCats.delete(cat);
+        if (hasShardError) erroredCats.add(cat);
+        else erroredCats.delete(cat);
         initialLoaded.add(cat);
         scheduleNotifyIfReady();
       },
@@ -1307,6 +1302,7 @@ export interface ParsedBackupNoteEntry {
   tags: string[];
   keywords: string;
   body: string;
+  summary: string;
   pinned: boolean;
   pinnedAtMs: number | null;
   locked: boolean;
@@ -1372,6 +1368,7 @@ export function parseBackupNotesJson(rawJsonText: string): ParsedBackupNoteEntry
       .slice(0, 50);
     const tag = tags[0] || null;
     const keywords = typeof item.keywords === 'string' ? item.keywords.slice(0, 500) : '';
+    const summary = typeof item.summary === 'string' ? item.summary.slice(0, 500) : '';
     const images = Array.isArray(item.images)
       ? item.images
           .filter((img: unknown): img is { url: string; path?: unknown } =>
@@ -1390,6 +1387,7 @@ export function parseBackupNotesJson(rawJsonText: string): ParsedBackupNoteEntry
       tags,
       keywords,
       body,
+      summary,
       pinned: Boolean(item.pinned),
       pinnedAtMs: extractBackupMillis(item.pinnedAtMs ?? item.pinnedAt),
       locked: Boolean(item.locked),
@@ -1490,6 +1488,7 @@ export async function importNotesFromBackupJson(rawJsonText: string): Promise<{
           tags: entry.tags,
           keywords: entry.keywords,
           body: entry.body,
+          ...(entry.summary && !entry.locked ? { summary: entry.summary } : {}),
           images: entry.images,
           pinned: entry.pinned,
           pinnedAt,

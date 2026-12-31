@@ -281,6 +281,38 @@ export async function syncAiConfigFromUserMeta(
   }
 }
 
+export function syncAiMetaFlagsToLocal(rawMeta: Record<string, any> | null | undefined): void {
+  if (!rawMeta) return;
+  try {
+    if (rawMeta.encryptedAiConfig && typeof rawMeta.encryptedAiConfig.cipherText === 'string') {
+      localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
+      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
+      return;
+    }
+    if (rawMeta.encryptedAiConfig === null) {
+      localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
+      localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
+    }
+    if (typeof rawMeta.geminiApiKey === 'string' && rawMeta.geminiApiKey.trim() && !localStorage.getItem(STORAGE_KEY_API)) {
+      localStorage.setItem(STORAGE_KEY_API, rawMeta.geminiApiKey.trim());
+      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
+    }
+    if (typeof rawMeta.aiProxyUrl === 'string' && rawMeta.aiProxyUrl.trim() && !localStorage.getItem(STORAGE_KEY_PROXY)) {
+      localStorage.setItem(STORAGE_KEY_PROXY, rawMeta.aiProxyUrl.trim());
+      localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
+    }
+  } catch {}
+}
+
+export function clearAiConfigLocalStorage(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY_API);
+    localStorage.removeItem(STORAGE_KEY_PROXY);
+    localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
+    localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
+  } catch {}
+}
+
 export async function applyAiConfigFromMeta(
   data: Record<string, any> | null | undefined,
   uid: string,

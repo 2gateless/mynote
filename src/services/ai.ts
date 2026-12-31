@@ -33,9 +33,10 @@ import {
   isAbortError,
   throwIfAborted,
   sleep,
-  extractVisibleTextFromParts,
   postGeminiWithRetry as postGeminiWithRetryClient,
   streamGenerateContentSse,
+  generateContentOnce,
+  postAiProxyGenerate,
   type GeminiContentMessage,
   type GeminiContentPart,
 } from './aiGeminiClient';
@@ -43,7 +44,6 @@ import {
 export { isAbortError };
 
 import {
-  openVectorIdb,
   clearAllVectorsInIdb,
   loadVectorsFromIdb as loadVectorsFromIdbStore,
   putVectorsToIdb as putVectorsToIdbStore,
@@ -51,15 +51,12 @@ import {
   deleteVectorsFromIdb,
   type LocalVectorRecord,
 } from './aiVectorStore';
+import { getAdaptiveIdleEvictMs } from './idbUtils';
 import { yieldToMain } from '../ui/dom';
 import { logIgnoredError } from '../utils/logger';
 import { countSearchTokenOccurrences, fmtDate, isAlnumSearchToken, stripMarkupForSearch, toMillis } from '../utils/formatter';
 import { Note, NoteIndexItem } from '../types';
 import {
-  STORAGE_KEY_API,
-  STORAGE_KEY_PROXY,
-  STORAGE_KEY_CLOUD_SYNC_ENABLED,
-  STORAGE_KEY_HAS_CLOUD_ENC_CFG,
   bytesToBase64,
   encryptAiConfigWithPin,
   decryptAiConfigWithPin,
@@ -73,7 +70,8 @@ import {
   requireApiKey,
   saveAiConfig,
   syncAiConfigFromUserMeta,
-  applyAiConfigFromMeta
+  applyAiConfigFromMeta,
+  clearAiConfigLocalStorage
 } from './aiConfig';
 import {
   cleanTextForEmbedding,
@@ -160,10 +158,13 @@ const FLASH_MODELS = [
 ];
 
 // 성공한 생성 모델을 localStorage에 영속 캐시하여 재접속 시에도 폴백 지연 없이 즉시 사용
+// (ListModels 동적 폴백으로 발견된 Flash 계열 모델도 재사용 허용)
 function loadCachedFlashModel(): string | null {
   try {
     const saved = localStorage.getItem(STORAGE_KEY_FLASH_MODEL);
-    return saved && FLASH_MODELS.includes(saved) ? saved : null;
+    if (!saved) return null;
+    if (FLASH_MODELS.includes(saved)) return saved;
+    return /flash/i.test(saved) && !/embedding|imagen|veo|tts|audio/i.test(saved) ? saved : null;
   } catch {
     return null;
   }
@@ -227,23 +228,39 @@ export interface SemanticSearchResult {
 
 // 상위 매칭된 메모의 RAG 원문 컨텍스트용 경량 LRU 캐시 (최대 12건 · 전체 본문을 벡터 DB에 중복 저장하지 않음)
 const RAG_TOP_BODY_CACHE_MAX = 12;
-const ragTopBodyCache = new Map<string, string>();
+const ragTopBodyCache = new Map<string, { body: string; updatedMs: number }>();
 
-function rememberRagTopBody(noteId: string, body: string) {
+function rememberRagTopBody(noteId: string, body: string, updatedMs = Date.now()) {
   if (!noteId || !body) return;
   if (ragTopBodyCache.has(noteId)) ragTopBodyCache.delete(noteId);
-  ragTopBodyCache.set(noteId, body);
+  ragTopBodyCache.set(noteId, { body, updatedMs });
   if (ragTopBodyCache.size > RAG_TOP_BODY_CACHE_MAX) {
     const oldest = ragTopBodyCache.keys().next().value;
     if (oldest) ragTopBodyCache.delete(oldest);
   }
 }
 
+function getRagTopBody(noteId: string, minUpdatedMs = 0): string | undefined {
+  const entry = ragTopBodyCache.get(noteId);
+  if (!entry) return undefined;
+  if (minUpdatedMs > 0 && entry.updatedMs < minUpdatedMs) {
+    ragTopBodyCache.delete(noteId);
+    return undefined;
+  }
+  return entry.body;
+}
+
+/** 타 기기·실시간 수정 감지 시 RAG 원문 LRU 캐시의 구버전 본문을 즉시 무효화합니다. */
+export function invalidateRagBodyCache(noteId: string): void {
+  if (noteId) ragTopBodyCache.delete(noteId);
+}
+
 // Firestore 메모 데이터 → 로컬 벡터 레코드 (현재 버전 임베딩이 아니면 null, 본문은 중복 보관하지 않음)
 function toVectorRecord(id: string, uid: string, data: any): LocalVectorRecord | null {
   if (!isCurrentEmbedding(data?.embeddingModel, data?.embedding)) return null;
+  const updatedMs = toMillis(data.updatedAt) || toMillis(data.embeddingUpdatedAt) || Date.now();
   if (!data.locked && typeof data.body === 'string' && data.body) {
-    rememberRagTopBody(id, data.body);
+    rememberRagTopBody(id, data.body, updatedMs);
   }
   return {
     id,
@@ -274,6 +291,7 @@ let memoryVectorUid: string | null = null;
 let vectorCacheEpoch = 0;
 // 레거시 인덱스(embeddingModel 누락) 문서를 1회 확인한 뒤 구버전임이 판명되면 세션 중 반복 getDocs를 방지하는 맵 (idxEmbMs 기준 재확인 허용)
 const checkedNonCurrentIds = new Map<string, number>();
+let idbLoadState: { uid: string; epoch: number; promise: Promise<Map<string, LocalVectorRecord>> } | null = null;
 let syncState: { uid: string; epoch: number; promise: Promise<Map<string, LocalVectorRecord>> } | null = null;
 
 function isEditorModalOpenInDom(): boolean {
@@ -298,6 +316,7 @@ export async function clearAiLocalCache(clearCredentials = false): Promise<void>
   checkedNonCurrentIds.clear();
   queryEmbeddingCache.clear();
   cachedWorkingFlashModel = null;
+  idbLoadState = null;
   syncState = null;
 
   try {
@@ -315,10 +334,7 @@ export async function clearAiLocalCache(clearCredentials = false): Promise<void>
       }
     });
     if (clearCredentials) {
-      localStorage.removeItem(STORAGE_KEY_API);
-      localStorage.removeItem(STORAGE_KEY_PROXY);
-      localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
-      localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
+      clearAiConfigLocalStorage();
     }
   } catch (e) {}
 }
@@ -551,7 +567,7 @@ export function upsertVectorNoteCache(note: Note) {
   if (note.locked) {
     ragTopBodyCache.delete(note.id);
   } else if (typeof note.body === 'string' && note.body) {
-    rememberRagTopBody(note.id, note.body);
+    rememberRagTopBody(note.id, note.body, toMillis(note.updatedAt) || Date.now());
   }
 
   const rec: LocalVectorRecord = {
@@ -586,16 +602,6 @@ export function removeVectorNoteCache(noteId: string) {
 }
 
 // AI 검색·챗봇 미사용 시 힙 메모리를 자동 반납하기 위한 적응형 유휴 해제 타이머 (모바일/저사양 45초, 데스크톱 90초)
-function getAdaptiveVectorEvictMs(): number {
-  if (typeof navigator !== 'undefined') {
-    const devMem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-    if (typeof devMem === 'number' && devMem <= 4) return 45_000;
-  }
-  if (typeof window !== 'undefined' && window.innerWidth < 768) {
-    return 45_000;
-  }
-  return 90_000;
-}
 let vectorEvictTimer: ReturnType<typeof setTimeout> | null = null;
 
 function scheduleVectorMemoryEviction() {
@@ -603,7 +609,7 @@ function scheduleVectorMemoryEviction() {
   vectorEvictTimer = setTimeout(() => {
     vectorEvictTimer = null;
     releaseVectorMemoryCache();
-  }, getAdaptiveVectorEvictMs());
+  }, getAdaptiveIdleEvictMs());
 }
 
 /**
@@ -618,7 +624,38 @@ export function releaseVectorMemoryCache() {
   }
   memoryVectorMap = null;
   memoryVectorUid = null;
+  idbLoadState = null;
   ragTopBodyCache.clear();
+}
+
+function getOrLoadMemoryVectorsFromIdb(
+  uid: string,
+  epoch: number,
+  isStale: () => boolean
+): Promise<Map<string, LocalVectorRecord>> {
+  if (memoryVectorMap && memoryVectorUid === uid) {
+    scheduleVectorMemoryEviction();
+    return Promise.resolve(memoryVectorMap);
+  }
+  if (idbLoadState && idbLoadState.uid === uid && idbLoadState.epoch === epoch) {
+    return idbLoadState.promise;
+  }
+  const p = loadVectorsFromIdb(uid, isStale)
+    .then(loaded => {
+      if (!isStale() && !isEditorModalOpenInDom()) {
+        memoryVectorMap = loaded;
+        memoryVectorUid = uid;
+        scheduleVectorMemoryEviction();
+      }
+      return loaded;
+    })
+    .finally(() => {
+      if (idbLoadState?.promise === p) {
+        idbLoadState = null;
+      }
+    });
+  idbLoadState = { uid, epoch, promise: p };
+  return p;
 }
 
 /**
@@ -631,18 +668,8 @@ async function ensureLocalVectorsSynced(allowStaleLocal = false): Promise<Map<st
 
   const epoch = vectorCacheEpoch;
   const isStale = () => appState.currentUser?.uid !== uid || epoch !== vectorCacheEpoch;
-  // 인메모리 맵이 비어 있으면 먼저 로컬 IndexedDB에서 복원 (네트워크 읽기 0건)
-  let activeMap = memoryVectorMap && memoryVectorUid === uid ? memoryVectorMap : null;
-  if (!activeMap) {
-    activeMap = await loadVectorsFromIdb(uid, isStale);
-    if (!isStale() && !isEditorModalOpenInDom()) {
-      memoryVectorMap = activeMap;
-      memoryVectorUid = uid;
-      scheduleVectorMemoryEviction();
-    }
-  } else {
-    scheduleVectorMemoryEviction();
-  }
+  // 인메모리 맵이 비어 있으면 먼저 로컬 IndexedDB에서 복원 (동시 호출 시 단일 커서 스캔 공유)
+  const activeMap = await getOrLoadMemoryVectorsFromIdb(uid, epoch, isStale);
 
   const startSync = () => {
     const p = doEnsureLocalVectorsSynced(uid, epoch).finally(() => {
@@ -676,15 +703,7 @@ async function doEnsureLocalVectorsSynced(
 ): Promise<Map<string, LocalVectorRecord>> {
   const isStale = () => appState.currentUser?.uid !== uid || epoch !== vectorCacheEpoch;
   // 1) 인메모리 맵이 비어 있으면 먼저 로컬 IndexedDB에서 복원 (네트워크 읽기 0건)
-  let activeMap = memoryVectorMap && memoryVectorUid === uid ? memoryVectorMap : null;
-  if (!activeMap) {
-    activeMap = await loadVectorsFromIdb(uid, isStale);
-    if (!isStale() && !isEditorModalOpenInDom()) {
-      memoryVectorMap = activeMap;
-      memoryVectorUid = uid;
-      scheduleVectorMemoryEviction();
-    }
-  }
+  const activeMap = await getOrLoadMemoryVectorsFromIdb(uid, epoch, isStale);
 
   if (isStale() || isEditorModalOpenInDom()) {
     return activeMap;
@@ -868,24 +887,28 @@ export async function hydrateTopSearchResults(
   if (topResults.length === 0) return;
 
   const sliceTargets = topResults.slice(0, Math.max(1, maxHydrateCount));
-  const vectorMap = memoryVectorMap || (await ensureLocalVectorsSynced(true));
+  const uid = appState.currentUser?.uid || '';
+  const vectorMap =
+    memoryVectorMap && memoryVectorUid === uid
+      ? memoryVectorMap
+      : await ensureLocalVectorsSynced(true);
   throwIfAborted(signal);
 
   const updatedForIdb: LocalVectorRecord[] = [];
-  const uid = appState.currentUser?.uid || '';
   const needFetchItems: SemanticSearchResult[] = [];
 
   for (const resItem of sliceTargets) {
     const n = resItem.note;
     if (!n.id || n.locked) continue;
-    const cachedRagBody = ragTopBodyCache.get(n.id);
+    const minUpdatedMs = toMillis(n.updatedAt) || 0;
+    const cachedRagBody = getRagTopBody(n.id, minUpdatedMs);
     if (cachedRagBody !== undefined) {
       n.body = cachedRagBody;
       continue;
     }
     // 인덱스 스니펫이 200자 미만이면 잘린 부분이 없으므로 Firestore 조회 불필요
     if ((n.body || '').length < 200) {
-      if (n.body) rememberRagTopBody(n.id, n.body);
+      if (n.body) rememberRagTopBody(n.id, n.body, minUpdatedMs || Date.now());
       continue;
     }
     needFetchItems.push(resItem);
@@ -900,7 +923,11 @@ export async function hydrateTopSearchResults(
       return;
     }
     targetNote.body = fullNote.body;
-    rememberRagTopBody(targetNote.id!, fullNote.body);
+    rememberRagTopBody(
+      targetNote.id!,
+      fullNote.body,
+      toMillis(fullNote.updatedAt) || toMillis(targetNote.updatedAt) || Date.now()
+    );
     if (!vectorMap.has(targetNote.id!) && isCurrentEmbedding(fullNote.embeddingModel, fullNote.embedding)) {
       const newRec: LocalVectorRecord = {
         id: targetNote.id!,
@@ -1127,7 +1154,7 @@ export async function semanticSearchNotes(
 
     if (!isLocked) {
       const preCleanedLower = getCachedPlainBodyLower(idxItem.id);
-      const cachedRag = ragTopBodyCache.get(idxItem.id);
+      const cachedRag = getRagTopBody(idxItem.id, toMillis(idxItem.updatedAt) || 0);
       const rawBody = preCleanedLower !== undefined
         ? preCleanedLower
         : (cachedRag !== undefined ? cachedRag : snippetLower);
@@ -1304,8 +1331,10 @@ export async function semanticSearchNotes(
   });
 
   // ④ 2단계 경량 근접도·구문 리랭킹: 1차 정렬 후 상위 후보의 순위를 정밀 보정
+  // (상위 rerankLimit 구간에 양수 보너스만 가산하므로 해당 슬라이스만 부분 재정렬해도 전체 순위가 정확히 보존됨)
   scored.sort((a, b) => b.score - a.score);
   const rerankLimit = Math.min(options?.broadMode ? 24 : 15, scored.length);
+  let anyReranked = false;
   for (let i = 0; i < rerankLimit; i++) {
     const item = scored[i];
     if (item.score < 0.33 || item.isLocked) continue;
@@ -1318,9 +1347,15 @@ export async function semanticSearchNotes(
     );
     if (proxBonus > 0) {
       item.score = Math.min(0.999, item.score + proxBonus);
+      anyReranked = true;
     }
   }
-  scored.sort((a, b) => b.score - a.score);
+  if (anyReranked && rerankLimit > 1) {
+    const topReranked = scored.slice(0, rerankLimit).sort((a, b) => b.score - a.score);
+    for (let i = 0; i < rerankLimit; i++) {
+      scored[i] = topReranked[i];
+    }
+  }
 
   const bestScore = scored[0]?.score || 0;
   const isBroad = Boolean(options?.broadMode);
@@ -1357,7 +1392,7 @@ export async function semanticSearchNotes(
       tag: idxItem.tag || '',
       tags: getNoteTags(idxItem),
       // 잠금 메모는 본문을 비워 두고, 일반 메모는 로컬 RAG 캐시 본문 우선 → 없으면 인덱스 snippet(200자) 사용
-      body: isLocked ? '' : (ragTopBodyCache.get(idxItem.id) ?? (idxItem.snippet || '')),
+      body: isLocked ? '' : (getRagTopBody(idxItem.id, toMillis(idxItem.updatedAt) || 0) ?? (idxItem.snippet || '')),
       keywords: idxItem.keywords || '',
       locked: isLocked,
       pinned: !!idxItem.pinned,
@@ -1495,22 +1530,14 @@ export async function generateRagAnswerStream(
   const proxyUrl = getAiProxyUrl();
   if (proxyUrl) {
     const idToken = await auth.currentUser?.getIdToken();
-    throwIfAborted(signal);
-    const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
-      },
-      body: JSON.stringify({ systemInstruction, prompt: promptText }),
-      signal
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`AI 추론 프록시 오류 (${res.status}): ${errText}`);
-    }
-    const data = await res.json();
-    const answer = data?.text || data?.answer || '답변을 생성하지 못했습니다.';
+    const answer =
+      (await postAiProxyGenerate(
+        proxyUrl,
+        { systemInstruction, prompt: promptText },
+        idToken,
+        signal,
+        'AI 추론 프록시 오류'
+      )) || '답변을 생성하지 못했습니다.';
     throwIfAborted(signal);
     onChunk?.(answer);
     return answer;
@@ -1596,25 +1623,15 @@ export async function generateRagAnswer(
   const proxyUrl = getAiProxyUrl();
   if (proxyUrl) {
     const idToken = await auth.currentUser?.getIdToken();
-    throwIfAborted(signal);
-    const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
-      },
-      body: JSON.stringify({
-        systemInstruction,
-        prompt: promptText
-      }),
-      signal
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`AI 추론 프록시 오류 (${res.status}): ${errText}`);
-    }
-    const data = await res.json();
-    return data?.text || data?.answer || '답변을 생성하지 못했습니다.';
+    return (
+      (await postAiProxyGenerate(
+        proxyUrl,
+        { systemInstruction, prompt: promptText },
+        idToken,
+        signal,
+        'AI 추론 프록시 오류'
+      )) || '답변을 생성하지 못했습니다.'
+    );
   }
 
   const apiKey = getGeminiApiKey();
@@ -1622,81 +1639,25 @@ export async function generateRagAnswer(
     throw new Error('Gemini API 키가 설정되지 않았습니다.');
   }
 
-  // 단일 모델로 generateContent 호출하는 내부 헬퍼 (일시적 429/503 시 1회 짧은 재시도 포함)
-  const tryGenerateWithModel = async (
-    modelName: string
-  ): Promise<{ ok: boolean; status: number; answer?: string; errorMsg?: string; fatal?: boolean }> => {
-    const cleanModel = modelName.replace(/^models\//, '');
-    const url = `${GEMINI_API_BASE}/models/${cleanModel}:generateContent`;
-
-    let useThinkingDisabled = true;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      throwIfAborted(signal);
-      const genCfg = buildRagGenerationConfig(cleanModel, useThinkingDisabled);
-      if (promptOverride?.maxOutputTokens) {
-        genCfg.maxOutputTokens = promptOverride.maxOutputTokens;
-      }
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: buildGeminiHeaders(apiKey, true),
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: systemInstruction }]
-          },
-          contents: promptOverride
-            ? promptOverride.contents
-            : [
-                {
-                  role: 'user',
-                  parts: [{ text: promptText }]
-                }
-              ],
-          generationConfig: genCfg
-        }),
-        signal
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
-        if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
-          useThinkingDisabled = false;
-          continue;
+  // 단일 모델로 generateContent 호출하는 내부 헬퍼 (공통 클라이언트 위임)
+  const tryGenerateWithModel = (modelName: string) =>
+    generateContentOnce({
+      modelName,
+      apiKey,
+      systemInstruction,
+      contents: promptOverride
+        ? promptOverride.contents
+        : [{ role: 'user', parts: [{ text: promptText }] }],
+      buildGenerationConfig: (cleanModel, disableThinking) => {
+        const genCfg = buildRagGenerationConfig(cleanModel, disableThinking);
+        if (promptOverride?.maxOutputTokens) {
+          genCfg.maxOutputTokens = promptOverride.maxOutputTokens;
         }
-        if (isSpendingCapErrorMessage(errorMsg)) {
-          throw new Error(SPENDING_CAP_USER_MSG);
-        }
-        if ((res.status === 429 || res.status === 503) && attempt === 0) {
-          await sleep(1500, signal);
-          continue;
-        }
-        // 401(잘못된 키) 또는 403(권한 없음)은 다른 모델을 시도해도 해결되지 않으므로 치명적 오류로 즉시 중단
-        const fatal = res.status === 401 || res.status === 403;
-        return {
-          ok: false,
-          status: res.status,
-          errorMsg,
-          fatal
-        };
-      }
-
-      const json = await res.json();
-      const parts = json?.candidates?.[0]?.content?.parts || [];
-      const answer = extractVisibleTextFromParts(parts).trim();
-
-      if (!answer) {
-        return {
-          ok: false,
-          status: 200,
-          errorMsg: `모델(${cleanModel})이 빈 응답을 반환했습니다.`
-        };
-      }
-
-      return { ok: true, status: 200, answer };
-    }
-
-    return { ok: false, status: 503, errorMsg: `${cleanModel} 재시도 초과` };
-  };
+        return genCfg;
+      },
+      retryWaitMs: 1500,
+      signal,
+    });
 
   // 이전에 성공했던 모델이 있으면 최우선으로 시도
   const candidateModels = cachedWorkingFlashModel
@@ -2054,25 +2015,16 @@ async function callFastFlashText(
   const hasInlineMedia = userParts.some(p => Boolean(p?.inline_data || p?.inlineData));
   if (proxyUrl && !hasInlineMedia) {
     const idToken = await auth.currentUser?.getIdToken();
-    throwIfAborted(signal);
-    const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-      },
-      body: JSON.stringify({
+    return postAiProxyGenerate(
+      proxyUrl,
+      {
         systemInstruction,
         prompt: userParts.map(p => p.text).join('\n'),
-      }),
+      },
+      idToken,
       signal,
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`AI 프록시 오류 (${res.status}): ${errText}`);
-    }
-    const data = await res.json();
-    return String(data?.text || data?.answer || '').trim();
+      'AI 프록시 오류'
+    );
   }
 
   if (hasInlineMedia && proxyUrl && !getGeminiApiKey()) {
@@ -2089,66 +2041,36 @@ async function callFastFlashText(
   for (const modelName of candidateModels) {
     throwIfAborted(signal);
     const cleanModel = modelName.replace(/^models\//, '');
-    const url = `${GEMINI_API_BASE}/models/${cleanModel}:generateContent`;
-    let useThinkingDisabled = true;
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      throwIfAborted(signal);
-      const genCfg: Record<string, any> = {
-        ...buildRagGenerationConfig(cleanModel, useThinkingDisabled),
-        temperature: 0.2,
-        maxOutputTokens: maxOut,
-      };
-      if (wantJson) {
-        genCfg.responseMimeType = 'application/json';
+    const result = await generateContentOnce({
+      modelName: cleanModel,
+      apiKey,
+      systemInstruction,
+      contents: [{ role: 'user', parts: userParts }],
+      buildGenerationConfig: (cm, disableThinking) => {
+        const genCfg: Record<string, unknown> = {
+          ...buildRagGenerationConfig(cm, disableThinking),
+          temperature: 0.2,
+          maxOutputTokens: maxOut,
+        };
+        if (wantJson) {
+          genCfg.responseMimeType = 'application/json';
+        }
+        return genCfg;
+      },
+      retryWaitMs: 1200,
+      signal,
+    });
+    if (result.ok && result.answer) {
+      if (result.truncated) {
+        extraOptions?.onTruncated?.();
       }
-
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: buildGeminiHeaders(apiKey, true),
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts: userParts }],
-          generationConfig: genCfg,
-        }),
-        signal,
-      });
-
-      if (!res.ok) {
-        const errJson = await res.json().catch(() => ({}));
-        const errorMsg = errJson?.error?.message || `HTTP ${res.status}`;
-        if (res.status === 400 && useThinkingDisabled && /thinking/i.test(errorMsg)) {
-          useThinkingDisabled = false;
-          continue;
-        }
-        if (isSpendingCapErrorMessage(errorMsg)) {
-          throw new Error(SPENDING_CAP_USER_MSG);
-        }
-        if ((res.status === 429 || res.status === 503) && attempt === 0) {
-          await sleep(1200, signal);
-          continue;
-        }
-        if (res.status === 401 || res.status === 403) {
-          throw new Error(`Gemini API 인증 오류: ${errorMsg}`);
-        }
-        errors.push(`${cleanModel}: ${errorMsg}`);
-        break;
-      }
-
-      const json = await res.json();
-      const candidate = json?.candidates?.[0];
-      const parts = candidate?.content?.parts || [];
-      const text = extractVisibleTextFromParts(parts).trim();
-      if (text) {
-        if (candidate?.finishReason === 'MAX_TOKENS') {
-          extraOptions?.onTruncated?.();
-        }
-        saveCachedFlashModel(cleanModel);
-        return text;
-      }
-      errors.push(`${cleanModel}: 빈 응답`);
-      break;
+      saveCachedFlashModel(cleanModel);
+      return result.answer;
     }
+    if (result.fatal) {
+      throw new Error(`Gemini API 인증 오류: ${result.errorMsg}`);
+    }
+    errors.push(`${cleanModel}: ${result.errorMsg || '빈 응답'}`);
   }
 
   throw new Error(errors[0] || 'AI 응답을 생성하지 못했습니다.');
@@ -2436,11 +2358,12 @@ export async function askPersonalRagChatbotStream(params: {
   const targetTopK = isBroad ? 10 : 6;
 
   const allIndexItems = (appState.allNotesCache as NoteIndexItem[]) || [];
-  const scopedTotal = categoryId
-    ? allIndexItems.filter(n => getNoteCategories(n).includes(categoryId)).length
-    : allIndexItems.length;
+  // 기간 전체 요약 질문이나 직전 참조 메모 보충에 재사용할 범위 목록을 1회만 필터링
+  const scopedItems = categoryId
+    ? allIndexItems.filter(n => getNoteCategories(n).includes(categoryId))
+    : allIndexItems;
 
-  onStage?.({ phase: 'searching', totalScanned: scopedTotal, matchedCount: 0 });
+  onStage?.({ phase: 'searching', totalScanned: scopedItems.length, matchedCount: 0 });
 
   const searchRes = await semanticSearchNotes(effectiveSearchQuery, targetTopK, {
     skipHydration: true,
@@ -2455,17 +2378,16 @@ export async function askPersonalRagChatbotStream(params: {
   const candidates: SemanticSearchResult[] = [...searchRes.results];
   const existingIds = new Set(candidates.map(c => c.note.id).filter(Boolean) as string[]);
 
-  // 기간 전체 요약 질문("최근 한 달 메모 정리해 줘" 등)이나 직전 참조 메모 재가공("방금 내용 표로 정리해 줘") 보충
-  const scopedItems = categoryId
-    ? allIndexItems.filter(n => getNoteCategories(n).includes(categoryId))
-    : allIndexItems;
-
   if (candidates.filter(c => !c.note.locked).length < 3 && boostNoteIds.size > 0) {
-    let unlockedCount = candidates.filter(c => !c.note.locked).length;
+    const scopedById = new Map<string, NoteIndexItem>();
     for (const item of scopedItems) {
+      if (item?.id) scopedById.set(item.id, item);
+    }
+    let unlockedCount = candidates.filter(c => !c.note.locked).length;
+    for (const boostId of boostNoteIds) {
       if (unlockedCount >= targetTopK) break;
-      if (!item?.id || item.locked || existingIds.has(item.id)) continue;
-      if (!boostNoteIds.has(item.id)) continue;
+      const item = scopedById.get(boostId);
+      if (!item || item.locked || existingIds.has(item.id)) continue;
       existingIds.add(item.id);
       candidates.push({
         note: {
@@ -2476,7 +2398,7 @@ export async function askPersonalRagChatbotStream(params: {
           categories: getNoteCategories(item),
           tag: item.tag || '',
           tags: getNoteTags(item),
-          body: ragTopBodyCache.get(item.id) ?? (item.snippet || ''),
+          body: getRagTopBody(item.id, toMillis(item.updatedAt) || 0) ?? (item.snippet || ''),
           keywords: item.keywords || '',
           locked: false,
           pinned: !!item.pinned,
@@ -2520,7 +2442,7 @@ export async function askPersonalRagChatbotStream(params: {
           categories: getNoteCategories(item),
           tag: item.tag || '',
           tags: getNoteTags(item),
-          body: ragTopBodyCache.get(item.id) ?? (item.snippet || ''),
+          body: getRagTopBody(item.id, toMillis(item.updatedAt) || 0) ?? (item.snippet || ''),
           keywords: item.keywords || '',
           locked: false,
           pinned: !!item.pinned,
@@ -2658,22 +2580,14 @@ export async function askPersonalRagChatbotStream(params: {
       ? `[이전 대화 맥락]\n${historyTranscript}\n\n${userPromptWithContext}`
       : userPromptWithContext;
     const idToken = await auth.currentUser?.getIdToken();
-    throwIfAborted(signal);
-    const res = await fetch(`${proxyUrl.replace(/\/$/, '')}/generate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
-      },
-      body: JSON.stringify({ systemInstruction, prompt: mergedPrompt }),
-      signal,
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`AI 챗봇 프록시 오류 (${res.status}): ${errText}`);
-    }
-    const data = await res.json();
-    const answer = String(data?.text || data?.answer || '답변을 생성하지 못했습니다.').trim();
+    const answer =
+      (await postAiProxyGenerate(
+        proxyUrl,
+        { systemInstruction, prompt: mergedPrompt },
+        idToken,
+        signal,
+        'AI 챗봇 프록시 오류'
+      )) || '답변을 생성하지 못했습니다.';
     throwIfAborted(signal);
     onChunk?.(answer);
     return {

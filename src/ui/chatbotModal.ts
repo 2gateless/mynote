@@ -5,10 +5,9 @@
 // - 챗봇 창을 닫을 때 진행 중인 스트리밍을 즉시 중단(Abort)하고 벡터·본문 임시 인메모리 캐시를 즉시 반납
 import { appState } from '../state';
 import { CATEGORIES } from '../services/database';
-import { escHtml, parseMarkdownBody } from '../utils/formatter';
+import { escHtml } from '../utils/formatter';
 import { showToast } from '../utils/toast';
-import { syncNavigationHistory } from '../pwa';
-import { $, openDialog, closeDialog, isDialogOpen } from './dom';
+import { $, openDialog, closeDialog, isDialogOpen, copyTextToClipboard, createThrottledMarkdownRenderer } from './dom';
 import { requestVerifiedPin } from './pinModal';
 import type { PersonalRagChatSource, PersonalRagChatTurn, PersonalRagStageInfo } from '../services/ai';
 
@@ -136,7 +135,9 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     };
     rec.onend = () => {
       stopChatbotVoice();
-      inputEl.focus({ preventScroll: true });
+      if (modalEl && isDialogOpen(modalEl)) {
+        inputEl.focus({ preventScroll: true });
+      }
     };
     try {
       rec.start();
@@ -405,27 +406,22 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 120;
     };
 
-    let lastRenderTs = 0;
-    let renderTimer: ReturnType<typeof setTimeout> | null = null;
-    let latestStreamMd = '';
-
-    const flushStreamMarkdown = async (md: string) => {
-      if (abortCtrl.signal.aborted) return;
-      const cleanMd = md.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
-      if (!cleanMd) return;
-      const stickBottom = isNearBottom();
-      const html = await parseMarkdownBody(cleanMd);
-      if (abortCtrl.signal.aborted) return;
-      assistantTurn.content = cleanMd;
-      assistantTurn.renderedHtml = html;
-      const el = getAssistantContentEl();
-      if (el) {
-        el.innerHTML = html;
-        if (stickBottom && messagesEl) {
-          messagesEl.scrollTop = messagesEl.scrollHeight;
+    const streamRenderer = createThrottledMarkdownRenderer({
+      intervalMs: 110,
+      isActive: () => !abortCtrl.signal.aborted && prepToken === chatSessionToken,
+      onHtml: (html, cleanMd) => {
+        const stickBottom = isNearBottom();
+        assistantTurn.content = cleanMd;
+        assistantTurn.renderedHtml = html;
+        const el = getAssistantContentEl();
+        if (el) {
+          el.innerHTML = html;
+          if (stickBottom && messagesEl) {
+            messagesEl.scrollTop = messagesEl.scrollHeight;
+          }
         }
-      }
-    };
+      },
+    });
 
     try {
       const scopeCatId = scopeSelect?.value || null;
@@ -435,55 +431,38 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
         categoryId: scopeCatId,
         signal: abortCtrl.signal,
         onStage: (stage) => {
-          if (abortCtrl.signal.aborted || assistantTurn.content) return;
+          if (abortCtrl.signal.aborted || prepToken !== chatSessionToken || assistantTurn.content) return;
           const stageHtml = stageLabelHtml(stage);
           assistantTurn.renderedHtml = stageHtml;
           const el = getAssistantContentEl();
           if (el) el.innerHTML = stageHtml;
         },
         onChunk: (accumulated) => {
-          if (abortCtrl.signal.aborted) return;
-          latestStreamMd = accumulated;
-          const now = Date.now();
-          if (!renderTimer && now - lastRenderTs >= 110) {
-            lastRenderTs = now;
-            flushStreamMarkdown(accumulated).catch(() => {});
-          } else if (!renderTimer) {
-            renderTimer = setTimeout(() => {
-              renderTimer = null;
-              lastRenderTs = Date.now();
-              if (latestStreamMd) flushStreamMarkdown(latestStreamMd).catch(() => {});
-            }, 110);
-          }
+          if (abortCtrl.signal.aborted || prepToken !== chatSessionToken) return;
+          const cleanMd = accumulated.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
+          if (cleanMd) streamRenderer.schedule(cleanMd);
         },
       });
 
-      if (renderTimer) {
-        clearTimeout(renderTimer);
-        renderTimer = null;
-      }
-      if (abortCtrl.signal.aborted) return;
+      if (abortCtrl.signal.aborted || prepToken !== chatSessionToken) return;
 
       const finalClean = res.answer.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
-      const finalHtml = await parseMarkdownBody(finalClean);
-      if (abortCtrl.signal.aborted) return;
+      await streamRenderer.flushNow(finalClean);
+      if (abortCtrl.signal.aborted || prepToken !== chatSessionToken) return;
       assistantTurn.content = finalClean;
-      assistantTurn.renderedHtml = finalHtml;
       assistantTurn.sources = res.sources;
 
       const bubbleEl = getAssistantBubbleEl();
       if (bubbleEl) {
-        bubbleEl.innerHTML = `<div class="chat-assistant-content">${finalHtml}</div>${renderSourcesHtml(res.sources)}${renderAssistantActionsHtml(assistantTurn)}`;
+        bubbleEl.innerHTML = `<div class="chat-assistant-content">${assistantTurn.renderedHtml || escHtml(finalClean)}</div>${renderSourcesHtml(res.sources)}${renderAssistantActionsHtml(assistantTurn)}`;
       }
       if (messagesEl && isNearBottom()) {
         messagesEl.scrollTop = messagesEl.scrollHeight;
       }
       refreshStatusBar().catch(() => {});
     } catch (err: any) {
-      if (renderTimer) {
-        clearTimeout(renderTimer);
-        renderTimer = null;
-      }
+      streamRenderer.cancel();
+      if (prepToken !== chatSessionToken) return;
       if (ai.isAbortError(err, abortCtrl.signal)) {
         if (!assistantTurn.content) {
           assistantTurn.content = '답변 생성이 중단되었습니다.';
@@ -499,6 +478,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
       assistantTurn.renderedHtml = `⚠️ ${escHtml(errMsg)}`;
       renderAllMessages(true);
     } finally {
+      streamRenderer.cancel();
       if (activeAbortController === abortCtrl) {
         activeAbortController = null;
       }
@@ -558,7 +538,6 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
 
     openDialog(modalEl);
     syncChatbotViewport();
-    syncNavigationHistory();
     refreshStatusBar().catch(() => {});
 
     if (options?.resume && chatHistory.length > 0) {
@@ -592,7 +571,6 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     if (!preserveForNoteJump) {
       deps.releaseMemoryCaches?.();
     }
-    syncNavigationHistory();
   }
 
   function clearChatbotSession() {
@@ -678,25 +656,9 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
         const msgId = Number(copyBtn.dataset.chatCopyId);
         const turn = chatHistory.find(t => t.id === msgId);
         if (turn?.content) {
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(turn.content)
-              .then(() => showToast('답변을 클립보드에 복사했어요 📋'))
-              .catch(() => showToast('복사에 실패했어요'));
-          } else {
-            try {
-              const ta = document.createElement('textarea');
-              ta.value = turn.content;
-              ta.style.position = 'fixed';
-              ta.style.opacity = '0';
-              document.body.appendChild(ta);
-              ta.select();
-              document.execCommand('copy');
-              document.body.removeChild(ta);
-              showToast('답변을 클립보드에 복사했어요 📋');
-            } catch {
-              showToast('복사에 실패했어요');
-            }
-          }
+          copyTextToClipboard(turn.content).then(ok => {
+            showToast(ok ? '답변을 클립보드에 복사했어요 📋' : '복사에 실패했어요');
+          });
         }
         return;
       }
@@ -762,6 +724,7 @@ export function initChatbotModalModule(deps: ChatbotModalDeps): ChatbotModalApi 
     modalEl.addEventListener('close', () => {
       chatSessionToken++;
       abortGeneration();
+      stopChatbotVoice();
       resetChatbotViewport();
     });
     modalEl.addEventListener('cancel', e => {

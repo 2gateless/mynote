@@ -138,8 +138,6 @@ import {
   downloadImage,
 } from './imageViewerAssets';
 
-export { copyImageToClipboard, shareImageFile, downloadImage };
-
 export function initImageViewer() {
   let viewerScale = 1;
   let viewerPanX = 0;
@@ -314,12 +312,6 @@ export function initImageViewer() {
 
   function stopSlideshow() {
     applySlideshowTransition('close');
-  }
-
-  function startSlideshow() {
-    if (applySlideshowTransition('start')) {
-      showToast('슬라이드 보기를 시작했어요 (3초 간격)');
-    }
   }
 
   function toggleSlideshow() {
@@ -498,7 +490,10 @@ export function initImageViewer() {
     updateViewerTransform(true);
   }
 
+  let detachWindowMouseListeners: () => void = () => {};
+
   function cleanupImageViewerResources() {
+    detachWindowMouseListeners();
     stopSlideshow();
     if (isFullscreenFill) {
       isFullscreenFill = false;
@@ -742,6 +737,13 @@ export function initImageViewer() {
       }
     };
 
+    detachWindowMouseListeners = () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      viewerViewport.classList.remove('panning');
+      viewerImg?.classList.remove('dragging');
+    };
+
     viewerViewport.addEventListener('mousedown', (e: MouseEvent) => {
       if (e.button !== 0) return;
       if ((e.target as HTMLElement).closest('.img-viewer-nav')) return;
@@ -778,6 +780,7 @@ export function initImageViewer() {
       let newScale = viewerScale * zoomFactor;
       if (newScale < 1) newScale = 1;
       if (newScale > 5) newScale = 5;
+      if (newScale > 1.05) applySlideshowTransition('zoom');
       viewerScale = Math.round(newScale * 100) / 100;
       if (viewerScale === 1) { viewerPanX = 0; viewerPanY = 0; }
       updateViewerTransform(true);
@@ -805,6 +808,7 @@ export function initImageViewer() {
 
       if (e.touches.length === 2) {
         clearTimeout(longPressTimer);
+        applySlideshowTransition('zoom');
         if (isSwipingGallery) {
           isSwipingGallery = false;
           swipeAxis = null;

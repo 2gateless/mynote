@@ -2,12 +2,19 @@
 import { $ } from './dom';
 
 let caretMirrorEl: HTMLDivElement | null = null;
+let caretMarkerEl: HTMLSpanElement | null = null;
+let lastMirrorTa: HTMLTextAreaElement | null = null;
+let lastMirrorWidth = -1;
+let cachedLineHeight = 24;
 
 export function releaseCaretMirror() {
   if (caretMirrorEl) {
     caretMirrorEl.remove();
     caretMirrorEl = null;
   }
+  caretMarkerEl = null;
+  lastMirrorTa = null;
+  lastMirrorWidth = -1;
 }
 
 /**
@@ -30,27 +37,36 @@ export function getTextareaCaretMetrics(ta: HTMLTextAreaElement, charIndex: numb
     caretMirrorEl.style.overflowWrap = 'break-word';
     document.body.appendChild(caretMirrorEl);
   }
-  const cs = window.getComputedStyle(ta);
-  caretMirrorEl.style.boxSizing = cs.boxSizing;
-  caretMirrorEl.style.width = `${ta.clientWidth}px`;
-  caretMirrorEl.style.padding = cs.padding;
-  caretMirrorEl.style.border = 'none';
-  caretMirrorEl.style.font = cs.font;
-  caretMirrorEl.style.fontSize = cs.fontSize;
-  caretMirrorEl.style.fontFamily = cs.fontFamily;
-  caretMirrorEl.style.fontWeight = cs.fontWeight;
-  caretMirrorEl.style.lineHeight = cs.lineHeight;
-  caretMirrorEl.style.letterSpacing = cs.letterSpacing;
+  if (!caretMarkerEl) {
+    caretMarkerEl = document.createElement('span');
+  }
+
+  const curWidth = ta.clientWidth;
+  if (lastMirrorTa !== ta || lastMirrorWidth !== curWidth) {
+    const cs = window.getComputedStyle(ta);
+    caretMirrorEl.style.boxSizing = cs.boxSizing;
+    caretMirrorEl.style.width = `${curWidth}px`;
+    caretMirrorEl.style.padding = cs.padding;
+    caretMirrorEl.style.border = 'none';
+    caretMirrorEl.style.font = cs.font;
+    caretMirrorEl.style.fontSize = cs.fontSize;
+    caretMirrorEl.style.fontFamily = cs.fontFamily;
+    caretMirrorEl.style.fontWeight = cs.fontWeight;
+    caretMirrorEl.style.lineHeight = cs.lineHeight;
+    caretMirrorEl.style.letterSpacing = cs.letterSpacing;
+    const parsedLh = parseFloat(cs.lineHeight);
+    cachedLineHeight = Number.isFinite(parsedLh) && parsedLh > 0 ? parsedLh : 0;
+    lastMirrorTa = ta;
+    lastMirrorWidth = curWidth;
+  }
 
   const safeIdx = Math.max(0, Math.min(charIndex, ta.value.length));
   caretMirrorEl.textContent = ta.value.slice(0, safeIdx);
-  const marker = document.createElement('span');
-  marker.textContent = ta.value.slice(safeIdx, safeIdx + 1) || '\u200b';
-  caretMirrorEl.appendChild(marker);
+  caretMarkerEl.textContent = ta.value.slice(safeIdx, safeIdx + 1) || '\u200b';
+  caretMirrorEl.appendChild(caretMarkerEl);
 
-  const parsedLh = parseFloat(cs.lineHeight);
-  const lineHeight = Number.isFinite(parsedLh) && parsedLh > 0 ? parsedLh : (marker.offsetHeight || 24);
-  const top = marker.offsetTop;
+  const lineHeight = cachedLineHeight > 0 ? cachedLineHeight : (caretMarkerEl.offsetHeight || 24);
+  const top = caretMarkerEl.offsetTop;
   caretMirrorEl.textContent = '';
   return { top, lineHeight };
 }

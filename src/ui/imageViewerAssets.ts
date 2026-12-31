@@ -2,6 +2,12 @@
 import { showToast } from '../utils/toast';
 import { logIgnoredError } from '../utils/logger';
 import { escHtml } from '../utils/formatter';
+import { copyTextToClipboard, isDialogOpen } from './dom';
+
+function isViewerCurrentlyOpen(): boolean {
+  if (typeof document === 'undefined') return false;
+  return isDialogOpen(document.getElementById('img-viewer'));
+}
 
 let imageModPromise: Promise<typeof import('../utils/image')> | null = null;
 function getImageMod() {
@@ -90,7 +96,7 @@ function mimeFromExt(ext: string): string {
 }
 
 function rememberViewerBlob(url: string, blob: Blob) {
-  if (!url || blob.size === 0) return;
+  if (!url || blob.size === 0 || !isViewerCurrentlyOpen()) return;
   if (viewerBlobCache.has(url)) viewerBlobCache.delete(url);
   viewerBlobCache.set(url, blob);
   if (viewerBlobCache.size > 4) {
@@ -174,7 +180,7 @@ function triggerAnchorDownload(href: string, fileName: string, revokeObjectUrlAf
 }
 
 function rememberViewerPng(url: string, pngBlob: Blob) {
-  if (!url || pngBlob.size === 0) return;
+  if (!url || pngBlob.size === 0 || !isViewerCurrentlyOpen()) return;
   if (viewerPngCache.has(url)) viewerPngCache.delete(url);
   viewerPngCache.set(url, pngBlob);
   if (viewerPngCache.size > 3) {
@@ -295,34 +301,10 @@ async function copyFallbackHtmlOrUrl(url: string): Promise<boolean> {
     }
   }
 
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(url);
-      showToast('이미지 링크가 복사되었어요 📋 (붙여넣기 가능)');
-      return true;
-    } catch {
-      // 아래 execCommand 폴백으로 진행
-    }
-  }
-
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = url;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    ta.setSelectionRange(0, url.length);
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    if (ok) {
-      showToast('이미지 링크가 복사되었어요 📋');
-      return true;
-    }
-  } catch (err) {
-    logIgnoredError('copyFallbackExecCommand', err);
+  const copied = await copyTextToClipboard(url);
+  if (copied) {
+    showToast('이미지 링크가 복사되었어요 📋 (붙여넣기 가능)');
+    return true;
   }
   return false;
 }

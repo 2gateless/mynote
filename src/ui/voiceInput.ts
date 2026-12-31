@@ -15,8 +15,17 @@ export interface VoiceInputControllerDeps {
 export function createVoiceInputController(deps: VoiceInputControllerDeps) {
   let recognition: any = null;
   let isRecording = false;
+  let caretScrollRafId: number | null = null;
+
+  function cancelPendingCaretScroll() {
+    if (caretScrollRafId !== null) {
+      cancelAnimationFrame(caretScrollRafId);
+      caretScrollRafId = null;
+    }
+  }
 
   function stopRecording() {
+    cancelPendingCaretScroll();
     if (recognition) {
       try {
         recognition.onresult = null;
@@ -74,6 +83,9 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps) {
       })();
       let hasInjectedVoiceOnce = false;
       let lastInjectedSpoken = '';
+      let lastCaretScrollAt = 0;
+      let lastFinalLength = 0;
+      const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
 
       const rec = new SR();
       recognition = rec;
@@ -92,6 +104,8 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps) {
         }
         const rawSpoken = finalText + interim;
         if (!rawSpoken) return;
+        const hasNewFinal = finalText.length > lastFinalLength;
+        lastFinalLength = finalText.length;
 
         const currentVal = bodyTa.value;
         let spokenToInject = rawSpoken;
@@ -167,8 +181,19 @@ export function createVoiceInputController(deps: VoiceInputControllerDeps) {
           if (document.activeElement === bodyTa) {
             bodyTa.setSelectionRange(caret, caret);
           }
-          const modalBox = $('note-modal')?.querySelector('.modal') as HTMLElement | null;
-          if (modalBox) scrollTextareaCaretIntoView(modalBox, bodyTa, caret);
+          // 모바일 입력 핫패스 레이아웃 스래싱 방지: 최종 확정(isFinal) 또는 250ms 간격으로만 rAF 미러 스크롤 실행
+          const now = Date.now();
+          if (modalBox && (hasNewFinal || now - lastCaretScrollAt >= 250) && caretScrollRafId === null) {
+            lastCaretScrollAt = now;
+            const targetCaret = caret;
+            caretScrollRafId = requestAnimationFrame(() => {
+              caretScrollRafId = null;
+              if (recognition !== rec || sessionTokenAtStart !== deps.getModalSessionToken()) return;
+              try {
+                scrollTextareaCaretIntoView(modalBox, bodyTa, targetCaret);
+              } catch {}
+            });
+          }
         } catch {}
         deps.onTextChanged();
       };

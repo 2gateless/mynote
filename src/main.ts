@@ -1,10 +1,8 @@
 import { appState, SearchIndexEntry } from './state';
 import { initAuthListener, loginWithGoogle, logout } from './services/auth';
 import {
-  STORAGE_KEY_API,
-  STORAGE_KEY_PROXY,
-  STORAGE_KEY_CLOUD_SYNC_ENABLED,
-  STORAGE_KEY_HAS_CLOUD_ENC_CFG,
+  syncAiMetaFlagsToLocal,
+  clearAiConfigLocalStorage,
 } from './services/aiConfig';
 import {
   CATEGORIES,
@@ -30,7 +28,8 @@ import {
   escHtml,
   fmtDate,
   toMillis,
-  clearFormatterTransientCaches
+  clearFormatterTransientCaches,
+  TITLE_WORD_SPLIT_RE
 } from './utils/formatter';
 import { invalidateBacklinkGraph, getBacklinksForNote, findUnlinkedMentionsForNote } from './services/backlinks';
 import {
@@ -102,9 +101,11 @@ let isSearchIndexReady = false;
 let localDbLoadPromise: Promise<boolean> | null = null;
 let isSearchIndexDirty = true;
 let isNotesByTitleDirty = true;
+let isNotesByIdDirty = true;
 let persistCacheTimer: ReturnType<typeof setTimeout> | null = null;
 let bgAllNotesTimer: ReturnType<typeof setTimeout> | null = null;
 let bgHibernateTimer: ReturnType<typeof setTimeout> | null = null;
+let autoMentionTimer: ReturnType<typeof setTimeout> | null = null;
 let needsLockedEditorReauth = false;
 let isLockedReauthInFlight = false;
 let activeHomeQuickMode: 'recent' | null = null;
@@ -197,7 +198,7 @@ function schedulePersistSearchCache(notes: NoteIndexItem[]) {
   if (persistCacheTimer) clearTimeout(persistCacheTimer);
   persistCacheTimer = setTimeout(() => {
     persistCacheTimer = null;
-    saveNotesToLocalDb(notes).catch(e => console.warn('IndexedDB 메모 인덱스 캐시 저장 실패:', e));
+    saveNotesToLocalDb(notes, appState.currentUser?.uid).catch(e => console.warn('IndexedDB 메모 인덱스 캐시 저장 실패:', e));
   }, 400);
 }
 
@@ -220,7 +221,7 @@ function getSearchIndex(): SearchIndexEntry[] {
       }
       const titleWordSet = new Set<string>();
       if (titleLower) {
-        for (const w of titleLower.split(/[\s,.;:!?()\[\]{}"'“”‘’/·]+/)) {
+        for (const w of titleLower.split(TITLE_WORD_SPLIT_RE)) {
           if (w) titleWordSet.add(w);
         }
       }
@@ -268,6 +269,8 @@ function invalidateDerivedNoteCaches() {
   isSearchIndexDirty = true;
   appState.notesByTitle = null;
   isNotesByTitleDirty = true;
+  appState.notesById = null;
+  isNotesByIdDirty = true;
   appState.sortedNotesByTitle = null;
   invalidateBacklinkGraph();
 }
@@ -289,6 +292,9 @@ function releaseTransientMemoryCaches() {
   releaseNoteBodiesMemoryCache();
   listDetailApi?.releaseDetailMemoryCache();
   searchApi?.releaseSearchMemoryCache();
+  if (!isDialogOpen('img-viewer')) {
+    import('./ui/imageViewerAssets').then(m => m.clearViewerAssetCaches()).catch(() => {});
+  }
   if (aiModulePromise) {
     aiModulePromise.then(ai => ai.releaseVectorMemoryCache()).catch(() => {});
   }
@@ -312,6 +318,20 @@ function getNotesByTitle(): Map<string, NoteIndexItem> {
 }
 appState.getNotesByTitle = getNotesByTitle;
 
+function getNotesById(): Map<string, NoteIndexItem> {
+  if (isNotesByIdDirty || !(appState.notesById instanceof Map)) {
+    const notes = appState.allNotesCache || [];
+    const map = new Map<string, NoteIndexItem>();
+    for (const n of notes) {
+      if (n?.id) map.set(n.id, n);
+    }
+    appState.notesById = map;
+    isNotesByIdDirty = false;
+  }
+  return appState.notesById;
+}
+appState.getNotesById = getNotesById;
+
 function updateNotesCache(notes: NoteIndexItem[], persist = true) {
   hasNotesLoaded = true;
   isSearchIndexReady = true;
@@ -332,11 +352,24 @@ function updateNotesCache(notes: NoteIndexItem[], persist = true) {
   }
 }
 
+function getExpectedUidForLocalDb(): string | undefined {
+  if (appState.currentUser?.uid) return appState.currentUser.uid;
+  try {
+    const raw = localStorage.getItem('mynote_user_cache');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.uid === 'string' && parsed.uid) return parsed.uid;
+    }
+  } catch {}
+  return undefined;
+}
+
 function ensureSearchIndexReady(): boolean {
   if (isSearchIndexReady) return true;
   if (localDbLoadPromise) return false;
 
-  localDbLoadPromise = loadNotesFromLocalDb()
+  const expectedUid = getExpectedUidForLocalDb();
+  localDbLoadPromise = loadNotesFromLocalDb(expectedUid)
     .then(cachedNotes => {
       let notesToUse = cachedNotes;
       try {
@@ -346,7 +379,7 @@ function ensureSearchIndexReady(): boolean {
             const parsed = JSON.parse(rawLegacy);
             if (Array.isArray(parsed) && parsed.length > 0) {
               notesToUse = parsed;
-              saveNotesToLocalDb(parsed).catch(() => {});
+              saveNotesToLocalDb(parsed, expectedUid).catch(() => {});
             }
           }
           localStorage.removeItem('mynote_search_cache');
@@ -463,27 +496,7 @@ function loadAllCounts() {
     // 단일 user_meta 구독 데이터로 PIN 상태 및 클라우드 AI 설정 유무를 동기화 (별도 getDoc 2회 및 ai.ts 초기 강제 로드 제거)
     if (rawMeta && appState.currentUser?.uid) {
       applyPinDataFromUserMeta(appState.currentUser.uid, rawMeta);
-      try {
-        if (rawMeta.encryptedAiConfig && typeof rawMeta.encryptedAiConfig.cipherText === 'string') {
-          localStorage.setItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG, '1');
-          localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-        } else {
-          if (rawMeta.encryptedAiConfig === null) {
-            localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
-            localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
-          }
-          if (typeof rawMeta.geminiApiKey === 'string' && rawMeta.geminiApiKey.trim() && !localStorage.getItem(STORAGE_KEY_API)) {
-            localStorage.setItem(STORAGE_KEY_API, rawMeta.geminiApiKey.trim());
-            localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-          }
-          if (typeof rawMeta.aiProxyUrl === 'string' && rawMeta.aiProxyUrl.trim() && !localStorage.getItem(STORAGE_KEY_PROXY)) {
-            localStorage.setItem(STORAGE_KEY_PROXY, rawMeta.aiProxyUrl.trim());
-            localStorage.setItem(STORAGE_KEY_CLOUD_SYNC_ENABLED, '1');
-          }
-        }
-      } catch (err) {
-        logIgnoredError('aiMetaLocalSync', err);
-      }
+      syncAiMetaFlagsToLocal(rawMeta);
     }
     scheduleInitialPinSetupCheck().catch(() => {});
 
@@ -527,18 +540,21 @@ function clearAuthCache() {
     clearTimeout(persistCacheTimer);
     persistCacheTimer = null;
   }
+  if (autoMentionTimer) {
+    clearTimeout(autoMentionTimer);
+    autoMentionTimer = null;
+  }
+  dismissMentionSuggestBanner();
   noteModalApi?.clearDraftTimer();
+  noteModalApi?.disposeDraftTimers();
   clearPinMetaSyncState(true);
   clearPinVerifiedSession();
+  clearAiConfigLocalStorage();
   try {
     localStorage.removeItem('mynote_user_cache');
     localStorage.removeItem('mynote_counts_cache');
     localStorage.removeItem('mynote_search_cache');
     localStorage.removeItem('mynote_recent_searches_v1');
-    localStorage.removeItem(STORAGE_KEY_API);
-    localStorage.removeItem(STORAGE_KEY_PROXY);
-    localStorage.removeItem(STORAGE_KEY_CLOUD_SYNC_ENABLED);
-    localStorage.removeItem(STORAGE_KEY_HAS_CLOUD_ENC_CFG);
     localStorage.removeItem('mynote_pending_delete_v1');
     sessionStorage.removeItem('mynote_query_embed_cache_v1');
     localStorage.removeItem(NOTE_DRAFT_KEY);
@@ -575,6 +591,8 @@ function clearAuthCache() {
 function stopAllSubscriptions() {
   if (bgAllNotesTimer) { clearTimeout(bgAllNotesTimer); bgAllNotesTimer = null; }
   if (bgHibernateTimer) { clearTimeout(bgHibernateTimer); bgHibernateTimer = null; }
+  if (autoMentionTimer) { clearTimeout(autoMentionTimer); autoMentionTimer = null; }
+  dismissMentionSuggestBanner();
   needsLockedEditorReauth = false;
   document.documentElement.classList.remove('pin-reauth-shield');
   if (notesUnsubscribe) { notesUnsubscribe(); notesUnsubscribe = null; }
@@ -649,7 +667,7 @@ listDetailApi = initListDetailModule({
   openEditModal: (note) => noteModalApi.openEditModal(note),
   openAddModal: (catId, prefillTitle) => noteModalApi.openAddModal(catId, prefillTitle),
   reopenChatbotModal: () => {
-    getChatbot()
+    return getChatbot()
       .then(api => api.openChatbotModal({ resume: true }))
       .catch(err => showToast('챗봇 열기 실패: ' + (err?.message || '오류')));
   },
@@ -804,7 +822,9 @@ function scheduleAutoMentionSuggestForNewNote(newIndexItem: NoteIndexItem) {
   const targetTitle = (newIndexItem.title || '').trim();
   if (!uid || !newIndexItem.id || targetTitle.length < 2) return;
 
-  setTimeout(async () => {
+  if (autoMentionTimer) clearTimeout(autoMentionTimer);
+  autoMentionTimer = setTimeout(async () => {
+    autoMentionTimer = null;
     try {
       await hydrateNoteBodiesFromLocalDb(uid).catch(() => false);
       await syncMissingNoteBodiesForSearch().catch(() => false);
@@ -830,6 +850,11 @@ function scheduleAutoMentionSuggestForNewNote(newIndexItem: NoteIndexItem) {
       }
     } catch (err) {
       logIgnoredError('autoMentionSuggest', err);
+    } finally {
+      // 검색창·챗봇이 열려 있지 않다면 숨은 언급 스캔 직후 전체 본문 인메모리 캐시를 즉시 반납
+      if (!searchApi?.isSearchWrapOpen() && !isDialogOpen('chatbot-modal')) {
+        releaseNoteBodiesMemoryCache();
+      }
     }
   }, 500);
 }
@@ -839,6 +864,10 @@ function handleCacheNoteUpdated(
   updated: Partial<Omit<NoteIndexItem, 'tag'>> & { tag?: string | null; body?: string; locked?: boolean; title?: string },
   detailFrom: string
 ) {
+  listDetailApi?.evictDetailCache(noteId);
+  if (aiModulePromise) {
+    aiModulePromise.then(ai => ai.invalidateRagBodyCache(noteId)).catch(() => {});
+  }
   if (Array.isArray(appState.allNotesCache)) {
     const idx = appState.allNotesCache.findIndex(n => n.id === noteId);
     if (idx !== -1) {
@@ -1078,7 +1107,7 @@ async function handleLocalExport(format: 'json' | 'md') {
     if (format === 'json') {
       const payload = {
         app: 'MyNote',
-        version: '2.5',
+        version: '2.6',
         exportedAt: now.toISOString(),
         totalCount: notes.length,
         includeLocked,
@@ -1089,6 +1118,7 @@ async function handleLocalExport(format: 'json' | 'md') {
           categories: getNoteCategories(n),
           tags: getNoteTags(n),
           keywords: n.keywords || '',
+          summary: n.locked ? '' : (n.summary || ''),
           pinned: !!n.pinned,
           pinnedAtMs: toMillis(n.pinnedAt) || null,
           locked: !!n.locked,
@@ -1406,9 +1436,11 @@ function computeLogicalNavState(): LogicalNavState {
     const from = listDetailApi ? listDetailApi.getDetailFrom() : 'list';
     const stackDepth = listDetailApi ? listDetailApi.getDetailHistoryDepth() : 0;
     if (from === 'chatbot') {
+      // chatbot-modal이 (hasCat ? 2 : 1) 단계에 열려 있으므로 챗봇에서 연 상세 화면은 그보다 1단계 깊게 배치해
+      // 뒤로가기 시 비제스처 pushState 없이 챗봇 모달로 매끄럽게 복귀
       const hasCat = Boolean(appState.currentCat && listDetailApi?.getListCatId() === appState.currentCat);
       baseState = {
-        step: (hasCat ? 2 : 1) + stackDepth,
+        step: (hasCat ? 3 : 2) + stackDepth,
         view: `detail:chatbot:${stackDepth}`,
       };
     } else if (from === 'home') {

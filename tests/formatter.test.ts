@@ -1,12 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
 
-vi.mock('../src/services/database', () => ({
-  CATEGORIES: {
-    memory: { name: '기억', icon: '💭' },
-    ref_science: { name: '과학', icon: '🔬' },
-  },
-}));
-
 vi.mock('dompurify', () => ({
   default: {
     sanitize: (html: string) => html,
@@ -25,6 +18,8 @@ import {
   highlightKoreanTitleMatch,
   extractWikiLinks,
   replaceRenamedWikiLinks,
+  findUnlinkedTitleMention,
+  linkFirstUnlinkedMention,
   toggleMarkdownTaskAtIndex,
   computeMarkdownFormatEdit,
   computeMarkdownListContinuation,
@@ -101,11 +96,39 @@ describe('formatter 유틸리티', () => {
     expect(links).not.toContain('코드내부무시');
   });
 
-  it('replaceRenamedWikiLinks는 코드 블록을 보존하면서 본문 내 변경된 제목의 위키 링크만 정확히 치환해야 한다', () => {
-    const raw = '본문 [[기존 제목]] 및 [[note_12345678|기존 제목]] 그리고 `[[기존 제목]]` 유지';
+  it('replaceRenamedWikiLinks는 코드 블록과 사용자 지정 별칭·타 메모 ID 링크를 보존하고 대상 링크만 치환해야 한다', () => {
+    const raw =
+      '본문 [[기존 제목]] 및 [[note_12345678|기존 제목]] · 별칭 [[note_12345678|포자체]] · 타메모 [[other_99999999|기존 제목]] · `[[기존 제목]]` 유지';
     const res = replaceRenamedWikiLinks(raw, '기존 제목', '새 제목', 'note_12345678');
     expect(res.changed).toBe(true);
-    expect(res.body).toBe('본문 [[새 제목]] 및 [[note_12345678|새 제목]] 그리고 `[[기존 제목]]` 유지');
+    expect(res.body).toBe(
+      '본문 [[새 제목]] 및 [[note_12345678|새 제목]] · 별칭 [[note_12345678|포자체]] · 타메모 [[other_99999999|기존 제목]] · `[[기존 제목]]` 유지'
+    );
+  });
+
+  it('toggleMarkdownTaskAtIndex는 본문에 MYNOTEPHCBTASK 리터럴과 코드 블록이 공존해도 코드 블록을 손상 없이 복원해야 한다', () => {
+    const md = '설명 MYNOTEPHCBTASK 텍스트\n```\n- [ ] 코드\n```\n- [ ] 실제 할 일';
+    const toggled = toggleMarkdownTaskAtIndex(md, 0, true);
+    expect(toggled.changed).toBe(true);
+    expect(toggled.body).toBe('설명 MYNOTEPHCBTASK 텍스트\n```\n- [ ] 코드\n```\n- [x] 실제 할 일');
+  });
+
+  it('findUnlinkedTitleMention은 linkFirstUnlinkedMention과 동일하게 ~~~ 코드·마크다운 링크·HTML 태그를 제외해야 한다', () => {
+    const onlyProtected = [
+      '~~~',
+      '양자역학 코드 블록',
+      '~~~',
+      '[양자역학](https://example.com)',
+      '<span data-title="양자역학">태그</span>',
+    ].join('\n');
+    expect(findUnlinkedTitleMention(onlyProtected, '양자역학').matched).toBe(false);
+    expect(linkFirstUnlinkedMention(onlyProtected, '양자역학').changed).toBe(false);
+
+    const withPlain = `${onlyProtected}\n일반 문단에서 양자역학을 언급합니다.`;
+    expect(findUnlinkedTitleMention(withPlain, '양자역학').matched).toBe(true);
+    const linked = linkFirstUnlinkedMention(withPlain, '양자역학');
+    expect(linked.changed).toBe(true);
+    expect(linked.body).toContain('일반 문단에서 [[양자역학]]을 언급합니다.');
   });
 
   it('parseMarkdownBody는 일반 화폐 표기($180에서 $210)를 수식으로 오변환하지 않고 원문을 보존해야 한다', async () => {

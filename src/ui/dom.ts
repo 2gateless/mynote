@@ -1,12 +1,101 @@
 import { User } from 'firebase/auth';
 import { CATEGORIES } from '../services/database';
-import { escHtml } from '../utils/formatter';
+import { escHtml, parseMarkdownBody } from '../utils/formatter';
 
 export const $ = (id: string) => document.getElementById(id);
 
-export function setDisplay(id: string, value: string) {
-  const el = $(id);
-  if (el) el.style.display = value;
+/**
+ * 클립보드 API 우선 시도 후 구형 브라우저·비보안 컨텍스트에서 textarea + execCommand('copy') 폴백을 수행합니다.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // 아래 폴백으로 진행
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+  document.body.appendChild(ta);
+  try {
+    ta.focus();
+    ta.select();
+    return Boolean(document.execCommand?.('copy'));
+  } catch {
+    return false;
+  } finally {
+    ta.remove();
+  }
+}
+
+export interface ThrottledMarkdownRenderer {
+  schedule: (md: string) => void;
+  flushNow: (md: string) => Promise<void>;
+  cancel: () => void;
+}
+
+/**
+ * AI 스트리밍 응답을 일정 간격으로 마크다운 렌더링하며,
+ * 단조 증가 시퀀스(renderSeq)로 비동기 역전 덮어쓰기를 차단하고 동일 마크다운 최종 재파싱을 생략합니다.
+ */
+export function createThrottledMarkdownRenderer(options: {
+  intervalMs?: number;
+  isActive: () => boolean;
+  onHtml: (html: string, md: string) => void;
+}): ThrottledMarkdownRenderer {
+  const intervalMs = options.intervalMs ?? 120;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let latestMd = '';
+  let lastRenderedMd = '';
+  let lastRenderedHtml = '';
+  let renderSeq = 0;
+
+  const cancel = () => {
+    renderSeq++;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const renderMarkdown = async (md: string): Promise<void> => {
+    if (!options.isActive()) return;
+    if (md === lastRenderedMd && lastRenderedHtml) {
+      options.onHtml(lastRenderedHtml, md);
+      return;
+    }
+    const seq = ++renderSeq;
+    const html = await parseMarkdownBody(md);
+    if (seq !== renderSeq || !options.isActive()) return;
+    lastRenderedMd = md;
+    lastRenderedHtml = html;
+    options.onHtml(html, md);
+  };
+
+  const schedule = (md: string) => {
+    latestMd = md;
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      void renderMarkdown(latestMd);
+    }, intervalMs);
+  };
+
+  const flushNow = async (md: string): Promise<void> => {
+    latestMd = md;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    await renderMarkdown(md);
+  };
+
+  return { schedule, flushNow, cancel };
 }
 
 let dialogHistorySyncHandler: (() => void) | null = null;

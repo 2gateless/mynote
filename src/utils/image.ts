@@ -1,7 +1,7 @@
 import { getStorage, ref, uploadString, uploadBytes, getDownloadURL, deleteObject, getBlob, updateMetadata } from 'firebase/storage';
 import { app, auth } from '../services/firebase';
 import { appState } from '../state';
-import { inferImageMimeType, snapshotImageInputToBlob } from './imageFileReader';
+import { inferImageMimeType, snapshotImageInputToBlob, withTimeout } from './imageFileReader';
 
 const storage = getStorage(app);
 // 기본 재시도 제한 시간(2분)으로 인해 업로드 실패 시 UI가 멈추는 현상을 막기 위해 15초로 단축
@@ -10,17 +10,6 @@ storage.maxOperationRetryTime = 15000;
 
 // 재인코딩 없이 원본을 그대로 올려도 되는 최대 크기 (1.5MB)
 const PASSTHROUGH_MAX_BYTES = 1.5 * 1024 * 1024;
-
-// 비동기 작업이 무한 대기 상태에 빠지지 않도록 타임아웃을 걸어주는 헬퍼
-function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(errorMsg)), ms);
-    promise.then(
-      val => { clearTimeout(timer); resolve(val); },
-      err => { clearTimeout(timer); reject(err); }
-    );
-  });
-}
 
 // 이미지 디코딩: createImageBitmap 우선, 실패/지연 시 <img> + ObjectURL로 폴백
 async function decodeImage(blob: Blob): Promise<{ source: CanvasImageSource; width: number; height: number; close: () => void }> {
@@ -271,6 +260,3 @@ export async function ensureStorageAttachmentMetadata(url: string, fileName: str
     return false;
   }
 }
-
-// 메모에서 삭제 대상 이미지 경로 수집은 경량 모듈(imagePaths.ts)에서 재사용
-export { collectImagePaths } from './imagePaths';

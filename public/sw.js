@@ -1,8 +1,8 @@
 // MyNote 오프라인 앱 셸 캐싱용 서비스 워커
 // - Vite 해시 에셋(/assets/*): Cache-First + 최대 엔트리 상한 자동 정리 (구버전 번들 무한 누적 방지)
 // - HTML 네비게이션 및 동일 출처 요청: Network-First(no-cache + 짧은 타임아웃) + 오프라인 폴백
-const CACHE_NAME = 'mynote-shell-v8';
-const ASSETS_CACHE_NAME = 'mynote-assets-v8';
+const CACHE_NAME = 'mynote-shell-v9';
+const ASSETS_CACHE_NAME = 'mynote-assets-v9';
 const MAX_CACHE_ENTRIES = 120;
 const MAX_SHELL_ENTRIES = 20;
 
@@ -60,7 +60,10 @@ self.addEventListener('fetch', (event) => {
         cache.match(req).then((cached) => {
           if (cached) return cached;
           return fetch(req).then((res) => {
-            if (res && res.status === 200 && res.type === 'basic') {
+            if (isNav && cachedFallback && (!res || res.status >= 500)) {
+          return cachedFallback;
+        }
+        if (res && res.status === 200 && res.type === 'basic') {
               const clone = res.clone();
               event.waitUntil(
                 cache.put(req, clone)
@@ -94,6 +97,9 @@ self.addEventListener('fetch', (event) => {
         const res = isNav
           ? await fetchWithTimeout(req, { cache: 'no-cache' }, timeoutMs)
           : await fetchWithTimeout(req, {}, 8000);
+        if (isNav && cachedFallback && (!res || res.status >= 500)) {
+          return cachedFallback;
+        }
         if (res && res.status === 200 && res.type === 'basic') {
           const clone = res.clone();
           const cacheKey = isNav ? new Request(url.origin + url.pathname) : req;

@@ -13,7 +13,7 @@
 const READ_TIMEOUT_MS = 12000;
 const FALLBACK_CANVAS_MAX_DIM = 2560;
 
-function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
+export function withTimeout<T>(promise: Promise<T>, ms: number, errorMsg: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(errorMsg)), ms);
     promise.then(

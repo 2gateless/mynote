@@ -3,17 +3,17 @@ import { CATEGORIES, getNoteCategories, getNoteTags } from '../services/database
 import {
   escHtml,
   matchesSearchToken,
-  parseMarkdownBody,
   toMillis,
   scoreKoreanTitleMatch,
   expandKoreanSearchQueryGroups,
-  buildKwicSnippet
+  buildKwicSnippet,
+  TITLE_WORD_SPLIT_RE
 } from '../utils/formatter';
 import { getCachedPlainBodyLower, isNoteBodiesMemoryHydrated } from '../services/notesCache';
 import { showToast } from '../utils/toast';
 import { currentScreen, showAppScreen, syncNavigationHistory } from '../pwa';
 import { NoteIndexItem } from '../types';
-import { $, openDialog, closeDialog } from './dom';
+import { $, openDialog, closeDialog, createThrottledMarkdownRenderer } from './dom';
 import { requestVerifiedPin } from './pinModal';
 
 export interface SearchModuleDeps {
@@ -92,7 +92,7 @@ export function hasExactTitleWord(title: string, variantLower: string): boolean 
   if (!target) return false;
   return title
     .toLowerCase()
-    .split(/[\s,.;:!?()\[\]{}"'“”‘’/·\-—–_+|&~*#@<>=、「」『』《》【】〈〉]+/)
+    .split(TITLE_WORD_SPLIT_RE)
     .some(word => word === target);
 }
 
@@ -433,23 +433,19 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       const unlockedRefs = results.filter(r => !r.note.locked && r.note.id).slice(0, 4);
       const unlockedRefCount = unlockedRefs.length;
 
-      let lastStreamRenderAt = 0;
-      let streamRenderPending = false;
-      let streamRenderTimer: ReturnType<typeof setTimeout> | null = null;
-      let latestStreamText = '';
-
-      const renderStreamBody = async (markdownText: string) => {
-        if (token !== aiSearchSessionToken || signal.aborted) return;
-        const cleanPartial = markdownText.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
-        if (!cleanPartial) return;
-        const html = await parseMarkdownBody(cleanPartial);
-        if (token !== aiSearchSessionToken || signal.aborted) return;
-        const streamBodyEl = $('ai-rag-stream-body');
-        if (streamBodyEl) {
-          streamBodyEl.style.color = '';
-          streamBodyEl.innerHTML = html;
-        }
-      };
+      let latestRenderedHtml = '';
+      const streamRenderer = createThrottledMarkdownRenderer({
+        intervalMs: 110,
+        isActive: () => token === aiSearchSessionToken && !signal.aborted,
+        onHtml: (html) => {
+          latestRenderedHtml = html;
+          const streamBodyEl = $('ai-rag-stream-body');
+          if (streamBodyEl) {
+            streamBodyEl.style.color = '';
+            streamBodyEl.innerHTML = html;
+          }
+        },
+      });
 
       let answerMarkdown: string;
       try {
@@ -458,35 +454,20 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           results,
           (accumulated) => {
             if (token !== aiSearchSessionToken || signal.aborted) return;
-            latestStreamText = accumulated;
-            const now = Date.now();
-            if (!streamRenderPending && now - lastStreamRenderAt >= 110) {
-              lastStreamRenderAt = now;
-              renderStreamBody(accumulated).catch(() => {});
-            } else if (!streamRenderPending) {
-              streamRenderPending = true;
-              streamRenderTimer = setTimeout(() => {
-                streamRenderTimer = null;
-                streamRenderPending = false;
-                lastStreamRenderAt = Date.now();
-                if (latestStreamText) renderStreamBody(latestStreamText).catch(() => {});
-              }, 110);
-            }
+            const cleanPartial = accumulated.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
+            if (cleanPartial) streamRenderer.schedule(cleanPartial);
           },
           signal
         );
       } finally {
-        if (streamRenderTimer) {
-          clearTimeout(streamRenderTimer);
-          streamRenderTimer = null;
-        }
-        streamRenderPending = false;
+        streamRenderer.cancel();
       }
       if (token !== aiSearchSessionToken || signal.aborted) return;
 
       const cleanAnswer = answerMarkdown.replace(/!\[[^\]]*\]\([^)]*\)/g, '').trim();
-      const renderedHtml = await parseMarkdownBody(cleanAnswer);
+      await streamRenderer.flushNow(cleanAnswer);
       if (token !== aiSearchSessionToken || signal.aborted) return;
+      const renderedHtml = latestRenderedHtml || escHtml(cleanAnswer);
 
       if (aiRagContainer) {
         const sourcesHtml =
@@ -645,11 +626,6 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         ? highlightTerms
         : queryText.toLowerCase().split(/\s+/).filter(Boolean);
       const items = results.map(({ note, score, hasEmbedding, bestChunkText }) => {
-        const noteCats = getNoteCategories(note);
-        const catBadgesHtml = noteCats.map(cid => {
-          const c = CATEGORIES[cid];
-          return c ? `<span class="detail-cat-badge">${c.icon} ${escHtml(c.name)}</span>` : '';
-        }).join('');
         const simPct = Math.round(score * 100);
         const simBadge = `<span class="ai-sim-badge">${hasEmbedding ? `🎯 관련도 ${simPct}%` : `키워드 매칭`}</span>`;
         const snippet = buildKwicSnippet(
@@ -658,19 +634,11 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           searchTokens,
           145
         );
-        const titleHtml = note.locked
-          ? '🔒 ' + escHtml(note.title || '제목 없음')
-          : escHtml(note.title || '제목 없음');
-        const snippetHtml = note.locked
-          ? '🔒 잠긴 메모입니다'
-          : escHtml(snippet);
-
-        return `<div class="search-result-item" data-id="${escHtml(note.id || '')}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
-          <div class="search-result-title">${titleHtml}${simBadge}</div>
-          ${catBadgesHtml}
-          ${getNoteTags(note).map(t => `<span class="search-result-cat" style="background:var(--sky-dark);color:white;margin-left:4px">#${escHtml(t)}</span>`).join('')}
-          <div class="search-result-body">${snippetHtml}</div>
-        </div>`;
+        return renderSearchResultCardHtml({
+          note,
+          titleSuffixHtml: simBadge,
+          snippetHtml: note.locked ? '🔒 잠긴 메모입니다' : escHtml(snippet),
+        });
       }).join('');
 
       if (searchResults) {
@@ -727,27 +695,44 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
   const SEARCH_RENDER_LIMIT = 40;
   let lastKeywordResults: NoteIndexItem[] = [];
   let lastKeywordTerms: string[] = [];
-  let lastKeywordRawQuery = '';
-  let lastKeywordIsChoseong = false;
   let lastKeywordShownCount = 0;
   let keywordSortMode: 'relevance' | 'latest' = 'relevance';
   let keywordMetaOnly = false;
 
-  function renderKeywordCardHtml(
-    note: NoteIndexItem,
-    keywords: string[],
-    isChoseong = false,
-    rawQuery = ''
-  ): string {
-    const noteCats = getNoteCategories(note);
+  function renderSearchResultCardHtml(params: {
+    note: { id?: string; title?: string; category: string; categories?: string[]; tag?: string | null; tags?: string[]; locked?: boolean };
+    snippetHtml: string;
+    titleSuffixHtml?: string;
+    noteCats?: string[];
+    noteTags?: string[];
+  }): string {
+    const { note, snippetHtml, titleSuffixHtml = '' } = params;
+    const noteCats = params.noteCats ?? getNoteCategories(note);
+    const noteTags = params.noteTags ?? getNoteTags(note);
     const catBadgesHtml = noteCats.map(cid => {
       const c = CATEGORIES[cid];
       return c ? `<span class="detail-cat-badge">${c.icon} ${escHtml(c.name)}</span>` : '';
     }).join('');
-    const titleHtml = note.locked
-      ? '🔒 ' + escHtml(note.title || '제목 없음')
-      : escHtml(note.title || '제목 없음');
-    const fullBodyLower = note.locked ? undefined : getCachedPlainBodyLower(note.id);
+    const titleHtml = (note.locked ? '🔒 ' : '') + escHtml(note.title || '제목 없음');
+    const tagsHtml = noteTags
+      .map(t => `<span class="search-result-cat" style="background:var(--sky-dark);color:white;margin-left:4px">#${escHtml(t)}</span>`)
+      .join('');
+    return `<div class="search-result-item" data-id="${escHtml(note.id || '')}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
+      <div class="search-result-title">${titleHtml}${titleSuffixHtml}</div>
+      ${catBadgesHtml}
+      ${tagsHtml}
+      <div class="search-result-body">${snippetHtml}</div>
+    </div>`;
+  }
+
+  function renderKeywordCardHtml(
+    note: NoteIndexItem,
+    keywords: string[],
+    precomputed?: { cats?: string[]; tags?: string[]; fullBodyLower?: string }
+  ): string {
+    const fullBodyLower = note.locked
+      ? undefined
+      : (precomputed?.fullBodyLower !== undefined ? precomputed.fullBodyLower : getCachedPlainBodyLower(note.id));
     const summaryText = !note.locked && typeof note.summary === 'string' ? note.summary.trim() : '';
     const summaryLower = summaryText.toLowerCase();
     const titleLower = (note.title || '').toLowerCase();
@@ -765,12 +750,12 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
         ? `<span style="color:#4338CA;font-weight:700;font-size:11.5px;margin-right:4px">📝 요약</span>${escHtml(summaryText)}`
         : escHtml(kwicSnippet);
 
-    return `<div class="search-result-item" data-id="${escHtml(note.id)}" data-cat="${escHtml(note.category)}" role="button" tabindex="0">
-      <div class="search-result-title">${titleHtml}</div>
-      ${catBadgesHtml}
-      ${getNoteTags(note).map(t => `<span class="search-result-cat" style="background:var(--sky-dark);color:white;margin-left:4px">#${escHtml(t)}</span>`).join('')}
-      <div class="search-result-body">${snippetHtml}</div>
-    </div>`;
+    return renderSearchResultCardHtml({
+      note,
+      snippetHtml,
+      noteCats: precomputed?.cats,
+      noteTags: precomputed?.tags,
+    });
   }
 
   function appendMoreKeywordResults() {
@@ -779,7 +764,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     const nextEnd = Math.min(lastKeywordShownCount + SEARCH_RENDER_LIMIT, lastKeywordResults.length);
     const chunkHtml = lastKeywordResults
       .slice(lastKeywordShownCount, nextEnd)
-      .map(n => renderKeywordCardHtml(n, lastKeywordTerms, lastKeywordIsChoseong, lastKeywordRawQuery))
+      .map(n => renderKeywordCardHtml(n, lastKeywordTerms))
       .join('');
     lastKeywordShownCount = nextEnd;
     if (moreBtn) {
@@ -854,11 +839,10 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           }
         }
       } else {
-        const scoreCandidate = (entry: SearchIndexEntry, matchedGroups: number) => {
+        const scoreCandidate = (entry: SearchIndexEntry, matchedGroups: number, fullBodyLower: string) => {
           const n = entry.note;
           const titleLower = entry.titleLower ?? (n.title || '').toLowerCase();
           const metaLower = entry.metaLower ?? `${n.keywords || ''} ${getNoteTags(n).join(' ')}`.toLowerCase();
-          const fullBodyLower = (n.locked || keywordMetaOnly) ? '' : (getCachedPlainBodyLower(n.id) || '');
           let rank = matchedGroups * 50;
           if (titleLower.trim() === cleanQueryLower) {
             rank += 220;
@@ -899,7 +883,7 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           return { note: n, rank, latestMs };
         };
 
-        const partialCandidates: { entry: SearchIndexEntry; count: number }[] = [];
+        const partialCandidates: { entry: SearchIndexEntry; count: number; fullBodyLower: string }[] = [];
         for (const entry of scopedIdx) {
           const titleLower = entry.titleLower ?? (entry.note.title || '').toLowerCase();
           const metaLower = entry.metaLower ?? `${entry.note.keywords || ''} ${getNoteTags(entry.note).join(' ')}`.toLowerCase();
@@ -920,16 +904,16 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
             if (groupHit) matchedGroupCount++;
           }
           if (matchedGroupCount === groups.length && groups.length > 0) {
-            matchedScored.push(scoreCandidate(entry, matchedGroupCount));
+            matchedScored.push(scoreCandidate(entry, matchedGroupCount, fullBodyLower));
           } else if (matchedGroupCount > 0 && groups.length >= 2) {
-            partialCandidates.push({ entry, count: matchedGroupCount });
+            partialCandidates.push({ entry, count: matchedGroupCount, fullBodyLower });
           }
         }
 
         // 모든 어근이 동시에 들어간 메모가 0건일 때 일부 어근이 일치하는 후보를 부분 일치로 제시
         if (matchedScored.length === 0 && partialCandidates.length > 0) {
           isPartialOrFallback = true;
-          matchedScored = partialCandidates.map(c => scoreCandidate(c.entry, c.count));
+          matchedScored = partialCandidates.map(c => scoreCandidate(c.entry, c.count, c.fullBodyLower));
         }
       }
 
@@ -941,18 +925,21 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       }
       const results = matchedScored.map(item => item.note);
 
-      // DOM 과부하 방지: 상위 SEARCH_RENDER_LIMIT(40건)만 우선 시그니처 비교 및 렌더링
-      const visibleSlice = results.slice(0, SEARCH_RENDER_LIMIT);
-      const signature = `${scopeCatId || 'ALL'}::${keyword}::${keywordSortMode}::${keywordMetaOnly ? 'M' : 'A'}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visibleSlice.map(n => `${n.id}|${n.title || ''}|${n.locked ? 1 : 0}|${toMillis(n.updatedAt)}|${getNoteTags(n).join(',')}|${getNoteCategories(n).join(',')}|${n.locked ? 0 : (getCachedPlainBodyLower(n.id)?.length || 0)}`).join(';;')}`;
+      // DOM 과부하 방지: 상위 SEARCH_RENDER_LIMIT(40건)의 메타·본문 캐시를 1회만 조회해 시그니처 비교와 카드 렌더링에 재사용
+      const visiblePrepared = results.slice(0, SEARCH_RENDER_LIMIT).map(note => ({
+        note,
+        tags: getNoteTags(note),
+        cats: getNoteCategories(note),
+        fullBodyLower: note.locked ? undefined : getCachedPlainBodyLower(note.id),
+      }));
+      const signature = `${scopeCatId || 'ALL'}::${keyword}::${keywordSortMode}::${keywordMetaOnly ? 'M' : 'A'}::${isPartialOrFallback ? 'P' : 'F'}::${results.length}::${visiblePrepared.map(v => `${v.note.id}|${v.note.title || ''}|${v.note.locked ? 1 : 0}|${toMillis(v.note.updatedAt)}|${v.tags.join(',')}|${v.cats.join(',')}|${v.fullBodyLower?.length || 0}`).join(';;')}`;
       if (fromCacheSync && signature === lastRenderedSearchSignature) {
         return;
       }
       lastRenderedSearchSignature = signature;
       lastKeywordResults = results;
       lastKeywordTerms = Array.from(new Set([...Array.from(originalQueryTokens), ...highlightTerms]));
-      lastKeywordRawQuery = keyword;
-      lastKeywordIsChoseong = isChoseongQuery;
-      lastKeywordShownCount = visibleSlice.length;
+      lastKeywordShownCount = visiblePrepared.length;
 
       if (results.length === 0) {
         const metaResetHtml = keywordMetaOnly
@@ -988,10 +975,10 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
           <button id="search-home-btn" style="font-size:12px;padding:5px 12px;border-radius:8px;border:1.5px solid var(--border-color);background:transparent;color:var(--text);cursor:pointer;font-weight:600">${getSearchExitLabel()}</button>
         </div>
       </div>`;
-      const items = visibleSlice
-        .map(note => renderKeywordCardHtml(note, highlightTerms, isChoseongQuery, keyword))
+      const items = visiblePrepared
+        .map(v => renderKeywordCardHtml(v.note, highlightTerms, { cats: v.cats, tags: v.tags, fullBodyLower: v.fullBodyLower }))
         .join('');
-      const remaining = results.length - visibleSlice.length;
+      const remaining = results.length - visiblePrepared.length;
       const moreBtnHtml = remaining > 0
         ? `<button type="button" id="btn-search-more" style="width:100%;margin-top:6px;padding:10px;border-radius:10px;border:1.5px solid var(--border-color);background:var(--white);color:var(--text);font-size:13px;font-weight:600;cursor:pointer">더 보기 (남은 ${remaining}건)</button>`
         : '';
@@ -1341,6 +1328,34 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
 
     const itemOf = (e: Event) => (e.target as HTMLElement).closest('.search-result-item') as HTMLElement | null;
 
+    const handleSearchResultControlClick = (target: HTMLElement): boolean => {
+      if (target.closest('[data-run-ai-search]')) {
+        const q = searchInput ? searchInput.value.trim() : '';
+        searchInput?.blur();
+        runAiSemanticSearch(q);
+        return true;
+      }
+      if (target.closest('#btn-search-sort-toggle')) {
+        keywordSortMode = keywordSortMode === 'relevance' ? 'latest' : 'relevance';
+        if (lastSearchedQuery) doSearch(lastSearchedQuery);
+        return true;
+      }
+      if (target.closest('#btn-search-meta-toggle')) {
+        keywordMetaOnly = !keywordMetaOnly;
+        if (lastSearchedQuery) doSearch(lastSearchedQuery);
+        return true;
+      }
+      if (target.closest('#btn-search-more')) {
+        appendMoreKeywordResults();
+        return true;
+      }
+      if (target.closest('#search-home-btn')) {
+        exitSearchAndReturn();
+        return true;
+      }
+      return false;
+    };
+
     searchResults.addEventListener('touchstart', (e: TouchEvent) => {
       if (e.touches.length !== 1) {
         isMoving = true;
@@ -1374,52 +1389,11 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
     searchResults.addEventListener('touchend', (e: TouchEvent) => {
       isPointerDownOnSearchResults = false;
 
-      if (!isMoving && (e.target as HTMLElement).closest('[data-run-ai-search]')) {
+      if (!isMoving && handleSearchResultControlClick(e.target as HTMLElement)) {
         lastHandledTouchAt = Date.now();
         if (e.cancelable) e.preventDefault();
         touchStartId = null;
         touchStartItem = null;
-        const q = searchInput ? searchInput.value.trim() : '';
-        searchInput?.blur();
-        runAiSemanticSearch(q);
-        return;
-      }
-
-      if (!isMoving && (e.target as HTMLElement).closest('#btn-search-sort-toggle')) {
-        lastHandledTouchAt = Date.now();
-        if (e.cancelable) e.preventDefault();
-        touchStartId = null;
-        touchStartItem = null;
-        keywordSortMode = keywordSortMode === 'relevance' ? 'latest' : 'relevance';
-        if (lastSearchedQuery) doSearch(lastSearchedQuery);
-        return;
-      }
-
-      if (!isMoving && (e.target as HTMLElement).closest('#btn-search-meta-toggle')) {
-        lastHandledTouchAt = Date.now();
-        if (e.cancelable) e.preventDefault();
-        touchStartId = null;
-        touchStartItem = null;
-        keywordMetaOnly = !keywordMetaOnly;
-        if (lastSearchedQuery) doSearch(lastSearchedQuery);
-        return;
-      }
-
-      if (!isMoving && (e.target as HTMLElement).closest('#btn-search-more')) {
-        lastHandledTouchAt = Date.now();
-        if (e.cancelable) e.preventDefault();
-        touchStartId = null;
-        touchStartItem = null;
-        appendMoreKeywordResults();
-        return;
-      }
-
-      if (!isMoving && (e.target as HTMLElement).closest('#search-home-btn')) {
-        lastHandledTouchAt = Date.now();
-        if (e.cancelable) e.preventDefault();
-        touchStartId = null;
-        touchStartItem = null;
-        exitSearchAndReturn();
         return;
       }
 
@@ -1467,42 +1441,9 @@ export function initSearchModule(deps: SearchModuleDeps): SearchModuleApi {
       isPointerDownOnSearchResults = false;
       if (Date.now() - lastHandledTouchAt < 700) return;
 
-      if ((e.target as HTMLElement).closest('[data-run-ai-search]')) {
+      if (handleSearchResultControlClick(e.target as HTMLElement)) {
         mouseDownId = null;
         mouseDownItem = null;
-        const q = searchInput ? searchInput.value.trim() : '';
-        searchInput?.blur();
-        runAiSemanticSearch(q);
-        return;
-      }
-
-      if ((e.target as HTMLElement).closest('#btn-search-sort-toggle')) {
-        mouseDownId = null;
-        mouseDownItem = null;
-        keywordSortMode = keywordSortMode === 'relevance' ? 'latest' : 'relevance';
-        if (lastSearchedQuery) doSearch(lastSearchedQuery);
-        return;
-      }
-
-      if ((e.target as HTMLElement).closest('#btn-search-meta-toggle')) {
-        mouseDownId = null;
-        mouseDownItem = null;
-        keywordMetaOnly = !keywordMetaOnly;
-        if (lastSearchedQuery) doSearch(lastSearchedQuery);
-        return;
-      }
-
-      if ((e.target as HTMLElement).closest('#btn-search-more')) {
-        mouseDownId = null;
-        mouseDownItem = null;
-        appendMoreKeywordResults();
-        return;
-      }
-
-      if ((e.target as HTMLElement).closest('#search-home-btn')) {
-        mouseDownId = null;
-        mouseDownItem = null;
-        exitSearchAndReturn();
         return;
       }
 
