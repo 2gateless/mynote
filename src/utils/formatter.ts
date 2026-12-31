@@ -336,8 +336,13 @@ export async function parseMarkdownBody(rawBody: string, options?: ParseMarkdown
   // 마크다운 본문 내 외부 링크(<a>) 클릭 시 PWA 단독 창이 이탈하지 않도록 새 탭 열기 속성 보장
   parsedBody = parsedBody.replace(/<a\s+(?![^>]*\btarget=)([^>]*\bhref=["']https?:\/\/[^>]*)>/gi, '<a target="_blank" rel="noopener noreferrer" $1>');
 
-  // 마크다운 본문 이미지에 지연 로딩 및 비동기 디코딩 속성 보장
-  parsedBody = parsedBody.replace(/<img\s+(?![^>]*\bloading=)/gi, '<img loading="lazy" decoding="async" ');
+  // 마크다운 본문 이미지 로딩 속성 보장 (상세 화면 첫 2장은 즉시 표시해 지연 디코딩 깜빡임 방지)
+  let detailImgSeq = 0;
+  parsedBody = parsedBody.replace(/<img\s+(?![^>]*\bloading=)/gi, () => {
+    const eager = Boolean(options?.interactiveTasks && detailImgSeq < 2);
+    detailImgSeq++;
+    return eager ? '<img loading="eager" decoding="sync" ' : '<img loading="lazy" decoding="async" ';
+  });
 
   // ⑥ KaTeX 수식 복원
   if (mathBlocks.length > 0) {

@@ -578,9 +578,13 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     const content = $('detail-content');
     if (!content) return;
     const rawBodyText = note.body || '';
+    const hasInlineImgInBody = /!\[[^\]]*\]\(|<img\b/i.test(rawBodyText);
     const imgs = (note.images || []).filter(i => i?.url && !rawBodyText.includes(i.url));
     const imgHtml = imgs.length > 0
-      ? `<div class="detail-images">${imgs.map(i => `<img class="detail-img" src="${escHtml(i.url)}" alt="이미지" loading="lazy" decoding="async">`).join('')}</div>`
+      ? `<div class="detail-images">${imgs.map((i, idx) => {
+          const eager = !hasInlineImgInBody && idx < 2;
+          return `<img class="detail-img" src="${escHtml(i.url)}" alt="이미지" loading="${eager ? 'eager' : 'lazy'}" decoding="${eager ? 'sync' : 'async'}">`;
+        }).join('')}</div>`
       : '';
 
     const parsedBody = await parseMarkdownBody(note.body || '', { interactiveTasks: true });
@@ -630,7 +634,9 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       <div id="detail-backlinks-slot"></div>
       ${relatedSlotHtml}`;
     decorateDetailImages(content);
-    showAppScreen('detail');
+    if (currentScreen() !== 'detail') {
+      showAppScreen('detail');
+    }
 
     // ⑤ 역방향 링크(Backlinks): scheduler.yield로 메인 스레드를 양보하며 비동기 스캔 (Long Task 방지)
     renderBacklinksForCurrentNote(note, token);
@@ -971,7 +977,16 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       }
       detailFrom = from || 'list';
       syncActiveCategoryForNote(cachedDetail);
-      showAppScreen('detail');
+      // 이전 메모 잔상이 잠깐 보이지 않도록 제목을 즉시 갱신하고 다른 메모 DOM은 비운 뒤 전환
+      const detailHeaderTitle = $('detail-header-title');
+      if (detailHeaderTitle) detailHeaderTitle.textContent = cachedDetail.title || '제목 없음';
+      if (prevNoteId !== noteId) {
+        const content = $('detail-content');
+        if (content) content.innerHTML = '';
+      }
+      if (currentScreen() !== 'detail') {
+        showAppScreen('detail');
+      }
       recordFastRenderedMeta(cachedDetail);
       await openDetail(cachedDetail, from, reqToken, false);
       if (reqToken !== detailRenderToken) return;
