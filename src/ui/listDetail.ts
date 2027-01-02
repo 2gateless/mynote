@@ -208,10 +208,19 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
     }
   }
 
+  function clearInactiveDetailDom() {
+    if (currentScreen() === 'detail') return;
+    const detailContent = $('detail-content');
+    if (!detailContent || detailContent.childNodes.length === 0) return;
+    detailContent.querySelectorAll('img').forEach(img => img.removeAttribute('src'));
+    detailContent.replaceChildren();
+  }
+
   function releaseDetailMemoryCache() {
     noteDetailCache.clear();
     relatedNotesCache.clear();
     activeUnlinkedState = null;
+    clearInactiveDetailDom();
     if (currentScreen() !== 'list') {
       renderedListEntries = [];
       renderedListShownCount = 0;
@@ -721,7 +730,10 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
 
     // 상단 이미지(최대 2장)를 오프스크린에서 먼저 디코딩(최대 380ms)한 뒤 한 프레임에 화면 전환·마운트
     await waitForInitialDetailImages(tmpRoot, 2, 380);
-    if (token !== detailRenderToken) return;
+    if (token !== detailRenderToken) {
+      tmpRoot.querySelectorAll('img').forEach(img => img.removeAttribute('src'));
+      return;
+    }
 
     applyPendingImagePlaceholders(tmpRoot);
     if (detailHeaderTitle) detailHeaderTitle.textContent = note.title || '제목 없음';
@@ -1274,6 +1286,7 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
         appState.currentTag = null;
         showAppScreen('home');
       }
+      clearInactiveDetailDom();
       await deps.reopenChatbotModal?.();
       return;
     }
@@ -1281,16 +1294,22 @@ export function initListDetailModule(deps: ListDetailDeps): ListDetailApi {
       appState.currentCat = null;
       appState.currentTag = null;
       showAppScreen('home');
+      clearInactiveDetailDom();
       return;
     }
     if (detailFrom === 'search') {
-      if (deps.restoreSearchScreenIfHasContent()) return;
+      if (deps.restoreSearchScreenIfHasContent()) {
+        clearInactiveDetailDom();
+        return;
+      }
       deps.resetSearchUI();
       appState.currentCat = null;
       appState.currentTag = null;
       showAppScreen('home');
+      clearInactiveDetailDom();
     } else {
       goBackToList();
+      clearInactiveDetailDom();
     }
   }
 

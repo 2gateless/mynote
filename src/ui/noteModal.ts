@@ -1044,6 +1044,9 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
     closeImageSubModals();
     closePdfInsertModal();
     closeDialog(noteLinkModal);
+    visibleNoteLinkTitles = [];
+    visibleNoteLinkIds = [];
+    if (noteLinkList) noteLinkList.innerHTML = '';
     appState.sortedNotesByTitle = null;
     cachedTitleCountMap = null;
     cachedTitleCountSource = null;
@@ -1078,6 +1081,7 @@ export function initNoteModalModule(deps: NoteModalDeps): NoteModalApi {
         deps.getImage().then(m => m.deleteImagesFromStorage(pathsToDelete)).catch(console.error);
       }
     }
+    appState.existingImages = [];
     appState.editingNoteId = null;
   }
 

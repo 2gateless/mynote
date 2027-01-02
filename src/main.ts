@@ -286,13 +286,15 @@ function syncCountsAndPersistCache(notes: NoteIndexItem[]) {
   schedulePersistSearchCache(notes);
 }
 
+let isImageViewerLoaded = false;
+
 function releaseTransientMemoryCaches() {
   invalidateDerivedNoteCaches();
   clearFormatterTransientCaches();
   releaseNoteBodiesMemoryCache();
   listDetailApi?.releaseDetailMemoryCache();
   searchApi?.releaseSearchMemoryCache();
-  if (!isDialogOpen('img-viewer')) {
+  if (isImageViewerLoaded && !isDialogOpen('img-viewer')) {
     import('./ui/imageViewerAssets').then(m => m.clearViewerAssetCaches()).catch(() => {});
   }
   if (aiModulePromise) {
@@ -1384,7 +1386,12 @@ if (btnDeniedSignout) btnDeniedSignout.onclick = handleSignOut;
 
 // ── 이미지 뷰어 지연 로딩 & PIN 모달 초기화
 const initViewerDeferred = () => {
-  import('./ui/imageViewer').then(m => m.initImageViewer()).catch(console.warn);
+  import('./ui/imageViewer')
+    .then(m => {
+      m.initImageViewer();
+      isImageViewerLoaded = true;
+    })
+    .catch(console.warn);
 };
 if ('requestIdleCallback' in window) {
   (window as any).requestIdleCallback(initViewerDeferred, { timeout: 2000 });

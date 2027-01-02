@@ -1648,4 +1648,5 @@ export function buildKwicSnippet(
 export function clearFormatterTransientCaches() {
   tokenBoundaryRegexCache.clear();
   koreanImeRegexCache.clear();
+  koreanImeGlobalRegexCache.clear();
 }
