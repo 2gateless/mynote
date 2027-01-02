@@ -48,9 +48,12 @@
 ### 5. ✏️ 메모 추가·수정 공간 확대 & 앱 전반 메모리 효율화
 - **더 넓고 쾌적한 메모 편집 공간 (`style.css`)**:
   - 본문 입력창(`#note-body`) 높이를 모바일 `clamp(240px, 48dvh, 480px)`, PC/태블릿 `clamp(340px, 52dvh, 560px)`로 확대하고, 메모 모달 최대 가로 폭을 `760px`(최대 높이 모바일 `97dvh`, PC `92dvh`)로 넓혔습니다.
-- **지연 로드 · 저할당 검색 · 적응형 메모리 반납 (`chatbotModal.ts`, `ai.ts`, `notesCache.ts`, `main.ts`)**:
+- **지연 로드 · 저할당 검색 · 적응형 메모리 반납 (`chatbotModal.ts`, `ai.ts`, `notesCache.ts`, `main.ts`, `listDetail.ts`, `noteModal.ts`, `formatter.ts`)**:
   - 챗봇 UI를 별도 지연 로드 청크(`chatbotModal.js`)로 분리해 미사용 시 초기 번들 및 상시 RAM 점유를 `0`으로 유지하며, 대화 히스토리는 최대 24개 메시지 슬라이딩 상한과 경량 출처 메타만 유지합니다.
   - 1,400+ 메모 하이브리드 검색 루프의 단명 객체/Set 할당을 `Uint8Array` 재사용 버퍼로 대체해 GC 부하를 줄였고, 모바일/저메모리 기기의 유휴 캐시 반납 주기를 **45초**로 단축하고 유휴 시간에 삭제·잠금된 고아 본문 캐시를 IndexedDB에서 자동 청소(`pruneOrphanNoteBodies`)합니다.
+  - 미사용 이미지 뷰어 에셋 선로드 차단(`isImageViewerLoaded` 가드), 상세 화면 이탈·취소 시 비활성 `#detail-content` 및 오프스크린 `tmpRoot` 이미지 비트맵/`src` 즉시 해제, `koreanImeGlobalRegexCache` 정리, 에디터 닫힘 시 `noteLinkList` DOM·임시 배열 정리를 적용했습니다.
+- **TypeScript 7.1.2 네이티브 컴파일러 전환 (`package.json`)**:
+  - 기존 TypeScript `6.0.3`에서 Go 기반 네이티브 컴파일러 **TypeScript `7.1.2`** 로 전환하여 `typecheck` · `test`(12개 파일 · 97개) · `build` 전체 통과를 확인했습니다.
 
 ### 6. ⚡ 무깜빡임 0ms 시동 & 홈 빠른 접근 (`🕒 최근 메모` · `✏️ 새 메모`)
 - **초기 실행 깜빡임(FOUC) 제거 & 오프라인 우선 시동**:
@@ -197,6 +200,8 @@ gsutil cors set storage-cors.json gs://<YOUR_FIREBASE_STORAGE_BUCKET>
 
 ```text
 mynote/
+├── .agents/                    # 프로젝트 규칙(AGENTS.md) 및 Google 공식 스킬(finding-google-skills, sign-in-with-google-web)
+├── skills-lock.json            # 프로젝트 설치 스킬 잠금 파일
 ├── .github/workflows/
 │   └── deploy.yml              # Node.js 24 기반 빌드·테스트 및 GitHub Pages 2단계 배포 워크플로
 ├── firebase.json               # Firebase Firestore 및 Storage 보안 규칙 배포 설정
@@ -249,7 +254,7 @@ mynote/
 │   │   └── toast.ts            # Popover Top Layer 기반 알림 및 실행 취소(Undo 액션) 토스트
 │   └── types/
 │       └── index.ts            # Note, NoteIndexItem 등 TypeScript 인터페이스 정의
-├── tests/                      # Vitest 단위 및 회귀 방지 테스트 스위트 (12개 파일)
+├── tests/                      # Vitest 단위 및 회귀 방지 테스트 스위트 (12개 파일 · 97개 테스트)
 │   ├── ai.test.ts              # 하이브리드 검색·임베딩·멀티턴 쿼리 확장·기간 힌트·AI 유틸 테스트
 │   ├── aiGeminiClient.test.ts  # Gemini API 클라이언트 응답 파싱·오류 처리·재시도 테스트
 │   ├── autoMetaEnrich.test.ts  # 저장 시 AI 요약·태그 조건부 자동 보강 판별 테스트
