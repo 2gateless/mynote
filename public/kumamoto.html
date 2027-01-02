@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>쿠라모토 동기화 시뮬레이션 (Kuramoto Model)</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --panel: #111827;
+      --panel-2: #172033;
+      --border: #243047;
+      --text: #e5e7eb;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #a78bfa;
+      --success: #34d399;
+      --warn: #fbbf24;
+      --danger: #f87171;
+      --radius: 14px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", Roboto, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      min-height: 100%;
+      background: radial-gradient(circle at top right, #111c33 0%, var(--bg) 52%);
+      color: var(--text);
+      font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      width: 100%;
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* 상단 헤더 */
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 14px 18px;
+      background: rgba(17, 24, 39, 0.88);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      backdrop-filter: blur(8px);
+    }
+
+    .title-group h1 {
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #f8fafc;
+    }
+
+    .title-group p {
+      margin-top: 3px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      font-family: var(--mono);
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+      box-shadow: 0 0 10px var(--warn);
+      transition: background 0.25s, box-shadow 0.25s;
+    }
+
+    /* 메인 그리드 */
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(290px, 1.1fr) minmax(290px, 1fr);
+      gap: 14px;
+      align-items: stretch;
+    }
+
+    @media (max-width: 860px) {
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: rgba(17, 24, 39, 0.9);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .card-title {
+      font-size: 0.88rem;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+
+    .card-sub {
+      font-size: 0.74rem;
+      color: var(--muted);
+    }
+
+    /* 캔버스 래퍼 */
+    .circle-wrap {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      max-height: 460px;
+      margin: 0 auto;
+      border-radius: 12px;
+      background: radial-gradient(circle at center, #0f172a 0%, #090d16 100%);
+      border: 1px solid rgba(56, 189, 248, 0.14);
+      overflow: hidden;
+    }
+
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: 185px;
+      border-radius: 12px;
+      background: #090d16;
+      border: 1px solid rgba(148, 163, 184, 0.15);
+      overflow: hidden;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* 색상 범례 */
+    .legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.72rem;
+      color: var(--muted);
+    }
+
+    .gradient-bar {
+      flex: 1;
+      height: 6px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #34d399, #fbbf24, #f87171);
+    }
+
+    /* 수치 카드 */
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+
+    @media (max-width: 520px) {
+      .metrics {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    .metric {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .metric-label {
+      font-size: 0.69rem;
+      color: var(--muted);
+    }
+
+    .metric-value {
+      font-family: var(--mono);
+      font-size: 1.05rem;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+
+    .metric-value.r-val {
+      color: var(--accent);
+    }
+
+    /* 컨트롤 영역 */
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .controls {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .control-label {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 0.8rem;
+    }
+
+    .control-label span.name {
+      color: #cbd5e1;
+      font-weight: 500;
+    }
+
+    .control-label span.val {
+      font-family: var(--mono);
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: #1e293b;
+      outline: none;
+      cursor: pointer;
+    }
+
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid #0b0f19;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+      cursor: pointer;
+    }
+
+    input[type="range"]::-moz-range-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid #0b0f19;
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+      cursor: pointer;
+    }
+
+    .range-hints {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.68rem;
+      color: #64748b;
+      font-family: var(--mono);
+    }
+
+    /* 버튼 영역 */
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    button {
+      flex: 1;
+      min-width: 90px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.08s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    button:hover {
+      border-color: var(--accent);
+      background: #1e293b;
+    }
+
+    button:active {
+      transform: scale(0.98);
+    }
+
+    button.primary {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: rgba(56, 189, 248, 0.6);
+      color: #e0f2fe;
+    }
+
+    button.primary:hover {
+      background: rgba(56, 189, 248, 0.28);
+    }
+
+    .preset-label {
+      font-size: 0.74rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .preset-btn {
+      font-size: 0.76rem;
+      padding: 8px 10px;
+    }
+
+    .preset-btn.active {
+      border-color: var(--accent-2);
+      background: rgba(167, 139, 250, 0.18);
+      color: #ede9fe;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="title-group">
+        <h1>쿠라모토 동기화 시뮬레이션</h1>
+        <p>dθᵢ/dt = ωᵢ + (K / N) · Σ sin(θⱼ − θᵢ) &nbsp;|&nbsp; RK4 수치 적분</p>
+      </div>
+      <div class="status-badge">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">임계점 부근</span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <!-- 왼쪽: 단위원 위상 공간 캔버스 -->
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title">위상 공간 (단위원)</div>
+          <div class="card-sub">화살표: 질서 변수 r·e^(iψ)</div>
+        </div>
+        <div class="circle-wrap" id="circleWrap">
+          <canvas id="circleCanvas"></canvas>
+        </div>
+        <div class="legend">
+          <span>느림 (ωᵢ &lt; 0)</span>
+          <div class="gradient-bar"></div>
+          <span>빠름 (ωᵢ &gt; 0)</span>
+        </div>
+      </section>
+
+      <!-- 오른쪽: 그래프 + 지표 + 컨트롤 -->
+      <div class="right-col">
+        <section class="card">
+          <div class="card-header">
+            <div class="card-title">질서 변수 r(t) 변화</div>
+            <div class="card-sub">0 (무질서) → 1 (완전 동기화)</div>
+          </div>
+          <div class="chart-wrap" id="chartWrap">
+            <canvas id="chartCanvas"></canvas>
+          </div>
+          <div class="metrics">
+            <div class="metric">
+              <span class="metric-label">질서 변수 r</span>
+              <span class="metric-value r-val" id="valR">0.00</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">결합 세기 K</span>
+              <span class="metric-value" id="valK">2.00</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">임계값 K_c</span>
+              <span class="metric-value" id="valKc">1.60</span>
+            </div>
+            <div class="metric">
+              <span class="metric-label">평균 위상 ψ</span>
+              <span class="metric-value" id="valPsi">0°</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="card controls">
+          <div class="control-group">
+            <div class="control-label">
+              <span class="name">결합 세기 (K)</span>
+              <span class="val" id="labelK">2.00</span>
+            </div>
+            <input type="range" id="sliderK" min="0" max="5" step="0.05" value="2.0" />
+            <div class="range-hints">
+              <span>0.0</span>
+              <span id="kcHint">K_c ≈ 1.60</span>
+              <span>5.0</span>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span class="name">진동자 수 (N)</span>
+              <span class="val" id="labelN">60</span>
+            </div>
+            <input type="range" id="sliderN" min="10" max="200" step="2" value="60" />
+          </div>
+
+          <div class="control-group">
+            <div class="control-label">
+              <span class="name">고유 진동수 분산 (σ)</span>
+              <span class="val" id="labelSigma">1.00</span>
+            </div>
+            <input type="range" id="sliderSigma" min="0.2" max="2.5" step="0.05" value="1.0" />
+          </div>
+
+          <div>
+            <div class="preset-label">상태 프리셋</div>
+            <div class="btn-row">
+              <button class="preset-btn" data-k="0.2">무질서 (K=0.2)</button>
+              <button class="preset-btn" data-k="1.6">임계점 부근 (K=1.6)</button>
+              <button class="preset-btn" data-k="4.0">강한 동기화 (K=4.0)</button>
+            </div>
+          </div>
+
+          <div class="btn-row">
+            <button class="primary" id="btnToggle">일시정지</button>
+            <button id="btnReset">무작위 초기화</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      // DOM 요소 참조
+      const circleCanvas = document.getElementById("circleCanvas");
+      const circleCtx = circleCanvas.getContext("2d");
+      const circleWrap = document.getElementById("circleWrap");
+
+      const chartCanvas = document.getElementById("chartCanvas");
+      const chartCtx = document.getElementById("chartCanvas").getContext("2d");
+      const chartWrap = document.getElementById("chartWrap");
+
+      const sliderK = document.getElementById("sliderK");
+      const sliderN = document.getElementById("sliderN");
+      const sliderSigma = document.getElementById("sliderSigma");
+
+      const labelK = document.getElementById("labelK");
+      const labelN = document.getElementById("labelN");
+      const labelSigma = document.getElementById("labelSigma");
+      const kcHint = document.getElementById("kcHint");
+
+      const valR = document.getElementById("valR");
+      const valK = document.getElementById("valK");
+      const valKc = document.getElementById("valKc");
+      const valPsi = document.getElementById("valPsi");
+
+      const statusDot = document.getElementById("statusDot");
+      const statusText = document.getElementById("statusText");
+
+      const btnToggle = document.getElementById("btnToggle");
+      const btnReset = document.getElementById("btnReset");
+      const presetBtns = Array.from(document.querySelectorAll(".preset-btn"));
+
+      // 시뮬레이션 상태
+      let N = parseInt(sliderN.value, 10);
+      let K = parseFloat(sliderK.value);
+      let sigma = parseFloat(sliderSigma.value);
+      let isRunning = true;
+
+      let theta = [];        // 현재 위상
+      let omegaBase = [];    // 표준정규 고유 진동수 샘플
+      let omega = [];        // 실제 고유 진동수 (sigma * omegaBase)
+      let trails = [];       // 최근 위상 궤적
+      const TRAIL_LEN = 10;
+
+      let rHistory = [];
+      const MAX_HISTORY = 260;
+
+      let currentR = 0;
+      let currentPsi = 0;
+
+      // Box-Muller 표준정규 난수 생성
+      function randNormal() {
+        let u = 0, v = 0;
+        while (u === 0) u = Math.random();
+        while (v === 0) v = Math.random();
+        return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+      }
+
+      // 정규분포 기준 이론적 임계값 K_c = sqrt(8/pi) * sigma ≈ 1.5958 * sigma
+      function computeKc() {
+        return Math.sqrt(8 / Math.PI) * sigma;
+      }
+
+      // 고유 진동수에 따른 색상 매핑 (파랑 -> 초록 -> 노랑 -> 빨강)
+      function freqToColor(w, alpha) {
+        const norm = Math.max(0, Math.min(1, (w / (2.2 * sigma) + 1) / 2));
+        const hue = 200 - norm * 200; // 200(청록) ~ 0(적색)
+        return `hsla(${hue}, 90%, 62%, ${alpha})`;
+      }
+
+      // 진동자 초기화
+      function initOscillators() {
+        theta = new Array(N);
+        omegaBase = new Array(N);
+        omega = new Array(N);
+        trails = new Array(N);
+
+        for (let i = 0; i < N; i++) {
+          const th = Math.random() * 2 * Math.PI;
+          theta[i] = th;
+          const wb = randNormal();
+          omegaBase[i] = wb;
+          omega[i] = wb * sigma;
+          trails[i] = [th];
+        }
+
+        // 평균 고유 진동수 0으로 중심화 (회전 좌표계 안정화)
+        const meanW = omegaBase.reduce((a, b) => a + b, 0) / N;
+        for (let i = 0; i < N; i++) {
+          omegaBase[i] -= meanW;
+          omega[i] = omegaBase[i] * sigma;
+        }
+
+        rHistory = [];
+        updateOrderParameter();
+        rHistory.push(currentR);
+      }
+
+      function updateOmegas() {
+        for (let i = 0; i < N; i++) {
+          omega[i] = omegaBase[i] * sigma;
+        }
+      }
+
+      // 질서 변수 r, psi 계산
+      function updateOrderParameter() {
+        let sumCos = 0;
+        let sumSin = 0;
+        for (let i = 0; i < N; i++) {
+          sumCos += Math.cos(theta[i]);
+          sumSin += Math.sin(theta[i]);
+        }
+        const cx = sumCos / N;
+        const cy = sumSin / N;
+        currentR = Math.hypot(cx, cy);
+        currentPsi = Math.atan2(cy, cx);
+      }
+
+      // dθ/dt 계산 (평균장 식을 이용해 O(N)으로 고속 계산)
+      function computeDerivatives(thArr) {
+        let sumCos = 0;
+        let sumSin = 0;
+        for (let i = 0; i < N; i++) {
+          sumCos += Math.cos(thArr[i]);
+          sumSin += Math.sin(thArr[i]);
+        }
+        const r = Math.hypot(sumCos, sumSin) / N;
+        const psi = Math.atan2(sumSin, sumCos);
+
+        const dth = new Array(N);
+        for (let i = 0; i < N; i++) {
+          dth[i] = omega[i] + K * r * Math.sin(psi - thArr[i]);
+        }
+        return dth;
+      }
+
+      // RK4 4차 룬게-쿠타 수치 적분
+      function stepSimulation(dt) {
+        const k1 = computeDerivatives(theta);
+
+        const th2 = new Array(N);
+        for (let i = 0; i < N; i++) th2[i] = theta[i] + 0.5 * dt * k1[i];
+        const k2 = computeDerivatives(th2);
+
+        const th3 = new Array(N);
+        for (let i = 0; i < N; i++) th3[i] = theta[i] + 0.5 * dt * k2[i];
+        const k3 = computeDerivatives(th3);
+
+        const th4 = new Array(N);
+        for (let i = 0; i < N; i++) th4[i] = theta[i] + dt * k3[i];
+        const k4 = computeDerivatives(th4);
+
+        for (let i = 0; i < N; i++) {
+          let next = theta[i] + (dt / 6) * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]);
+          next = next % (2 * Math.PI);
+          if (next < 0) next += 2 * Math.PI;
+          theta[i] = next;
+
+          trails[i].push(next);
+          if (trails[i].length > TRAIL_LEN) trails[i].shift();
+        }
+
+        updateOrderParameter();
+        rHistory.push(currentR);
+        if (rHistory.length > MAX_HISTORY) rHistory.shift();
+      }
+
+      // 캔버스 DPR 리사이즈 처리
+      function resizeCanvas(canvas, container) {
+        const rect = container.getBoundingClientRect();
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(100, Math.floor(rect.width));
+        const h = Math.max(100, Math.floor(rect.height));
+        if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+          canvas.width = w * dpr;
+          canvas.height = h * dpr;
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return { w, h };
+      }
+
+      // 단위원 캔버스 렌더링
+      function drawCircle() {
+        const { w, h } = resizeCanvas(circleCanvas, circleWrap);
+        const ctx = circleCtx;
+        ctx.clearRect(0, 0, w, h);
+
+        const cx = w / 2;
+        const cy = h / 2;
+        const R = Math.min(w, h) * 0.39;
+
+        // 동심원 그리드
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
+        ctx.lineWidth = 1;
+        for (let f = 0.25; f < 1; f += 0.25) {
+          ctx.beginPath();
+          ctx.arc(cx, cy, R * f, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        // 십자 축
+        ctx.beginPath();
+        ctx.moveTo(cx - R - 14, cy);
+        ctx.lineTo(cx + R + 14, cy);
+        ctx.moveTo(cx, cy - R - 14);
+        ctx.lineTo(cx, cy + R + 14);
+        ctx.stroke();
+
+        // 메인 단위원
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.38)";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // 각 진동자 궤적 및 점
+        for (let i = 0; i < N; i++) {
+          const tr = trails[i];
+          if (tr.length > 1) {
+            for (let t = 0; t < tr.length - 1; t++) {
+              const a = (t + 1) / tr.length * 0.32;
+              ctx.strokeStyle = freqToColor(omega[i], a);
+              ctx.lineWidth = 2.2;
+              const x1 = cx + R * Math.cos(tr[t]);
+              const y1 = cy - R * Math.sin(tr[t]);
+              const x2 = cx + R * Math.cos(tr[t + 1]);
+              const y2 = cy - R * Math.sin(tr[t + 1]);
+              ctx.beginPath();
+              ctx.moveTo(x1, y1);
+              ctx.lineTo(x2, y2);
+              ctx.stroke();
+            }
+          }
+
+          const x = cx + R * Math.cos(theta[i]);
+          const y = cy - R * Math.sin(theta[i]);
+          ctx.fillStyle = freqToColor(omega[i], 0.95);
+          ctx.beginPath();
+          ctx.arc(x, y, N > 120 ? 3.5 : 4.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 질서 변수 벡터 (r, ψ)
+        const vx = cx + R * currentR * Math.cos(currentPsi);
+        const vy = cy - R * currentR * Math.sin(currentPsi);
+
+        ctx.save();
+        ctx.strokeStyle = "#f8fafc";
+        ctx.lineWidth = 3;
+        ctx.shadowColor = "rgba(56, 189, 248, 0.85)";
+        ctx.shadowBlur = 12;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(vx, vy);
+        ctx.stroke();
+
+        // 화살표 촉
+        if (currentR > 0.06) {
+          const angle = Math.atan2(vy - cy, vx - cx);
+          const headLen = 11;
+          ctx.fillStyle = "#38bdf8";
+          ctx.beginPath();
+          ctx.moveTo(vx, vy);
+          ctx.lineTo(
+            vx - headLen * Math.cos(angle - Math.PI / 6),
+            vy - headLen * Math.sin(angle - Math.PI / 6)
+          );
+          ctx.lineTo(
+            vx - headLen * Math.cos(angle + Math.PI / 6),
+            vy - headLen * Math.sin(angle + Math.PI / 6)
+          );
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // 원점
+        ctx.fillStyle = "#f8fafc";
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 중앙 r 텍스트
+        ctx.fillStyle = "rgba(226, 232, 240, 0.85)";
+        ctx.font = "600 12px " + getComputedStyle(document.body).fontFamily;
+        ctx.textAlign = "left";
+        ctx.fillText(`r = ${currentR.toFixed(2)}`, 14, 22);
+      }
+
+      // r(t) 시계열 그래프 렌더링
+      function drawChart() {
+        const { w, h } = resizeCanvas(chartCanvas, chartWrap);
+        const ctx = chartCtx;
+        ctx.clearRect(0, 0, w, h);
+
+        const padL = 36;
+        const padR = 14;
+        const padT = 16;
+        const padB = 22;
+        const plotW = w - padL - padR;
+        const plotH = h - padT - padB;
+
+        // 가로 가이드 라인 (0, 0.25, 0.5, 0.75, 1.0)
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+        ctx.fillStyle = "#64748b";
+        ctx.font = "10px monospace";
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        for (let i = 0; i <= 4; i++) {
+          const val = i * 0.25;
+          const y = padT + plotH * (1 - val);
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(w - padR, y);
+          ctx.stroke();
+          ctx.fillText(val.toFixed(2), padL - 6, y);
+        }
+
+        if (rHistory.length < 2) return;
+
+        // 영역 채우기 그라데이션
+        const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+        grad.addColorStop(0, "rgba(56, 189, 248, 0.32)");
+        grad.addColorStop(1, "rgba(56, 189, 248, 0.0)");
+
+        ctx.beginPath();
+        for (let i = 0; i < rHistory.length; i++) {
+          const x = padL + (i / (MAX_HISTORY - 1)) * plotW;
+          const y = padT + plotH * (1 - rHistory[i]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+
+        const lastX = padL + ((rHistory.length - 1) / (MAX_HISTORY - 1)) * plotW;
+        ctx.strokeStyle = "#38bdf8";
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+
+        ctx.lineTo(lastX, padT + plotH);
+        ctx.lineTo(padL, padT + plotH);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        // 현재 점
+        const lastY = padT + plotH * (1 - rHistory[rHistory.length - 1]);
+        ctx.fillStyle = "#e0f2fe";
+        ctx.beginPath();
+        ctx.arc(lastX, lastY, 3.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 수치 UI 및 상태 배지 갱신
+      function updateReadouts() {
+        const kc = computeKc();
+        valR.textContent = currentR.toFixed(2);
+        valK.textContent = K.toFixed(2);
+        valKc.textContent = kc.toFixed(2);
+        kcHint.textContent = `K_c ≈ ${kc.toFixed(2)}`;
+
+        const deg = Math.round((currentPsi * 180) / Math.PI);
+        valPsi.textContent = `${deg}°`;
+
+        if (currentR >= 0.72) {
+          statusText.textContent = "강한 동기화";
+          statusDot.style.background = "#34d399";
+          statusDot.style.boxShadow = "0 0 10px #34d399";
+        } else if (currentR >= 0.35) {
+          statusText.textContent = "부분 동기화 (전이 중)";
+          statusDot.style.background = "#fbbf24";
+          statusDot.style.boxShadow = "0 0 10px #fbbf24";
+        } else {
+          statusText.textContent = "무질서 상태";
+          statusDot.style.background = "#f87171";
+          statusDot.style.boxShadow = "0 0 10px #f87171";
+        }
+
+        presetBtns.forEach((btn) => {
+          const pk = parseFloat(btn.dataset.k);
+          btn.classList.toggle("active", Math.abs(pk - K) < 0.03);
+        });
+      }
+
+      // 이벤트 바인딩
+      sliderK.addEventListener("input", () => {
+        K = parseFloat(sliderK.value);
+        labelK.textContent = K.toFixed(2);
+        updateReadouts();
+      });
+
+      sliderN.addEventListener("input", () => {
+        N = parseInt(sliderN.value, 10);
+        labelN.textContent = N;
+        initOscillators();
+        updateReadouts();
+      });
+
+      sliderSigma.addEventListener("input", () => {
+        sigma = parseFloat(sliderSigma.value);
+        labelSigma.textContent = sigma.toFixed(2);
+        updateOmegas();
+        updateReadouts();
+      });
+
+      btnToggle.addEventListener("click", () => {
+        isRunning = !isRunning;
+        btnToggle.textContent = isRunning ? "일시정지" : "재생";
+      });
+
+      btnReset.addEventListener("click", () => {
+        initOscillators();
+        updateReadouts();
+      });
+
+      presetBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          K = parseFloat(btn.dataset.k);
+          sliderK.value = K;
+          labelK.textContent = K.toFixed(2);
+          updateReadouts();
+        });
+      });
+
+      // 애니메이션 루프
+      function animate() {
+        if (isRunning) {
+          stepSimulation(0.035);
+        }
+        drawCircle();
+        drawChart();
+        updateReadouts();
+        requestAnimationFrame(animate);
+      }
+
+      // 초기화 및 시작
+      window.addEventListener("load", () => {
+        initOscillators();
+        updateReadouts();
+        animate();
+      });
+    })();
+  </script>
+</body>
+</html>
